@@ -42,31 +42,57 @@ class PeptideJunctionGeometry:
             30 degrees from either cis or trans planarity.
         """
 
-        if not 1.1 <= self.carbonyl_c.distance_to(self.nitrogen) <= 1.6:
+        return self.available_geometry_is_plausible(
+            self.preceding_ca,
+            self.carbonyl_c,
+            self.carbonyl_o,
+            self.nitrogen,
+            self.following_ca,
+            self.nitrogen_substituents,
+        )
+
+    @staticmethod
+    def available_geometry_is_plausible(
+        preceding_ca: Vec3 | None,
+        carbonyl_c: Vec3 | None,
+        carbonyl_o: Vec3 | None,
+        nitrogen: Vec3 | None,
+        following_ca: Vec3 | None,
+        nitrogen_substituents: tuple[Vec3, ...] = (),
+    ) -> bool:
+        """Require a plausible C-N bond and check every measurable angle and torsion."""
+        if (
+            carbonyl_c is None
+            or nitrogen is None
+            or not 1.1 <= carbonyl_c.distance_to(nitrogen) <= 1.6
+        ):
             return False
         angles = (
-            _angle(self.preceding_ca, self.carbonyl_c, self.nitrogen),
-            _angle(self.carbonyl_o, self.carbonyl_c, self.nitrogen),
-            _angle(self.carbonyl_c, self.nitrogen, self.following_ca),
             *(
-                _angle(self.carbonyl_c, self.nitrogen, neighbor)
-                for neighbor in self.nitrogen_substituents
+                _angle(p, carbonyl_c, nitrogen)
+                for p in (preceding_ca, carbonyl_o)
+                if p is not None
+            ),
+            *(
+                _angle(carbonyl_c, nitrogen, p)
+                for p in (following_ca, *nitrogen_substituents)
+                if p is not None
             ),
         )
         if not all(angle is not None and 85.0 <= angle <= 145.0 for angle in angles):
             return False
+        across = (following_ca,) if following_ca is not None else nitrogen_substituents
         torsions = (
-            measured_dihedral_degrees(
-                self.preceding_ca, self.carbonyl_c, self.nitrogen, self.following_ca
-            ),
-            measured_dihedral_degrees(
-                self.carbonyl_o, self.carbonyl_c, self.nitrogen, self.following_ca
+            *(
+                measured_dihedral_degrees(p, carbonyl_c, nitrogen, q)
+                for p in (preceding_ca, carbonyl_o)
+                if p is not None
+                for q in across
             ),
             *(
-                measured_dihedral_degrees(
-                    self.carbonyl_c, self.nitrogen, self.following_ca, neighbor
-                )
-                for neighbor in self.nitrogen_substituents
+                measured_dihedral_degrees(carbonyl_c, nitrogen, following_ca, p)
+                for p in nitrogen_substituents
+                if following_ca is not None
             ),
         )
         return all(

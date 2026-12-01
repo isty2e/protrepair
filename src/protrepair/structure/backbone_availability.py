@@ -1,9 +1,10 @@
 """Run-local geometry usable after reconstructing selected backbone sites."""
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from math import isfinite
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -15,6 +16,8 @@ from protrepair.structure.labels import AtomRef, ResidueId
 if TYPE_CHECKING:
     from protrepair.structure.aggregate import ProteinStructure
 
+BACKBONE_COORDINATE_TOLERANCE = 0.002
+
 
 @dataclass(frozen=True, slots=True)
 class BackbonePlacement:
@@ -24,42 +27,77 @@ class BackbonePlacement:
     targets: frozenset[str]
     positions: Mapping[AtomRef, Vec3]
     reason: str | None
+    group: AtomRef
 
-    def unresolved(
+    def keeps_fitted_frame(
         self, structure: "ProteinStructure", origin: "ProteinStructure"
     ) -> bool:
+        """Test the admitted coordinates against the original backbone reference frame."""
         if self.reason is not None:
-            return True
+            return False
         observed = []
         modeled = []
         moved = False
         for ref, point in self.positions.items():
+            site = structure.constitution.residue_or_ligand(ref.residue_id)
+            original_site = origin.constitution.residue_or_ligand(ref.residue_id)
+            if (
+                site is None
+                or original_site is None
+                or site.component_id != original_site.component_id
+                or structure.constitution.role_at(
+                    structure.constitution.residue_index(ref.residue_id)
+                )
+                is not ResidueRole.POLYMER
+            ):
+                return False
+            original_atom = original_site.atom_site(ref.atom_name)
             index = structure.constitution.resolve_atom_index(ref)
-            original_index = origin.constitution.resolve_atom_index(ref)
-            if index is None or original_index is None:
-                return True
+            # Hydrogens were checked against the fitted pose, not used to locate it.
+            # Packing may drop them; any that are present are rechecked on this branch.
+            if original_atom.is_hydrogen() and index is None:
+                continue
+            if (
+                index is None
+                or site.atom_site(ref.atom_name).element_identity
+                != original_atom.element_identity
+            ):
+                return False
+            if original_atom.is_hydrogen():
+                continue
             geometry = structure.geometry.atom_geometry(index)
-            original = origin.geometry.atom_geometry(original_index)
-            if (original.occupancy > 0) != (
-                geometry.occupancy > 0
-            ) or original.altloc != geometry.altloc:
-                return True
+            original = origin.geometry.atom_geometry(
+                origin.constitution.atom_index(ref)
+            )
+            if (
+                not isfinite(geometry.occupancy)
+                or geometry.occupancy < 0
+                or (original.occupancy > 0) != (geometry.occupancy > 0)
+                or original.altloc != geometry.altloc
+                or not all(isfinite(v) for v in geometry.position)
+            ):
+                return False
+            # Packing may rebuild positive side-chain anchors (including Pro CD).
+            # They must fit the pose now, but cannot establish a new backbone frame.
+            if original.occupancy > 0 and ref.atom_name not in {"N", "CA", "C", "O"}:
+                continue
             (observed if original.occupancy > 0 else modeled).append(
                 (point, geometry.position)
             )
-            moved |= point.distance_to(geometry.position) > 0.002
+            moved |= (
+                point.distance_to(geometry.position) > BACKBONE_COORDINATE_TOLERANCE
+            )
         if not moved:
-            return False
-        # Ignore a rigid change of reference frame, but do not reuse a fit on
-        # a different arrangement of its measured anchors.
-        if len(observed) < 3:
             return True
+        if len(observed) < 3:
+            return False
         transform = RigidTransform.fit(
             np.array([p.to_array() for p, _ in observed]),
             np.array([q.to_array() for _, q in observed]),
         )
-        return transform is None or any(
-            Vec3.coerce(transform.apply(p)).distance_to(q) > 0.002
+        return transform is not None and all(
+            Vec3.coerce(transform.apply(p)).distance_to(q)
+            <= BACKBONE_COORDINATE_TOLERANCE
             for p, q in (*observed, *modeled)
         )
 
@@ -69,13 +107,39 @@ class BackboneAvailability:
     """Branch-local view of coordinate usability, keyed by immutable atom identities."""
 
     source: "ProteinStructure"
-    placements: Mapping[ResidueId, BackbonePlacement]
+    placements: Mapping[ResidueId, tuple[BackbonePlacement, ...]]
+    branch_refusals: Callable[["ProteinStructure"], Mapping[AtomRef, str]]
 
-    def placement_for(
+    def placements_for(
         self, structure: "ProteinStructure", rid: ResidueId
-    ) -> BackbonePlacement | None:
-        placement = self.placements.get(rid)
-        if placement is None:
+    ) -> tuple[BackbonePlacement, ...]:
+        placements = self.placements.get(rid, ())
+        if not placements:
+            return ()
+        ingress = structure.provenance.ingress
+        original = self.source.provenance.ingress
+        if ingress is not original and (
+            original.observation is None
+            or ingress.observation is not original.observation
+        ):
+            return ()
+        constitution = structure.constitution
+        site = constitution.residue_or_ligand(rid)
+        return (
+            placements
+            if site is not None
+            and site.component_id == placements[0].component
+            and constitution.role_at(constitution.residue_index(rid))
+            is ResidueRole.POLYMER
+            else ()
+        )
+
+    def placement_refusal(
+        self, structure: "ProteinStructure", placement: BackbonePlacement
+    ) -> str | None:
+        if placement.reason is not None:
+            return placement.reason
+        if structure is self.source:
             return None
         ingress = structure.provenance.ingress
         original = self.source.provenance.ingress
@@ -83,40 +147,44 @@ class BackboneAvailability:
             original.observation is None
             or ingress.observation is not original.observation
         ):
-            return None
-        constitution = structure.constitution
-        site = constitution.residue_or_ligand(rid)
-        return (
-            placement
-            if site is not None
-            and site.component_id == placement.component
-            and constitution.role_at(constitution.residue_index(rid))
-            is ResidueRole.POLYMER
-            else None
-        )
+            return "different source observation"
+        return self.branch_refusals(structure).get(placement.group)
+
+    def placement_unresolved(
+        self, structure: "ProteinStructure", placement: BackbonePlacement
+    ) -> bool:
+        return self.placement_refusal(structure, placement) is not None
 
     def unresolved(self, structure: "ProteinStructure", rid: ResidueId) -> bool:
-        placement = self.placement_for(structure, rid)
-        if placement is None:
-            return False
-        if structure is self.source:
-            return placement.reason is not None
-        if placement.unresolved(structure, self.source):
-            return True
-        for ref in placement.positions:
-            origin = self.source.constitution.residue_or_ligand(ref.residue_id)
-            current = structure.constitution.residue_or_ligand(ref.residue_id)
-            if (
-                origin is None
-                or current is None
-                or origin.component_id != current.component_id
-                or structure.constitution.role_at(
-                    structure.constitution.residue_index(ref.residue_id)
-                )
-                is not ResidueRole.POLYMER
-            ):
-                return True
-        return False
+        return any(
+            self.placement_unresolved(structure, p)
+            for p in self.placements_for(structure, rid)
+        )
+
+    def accepted_position_names(
+        self, structure: "ProteinStructure", rid: ResidueId
+    ) -> frozenset[str]:
+        """Return recorded pose atoms that still pass revalidation.
+
+        Parameters
+        ----------
+        structure : ProteinStructure
+            Carrier on which to check the placement.
+        rid : ResidueId
+            Residue whose recorded coordinates are of interest.
+
+        Returns
+        -------
+        frozenset[str]
+            Supported names in the current residue, or empty on unrelated carriers.
+        """
+        return frozenset(
+            ref.atom_name
+            for placement in self.placements_for(structure, rid)
+            if not self.placement_unresolved(structure, placement)
+            for ref in placement.positions
+            if ref.residue_id == rid
+        )
 
 
 _ACTIVE: ContextVar[BackboneAvailability | None] = ContextVar(
@@ -137,15 +205,27 @@ def unresolved_atom_names(
     structure: "ProteinStructure", rid: ResidueId
 ) -> frozenset[str]:
     binding = _ACTIVE.get()
-    if binding is None or not binding.unresolved(structure, rid):
+    if binding is None:
         return frozenset()
-    placement = binding.placements[rid]
+    blocked = frozenset(
+        name
+        for placement in binding.placements_for(structure, rid)
+        if binding.placement_unresolved(structure, placement)
+        for name in placement.targets
+    )
+    if not blocked:
+        return frozenset()
     site = structure.constitution.residue_site_at(
         structure.constitution.residue_index(rid)
     )
     geometry = structure.residue_geometry(structure.constitution.residue_index(rid))
-    return placement.targets | frozenset(
-        a.name for a in site.atom_sites if geometry.atom_geometry(a.name).occupancy == 0
+    return (
+        frozenset(
+            a.name
+            for a in site.atom_sites
+            if geometry.atom_geometry(a.name).occupancy == 0
+        ).difference(binding.accepted_position_names(structure, rid))
+        | blocked
     )
 
 

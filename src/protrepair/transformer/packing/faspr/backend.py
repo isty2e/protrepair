@@ -128,38 +128,7 @@ class FasprPackingBackend:
     def pack(self, plan: PackingPlan) -> PackingResult:
         """Execute one canonical packing plan through FASPR."""
 
-        plan.assert_supported_by(self.capabilities())
-
-        # A protected no-op must not hide a malformed sequence or mutation.
-        requested_sequence = build_faspr_sequence_override(plan) or "".join(
-            FASPR_ALPHABET.sequence_for_residues(plan.polymer_residue_sites())
-        )
-        components = FASPR_ALPHABET.components_for_sequence(requested_sequence)
-
-        mutations = frozenset(
-            residue.residue_id
-            for residue, component in zip(
-                plan.polymer_residue_sites(), components, strict=True
-            )
-            if residue.component_id != component
-        )
-
-        selection = FasprPackingSelection.from_plan(plan)
-        linked_mutations = mutations & frozenset(selection.linked_residue_ids)
-        if linked_mutations:
-            raise PackingError(
-                "FASPR mutation would invalidate linked chemistry at "
-                + ", ".join(rid.display_token() for rid in sorted(linked_mutations))
-            )
-
-        frozen_mutations = mutations & frozenset(plan.fixed_residue_ids())
-        if frozen_mutations:
-            raise PackingError(
-                "packing target_sequence would mutate frozen residues: "
-                + ", ".join(rid.display_token() for rid in sorted(frozen_mutations))
-            )
-
-        effective_plan = selection.restricted_plan()
+        selection, effective_plan = self._validated_selection(plan)
         issues = _linked_sidechain_packing_issues(selection)
         if effective_plan is None:
             return PackingResult(
@@ -199,6 +168,74 @@ class FasprPackingBackend:
             backend_name="faspr",
             backend_version=None,
         )
+
+    def incomplete_fixed_residue_ids(self, plan: PackingPlan) -> tuple[ResidueId, ...]:
+        """Return fixed residues that make ``pack`` refuse ``plan`` before FASPR runs.
+
+        Parameters
+        ----------
+        plan : PackingPlan
+            Request ``pack`` would receive.
+
+        Returns
+        -------
+        tuple[ResidueId, ...]
+            Empty when ``pack`` would return its protected no-op result or has
+            no incomplete fixed residue to refuse.
+
+        Raises
+        ------
+        PackingError
+            The request is malformed, as ``pack`` rejects it.
+        PackingBackendError
+            A residue cannot be read by FASPR, as ``pack`` rejects it.
+        """
+
+        _, effective_plan = self._validated_selection(plan)
+        if effective_plan is None:
+            return ()
+
+        return tuple(
+            residue_id for residue_id, _ in incomplete_fixed_residues(effective_plan)
+        )
+
+    def _validated_selection(
+        self, plan: PackingPlan
+    ) -> tuple[FasprPackingSelection, PackingPlan | None]:
+        """Reject malformed requests and return the plan FASPR would receive."""
+
+        plan.assert_supported_by(self.capabilities())
+
+        # A protected no-op must not hide a malformed sequence or mutation.
+        requested_sequence = build_faspr_sequence_override(plan) or "".join(
+            FASPR_ALPHABET.sequence_for_residues(plan.polymer_residue_sites())
+        )
+        components = FASPR_ALPHABET.components_for_sequence(requested_sequence)
+
+        mutations = frozenset(
+            residue.residue_id
+            for residue, component in zip(
+                plan.polymer_residue_sites(), components, strict=True
+            )
+            if residue.component_id != component
+        )
+
+        selection = FasprPackingSelection.from_plan(plan)
+        linked_mutations = mutations & frozenset(selection.linked_residue_ids)
+        if linked_mutations:
+            raise PackingError(
+                "FASPR mutation would invalidate linked chemistry at "
+                + ", ".join(rid.display_token() for rid in sorted(linked_mutations))
+            )
+
+        frozen_mutations = mutations & frozenset(plan.fixed_residue_ids())
+        if frozen_mutations:
+            raise PackingError(
+                "packing target_sequence would mutate frozen residues: "
+                + ", ".join(rid.display_token() for rid in sorted(frozen_mutations))
+            )
+
+        return selection, selection.restricted_plan()
 
     def runtime_assets(self) -> "FasprRuntimeAssets":
         """Return cached FASPR runtime assets after validating availability."""
@@ -332,44 +369,31 @@ def validate_rotamer_library_near(executable_path: Path) -> Path:
 def prepare_structure_for_faspr(plan: PackingPlan) -> ProteinStructure:
     """Return one canonical structure compatible with FASPR expectations."""
 
-    fixed_residue_ids = set(plan.fixed_residue_ids())
-    component_library = build_standard_component_library()
+    incomplete_fixed = incomplete_fixed_residues(plan)
+    if incomplete_fixed:
+        raise PackingBackendError(
+            "FASPR cannot preserve incomplete "
+            + "; ".join(
+                f"fixed residue {residue_id.display_token()} "
+                f"(missing heavy atoms: {', '.join(missing)})"
+                for residue_id, missing in incomplete_fixed
+            )
+            + ". Include these residues in "
+            "mutable_residue_ids (and remove them from frozen_residue_ids), "
+            "or complete heavy atoms first."
+        )
+
     prepared_chain_sites: list[ChainSite] = []
     removed_atom_refs: list[AtomRef] = []
-    incomplete_fixed_residues: list[str] = []
     for chain_site in plan.polymer_chain_sites():
         prepared_residue_sites: list[ResidueSite] = []
         for residue_site in chain_site.residues:
-            validate_faspr_residue_site(residue_site)
-            if residue_site.residue_id in fixed_residue_ids:
-                missing_heavy_atoms = tuple(
-                    name
-                    for name in component_library.require(
-                        residue_site.component_id
-                    ).expected_polymer_heavy_atom_names()
-                    if not residue_site.has_atom_site(name)
-                )
-                if missing_heavy_atoms:
-                    # FASPR unfreezes incomplete fixed residues before packing.
-                    incomplete_fixed_residues.append(
-                        f"fixed residue {residue_site.residue_id.display_token()} "
-                        f"(missing heavy atoms: {', '.join(missing_heavy_atoms)})"
-                    )
-
             prepared_residue_sites.append(
                 strip_hydrogens_from_residue_site(residue_site)
             )
             removed_atom_refs.extend(_hydrogen_atom_refs_for_residue_site(residue_site))
 
         prepared_chain_sites.append(chain_site.with_residues(prepared_residue_sites))
-
-    if incomplete_fixed_residues:
-        raise PackingBackendError(
-            "FASPR cannot preserve incomplete "
-            f"{'; '.join(incomplete_fixed_residues)}. Include these residues in "
-            "mutable_residue_ids (and remove them from frozen_residue_ids), "
-            "or complete heavy atoms first."
-        )
 
     removed_atom_ref_set = frozenset(removed_atom_refs)
     removed_atom_indices = frozenset(
@@ -399,6 +423,63 @@ def prepare_structure_for_faspr(plan: PackingPlan) -> ProteinStructure:
         ),
         polymer_blueprint=plan.structure.polymer_blueprint,
         provenance=plan.structure.provenance,
+    )
+
+
+def incomplete_fixed_residues(
+    plan: PackingPlan,
+) -> tuple[tuple[ResidueId, tuple[str, ...]], ...]:
+    """Return fixed residues FASPR cannot hold fixed, with their missing atoms.
+
+    FASPR rebuilds a fixed residue that lacks heavy atoms instead of keeping
+    it, so preparing the input refuses such a plan.
+
+    Parameters
+    ----------
+    plan : PackingPlan
+        Plan whose polymer residues FASPR would read.
+
+    Returns
+    -------
+    tuple[tuple[ResidueId, tuple[str, ...]], ...]
+        Incomplete fixed residues in structure order with missing heavy atoms.
+
+    Raises
+    ------
+    PackingBackendError
+        A polymer residue cannot be read by FASPR.
+    """
+
+    fixed_residue_ids = set(plan.fixed_residue_ids())
+    incomplete: list[tuple[ResidueId, tuple[str, ...]]] = []
+    for residue_site in plan.polymer_residue_sites():
+        validate_faspr_residue_site(residue_site)
+        if residue_site.residue_id in fixed_residue_ids and (
+            missing := faspr_missing_heavy_atoms(residue_site)
+        ):
+            incomplete.append((residue_site.residue_id, missing))
+    return tuple(incomplete)
+
+
+def faspr_missing_heavy_atoms(residue_site: ResidueSite) -> tuple[str, ...]:
+    """Return template polymer heavy atoms absent from one FASPR residue.
+
+    Parameters
+    ----------
+    residue_site : ResidueSite
+        Residue with a standard component.
+
+    Returns
+    -------
+    tuple[str, ...]
+        Missing heavy atoms in template order; empty for a complete residue.
+    """
+
+    template = build_standard_component_library().require(residue_site.component_id)
+    return tuple(
+        name
+        for name in template.expected_polymer_heavy_atom_names()
+        if not residue_site.has_atom_site(name)
     )
 
 

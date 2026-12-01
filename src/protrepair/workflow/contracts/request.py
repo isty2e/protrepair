@@ -428,9 +428,9 @@ class WorkflowTransformRequests:
     Parameters
     ----------
     rebuild_zero_occupancy_backbone : bool, default=False
-        Before packing, fit a selected zero-occupancy carbonyl C or a CA/C
-        pair to positive-occupancy anchors. Retain unsupported sites and report
-        them even if no completion goal was requested.
+        Before packing, fit selected zero-occupancy peptide backbone atoms to
+        positive-occupancy anchors. Fit coupled atoms together. Retain and
+        report unresolved sites even if no completion goal was requested.
     """
 
     orphan_fragment_policy: OrphanFragmentPolicy = OrphanFragmentPolicy.REBUILD

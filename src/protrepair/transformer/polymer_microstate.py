@@ -41,9 +41,14 @@ class MicrostateHydrogenPlacement:
     geometry : AtomGeometry
         Placement used only when that identity has no surviving current or
         original geometry, unless the patch explicitly requests repositioning.
+    generated_position : bool, optional
+        Whether the position was built from the site geometry rather than
+        retained. A generated position can inherit zero occupancy.
 
     Raises
     ------
+    TypeError
+        The coordinate-origin flag is not boolean.
     ValueError
         The atom is not hydrogen, the parent name is noncanonical, or geometry
         contains nonfinite/invalid atom scalars.
@@ -52,8 +57,11 @@ class MicrostateHydrogenPlacement:
     atom: AtomSite
     parent_name: str
     geometry: AtomGeometry
+    generated_position: bool = field(default=False, kw_only=True)
 
     def __post_init__(self) -> None:
+        if type(self.generated_position) is not bool:
+            raise TypeError("generated_position must be a bool")
         if not self.atom.is_hydrogen():
             raise ValueError("microstate placements must be H, D or T")
         if not self.parent_name or self.parent_name != self.parent_name.strip().upper():
@@ -68,6 +76,25 @@ class MicrostateHydrogenPlacement:
             )
         ):
             raise ValueError("microstate H geometry must have valid finite scalars")
+
+    def confirms_position(self, written: AtomGeometry) -> bool:
+        """Check the origin of a hydrogen position after applying the patch.
+
+        Parameters
+        ----------
+        written : AtomGeometry
+            Current geometry of this hydrogen on the published structure.
+
+        Returns
+        -------
+        bool
+            True for the same generated position, or an observed position
+            with positive occupancy in both the placement and the structure.
+        """
+        return written.position == self.geometry.position and (
+            self.generated_position
+            or (self.geometry.occupancy > 0 and written.occupancy > 0)
+        )
 
 
 @dataclass(frozen=True, slots=True, eq=False)

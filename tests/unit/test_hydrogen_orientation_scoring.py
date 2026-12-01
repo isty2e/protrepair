@@ -2,6 +2,7 @@
 
 from collections.abc import Sequence
 from dataclasses import replace
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -25,8 +26,12 @@ from protrepair.chemistry.standard.components import build_standard_component_li
 from protrepair.diagnostics import ClashPolicy
 from protrepair.geometry import GeometryPlacementError, InternalCoordinateFrame, Vec3
 from protrepair.geometry.placement_vector import PLACEMENT_VECTOR_NORM_EPSILON
-from protrepair.structure.labels import ResidueId
-from protrepair.structure.provenance import FileFormat
+from protrepair.io import read_structure_string
+from protrepair.structure.labels import AtomRef, ResidueId
+from protrepair.structure.provenance import FileFormat, ZeroOccupancyOmission
+from protrepair.structure.slots import AtomIndex
+from protrepair.structure.source_connection import SourceAtomIdentity
+from protrepair.transformer.completion.hydrogen.core import materialize_hydrogens_core
 from protrepair.transformer.completion.hydrogen.domain import (
     HydrogenCompletionEnvironment,
 )
@@ -51,6 +56,110 @@ from protrepair.transformer.completion.hydrogen.scoring import (
     rotatable_hydrogen_vdw_radius_angstrom,
 )
 from protrepair.transformer.completion.shared.domain import CompletionResiduePayload
+
+
+@pytest.mark.parametrize("source", ("generated", "positive D", "zero D"))
+def test_rotatable_h_sees_settled_hydrogens_in_another_chain(source):
+    fixture = Path(__file__).parents[1] / "fixtures/pdb/span-reconstruction/1ubq.pdb"
+    rows = [
+        line
+        for line in fixture.read_text().splitlines()
+        if line.startswith("ATOM  ") and 6 <= int(line[22:26]) <= 9
+    ]
+    # The other chain supplies a completed amide on a modeled (occupancy-zero) N.
+    extra = [
+        line[:21]
+        + "B"
+        + line[22:54]
+        + (
+            "  0.00"
+            if line[12:16].strip() == "N" and int(line[22:26]) == 8
+            else line[54:60]
+        )
+        + line[60:]
+        for line in rows
+    ]
+    threonine, leucine = ResidueId("A", 7), ResidueId("B", 8)
+    groups = frozenset((threonine, leucine))
+    lib = build_standard_component_library()
+
+    def place(s):
+        return materialize_hydrogens_core(s, lib, target_residue_ids=groups).structure
+
+    def xyz(s, ref):
+        return s.geometry.position(s.constitution.atom_index(ref))
+
+    src = read_structure_string(
+        "\n".join((*rows, "TER", *extra, "TER", "END")), FileFormat.PDB
+    )
+    rotor = AtomRef(threonine, "HG1")
+    amide = AtomRef(leucine, "H")
+    single = materialize_hydrogens_core(
+        src, lib, target_residue_ids=frozenset((threonine,))
+    ).structure
+    free = xyz(single, rotor)
+    modeled = place(src)
+    origin = xyz(modeled, amide)
+    assert (
+        modeled.geometry.atom_geometry(modeled.constitution.atom_index(amide)).occupancy
+        == 0.0
+    )
+
+    if source != "generated":
+        amide = AtomRef(leucine, "D")
+        occ = 1.0 if source == "positive D" else 0.0
+        extra.append(
+            f"ATOM   9000  D   LEU B   8    {origin.x:8.3f}{origin.y:8.3f}{origin.z:8.3f}{occ:6.2f} 12.00           D"
+        )
+        src = read_structure_string(
+            "\n".join((*rows, "TER", *extra, "TER", "END")), FileFormat.PDB
+        )
+        origin = xyz(src, amide)
+
+    offset = free.to_array() - origin.to_array()
+    shifted = []
+    for residue in src.constitution.chains[1].residues:
+        rid = residue.residue_id
+        g = src.residue_geometry(src.constitution.residue_index(rid))
+        shifted.append(
+            (
+                rid,
+                g.with_atom_geometries(
+                    [
+                        (name, geom.with_position(geom.position.with_offset(*offset)))
+                        for name, geom in g.atoms_by_name.items()
+                    ]
+                ),
+            )
+        )
+    src = src.with_updated_residue_geometries(shifted)
+    # Without a backbone repair this is ordinary hydrogenation, even with zero rows.
+    assert xyz(place(src), rotor) == free
+    n = AtomRef(leucine, "N")
+    n_index = src.constitution.atom_index(n)
+    original = src.geometry.atom_geometry(n_index).with_position(Vec3(80, -80, 120))
+    record = ZeroOccupancyOmission(
+        SourceAtomIdentity(n, "LEU", original.altloc),
+        src.constitution.atom_site_at(n_index).element_identity,
+        original,
+    )
+    src = src.with_provenance(
+        replace(src.provenance, original_backbone_coordinates=(record,))
+    )
+    out = place(src)
+    assert xyz(out, amide).distance_to(free) < 0.001
+    if source == "zero D":
+        assert xyz(out, rotor) == free
+    else:
+        assert xyz(out, rotor).distance_to(xyz(out, amide)) >= 1.50
+    assert xyz(out, rotor).distance_to(
+        xyz(out, AtomRef(threonine, "OG1"))
+    ) == pytest.approx(0.96)
+    for i, atom in enumerate(src.constitution.atom_slots):
+        ref = src.constitution.atom_ref_at(AtomIndex(i))
+        assert out.geometry.atom_geometry(
+            out.constitution.atom_index(ref)
+        ) == src.geometry.atom_geometry(src.constitution.atom_index(ref))
 
 
 def test_optimize_rotatable_hydrogen_penalizes_same_residue_two_hop_clashes(

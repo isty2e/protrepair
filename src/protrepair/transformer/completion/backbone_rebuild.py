@@ -19,6 +19,7 @@ from protrepair.diagnostics.kinds import (
 from protrepair.geometry import GeometryPlacementError, TetrahedralCenter, Vec3
 from protrepair.structure.aggregate import ProteinStructure
 from protrepair.structure.backbone_availability import (
+    BACKBONE_COORDINATE_TOLERANCE,
     BackboneAvailability,
     BackbonePlacement,
 )
@@ -34,88 +35,100 @@ from protrepair.transformer.completion.backbone_fit import BackboneFit
 from protrepair.transformer.result import TransformationResult
 
 _BACKBONE = frozenset(("N", "CA", "C", "O"))
-_FILE_PRECISION = 0.002
 
 
 @dataclass(slots=True)
 class _Candidate:
-    site: ResidueSite
-    names: frozenset[str]
     changes: dict[AtomRef, Vec3]
     anchors: dict[AtomRef, Vec3]
-    withheld: dict[str, AtomRef]
+    withheld: dict[AtomRef, AtomRef]
 
 
 def _propose(
-    site: ResidueSite,
-    names: frozenset[str],
+    fit: BackboneFit,
     env: BackboneEnvironment,
+    library: ComponentLibrary,
+    *,
+    admitted: BackbonePlacement | None = None,
 ) -> _Candidate:
-    s = env.structure
-    c = s.constitution
-    rid = site.residue_id
-    if site.component_id not in STANDARD_COMPONENT_ATOMS or any(
-        AtomRef(rid, k) in env.protected for k in names
-    ):
-        raise GeometryPlacementError("unsupported or externally bound backbone site")
-    anchors: dict[str, Vec3] = {}
-    source_points: dict[AtomRef, Vec3] = {}
-    before, after = env.left.get(rid), env.right.get(rid)
-    if after is not None and after.component_id not in STANDARD_COMPONENT_ATOMS:
-        raise GeometryPlacementError("unverified modified amide anchor")
-    if (
-        "CA" in names
-        and before is not None
-        and before.component_id not in STANDARD_COMPONENT_ATOMS
-    ):
-        raise GeometryPlacementError("unverified modified carbonyl anchor")
-    for prefix, neighbor, keys in (
-        ("", site, ("N", "CA", "C", "O", "CB", "CD")),
-        ("-", before, ("CA", "C", "O")),
-        ("+", after, ("N", "CA", "CD")),
-    ):
-        if neighbor is None:
-            continue
-        if prefix == "-" and names != {"CA", "C"}:
-            continue
-        for k in keys:
-            if k == "CD" and neighbor.component_id != "PRO":
-                continue
-            ref = AtomRef(neighbor.residue_id, k)
-            idx = c.resolve_atom_index(ref)
-            if idx is None or c.atom_site_at(idx).element != k[0]:
-                continue
-            g = s.geometry.atom_geometry(idx)
-            if (
-                g.occupancy > 0
-                and isfinite(g.occupancy)
-                and all(isfinite(x) for x in g.position)
-            ):
-                anchors[prefix + k] = g.position
-                source_points[ref] = g.position
-    if any(site.atom_site(k).element != k[0] for k in names):
-        raise GeometryPlacementError("backbone atom identity mismatch")
-    if names == {"C"} and (
-        "N" not in anchors or (site.component_id != "GLY" and "CB" not in anchors)
-    ):
-        raise GeometryPlacementError("missing anchors for alpha-carbon geometry")
-    out = BackboneFit(
-        anchors, site.component_id, after.component_id if after else ""
-    ).place(names)
-    changes = {AtomRef(rid, k): point for k, point in out.items()}
-    candidate = _Candidate(site, names, changes, source_points, {})
-    _attached_hydrogens(candidate, env, {**anchors, **out})
+    c = env.structure.constitution
+    sites: dict[ResidueId, ResidueSite] = {}
+    for ref in fit.targets:
+        rid, k = ref.residue_id, ref.atom_name
+        site = sites[rid] = c.residue_site_at(c.residue_index(rid))
+        if library.get(site.component_id) is None:
+            raise GeometryPlacementError("no component template")
+        if site.component_id not in STANDARD_COMPONENT_ATOMS or ref in env.protected:
+            raise GeometryPlacementError(
+                "unsupported or externally bound backbone site"
+            )
+        if site.atom_site(k).element != k[0]:
+            raise GeometryPlacementError("backbone atom identity mismatch")
+        if (k in {"C", "O"} and rid not in env.right) or (
+            k == "N" and rid not in env.left
+        ):
+            raise GeometryPlacementError(
+                "unverified peptide link for " + ref.display_token()
+            )
+        if k == "N" and not env.matches_amide_nitrogen(site):
+            raise GeometryPlacementError("incompatible peptide nitrogen chemistry")
+        if (
+            k == "N"
+            and site.component_id == "PRO"
+            and env.positive_anchor(AtomRef(rid, "CD"), "C") is None
+        ):
+            raise GeometryPlacementError("missing positive proline ring anchor")
+        if k == "O" and not env.matches_carbonyl_oxygen(ref):
+            raise GeometryPlacementError("incompatible carbonyl oxygen chemistry")
+    anchors: dict[AtomRef, Vec3] = {}
+    for ref in fit.anchor_refs():
+        site = c.residue_site_at(c.residue_index(ref.residue_id))
+        if site.component_id not in STANDARD_COMPONENT_ATOMS:
+            raise GeometryPlacementError("unverified modified peptide anchor")
+        if (
+            site.has_atom_site(ref.atom_name)
+            and site.atom_site(ref.atom_name).element != ref.atom_name[0]
+        ):
+            raise GeometryPlacementError("backbone anchor identity mismatch")
+        position = env.positive_anchor(ref, ref.atom_name[0])
+        if position is not None:
+            anchors[ref] = position
+    if admitted is None:
+        changes = fit.place(anchors)
+    else:
+        # Retest the accepted positions, never refit them against reconstructed CB.
+        changes = {
+            ref: env.structure.geometry.position(c.atom_index(ref))
+            for ref in fit.targets
+        }
+        if not fit.is_plausible(anchors, changes, admitted=admitted.positions):
+            raise GeometryPlacementError(
+                "implausible backbone geometry on the current structure"
+            )
+    candidate = _Candidate(changes, anchors, {})
+    fitted = anchors | changes
+    for rid, site in sites.items():
+        points = {r.atom_name: p for r, p in fitted.items() if r.residue_id == rid}
+        if (left := env.left.get(rid)) is not None:
+            carbon = AtomRef(left.residue_id, "C")
+            if (p := changes.get(carbon, anchors.get(carbon))) is not None:
+                points["-C"] = p
+        _attached_hydrogens(
+            site, candidate, env, points, check_existing=admitted is not None
+        )
     for ref, position in changes.items():
         env.check_contacts(ref, position, changes)
     return candidate
 
 
 def _attached_hydrogens(
+    site: ResidueSite,
     candidate: _Candidate,
     env: BackboneEnvironment,
     points: dict[str, Vec3],
+    *,
+    check_existing: bool,
 ) -> None:
-    site = candidate.site
     s = env.structure
     ca_ref = AtomRef(site.residue_id, "CA")
     alpha_slots = [
@@ -124,7 +137,7 @@ def _attached_hydrogens(
         if a.is_hydrogen()
         and env.hydrogen_parent(AtomRef(site.residue_id, a.name)) == ca_ref
     ]
-    if "CA" in candidate.names and (
+    if ca_ref in candidate.changes and (
         len(alpha_slots) != len(set(alpha_slots))
         or len(alpha_slots) > (2 if site.component_id == "GLY" else 1)
     ):
@@ -132,7 +145,7 @@ def _attached_hydrogens(
             "multiple hydrogens claim the same alpha-carbon vertex"
         )
     gly_vertices: dict[str, int] = {}
-    if site.component_id == "GLY" and "CA" in candidate.names:
+    if site.component_id == "GLY" and ca_ref in candidate.changes:
         labels = set(alpha_slots) & {"HA1", "HA2", "HA3", "1HA", "2HA"}
         if labels & {"1HA", "2HA"}:
             gly_vertices = {"1HA": 0, "2HA": 1}
@@ -151,13 +164,13 @@ def _attached_hydrogens(
         if attached is None:
             raise GeometryPlacementError("unassigned or ambiguous hydrogen attachment")
         parent = attached.atom_name
-        if parent not in candidate.names:
+        if attached not in candidate.changes:
             continue
         idx = s.constitution.atom_index(ref)
         g = s.geometry.atom_geometry(idx)
-        if parent == "C":
-            raise GeometryPlacementError("hydrogen attached to the carbonyl carbon")
-        if g.occupancy > 0:
+        if parent in {"C", "O"}:
+            raise GeometryPlacementError("hydrogen attached to a peptide carbonyl")
+        if g.occupancy > 0 or (check_existing and g.occupancy == 0):
             if not env.fits_hydrogen_parent(
                 ref, g.position, attached, points[parent], candidate.changes
             ):
@@ -175,7 +188,22 @@ def _attached_hydrogens(
                     raise GeometryPlacementError(
                         "incompatible retained hydrogen direction"
                     )
-            candidate.anchors[ref] = g.position
+            elif parent == "N" and not all(
+                key in points
+                and env.fits_hydrogen_angle(
+                    attached, points[parent], g.position, points[key]
+                )
+                for key in ("-C", "CA")
+            ):
+                raise GeometryPlacementError(
+                    "incompatible retained amide hydrogen direction"
+                )
+            if g.occupancy > 0:
+                candidate.anchors[ref] = g.position
+            else:
+                # Already modeled or added during preparation. Check its actual
+                # position and contacts, without placing or withholding it again.
+                candidate.changes[ref] = g.position
         elif g.occupancy != 0 or ref in env.protected:
             raise GeometryPlacementError("unusable hydrogen with declared attachment")
         elif parent == "CA" and {"N", "C", "CB"} <= points.keys() and slot == "HA":
@@ -188,7 +216,7 @@ def _attached_hydrogens(
             if norm < 1e-6:
                 raise GeometryPlacementError("undetermined alpha hydrogen")
             candidate.changes[ref] = Vec3.coerce(ca + 1.09 * ray / norm)
-        elif parent == "CA" and slot in gly_vertices:
+        elif parent == "CA" and slot in gly_vertices and {"C", "N"} <= points.keys():
             pair = TetrahedralCenter(points["C"], points["N"], points["CA"]).pair()
             candidate.changes[ref] = pair[gly_vertices[slot]]
         else:
@@ -201,7 +229,91 @@ def _attached_hydrogens(
                 raise GeometryPlacementError(
                     "cannot withhold explicitly bonded " + atom.name
                 )
-            candidate.withheld[atom.name] = AtomRef(site.residue_id, parent)
+            candidate.withheld[ref] = attached
+
+
+def _collisions(
+    candidates: dict[BackboneFit, _Candidate], env: BackboneEnvironment
+) -> dict[BackboneFit, str]:
+    failures: dict[BackboneFit, str] = {}
+    proposed_cells: dict[tuple[int, ...], list[tuple[BackboneFit, AtomRef, Vec3]]] = (
+        defaultdict(list)
+    )
+    for i, candidate in candidates.items():
+        for ref, point in candidate.changes.items():
+            cell = env.cell(point)
+            for offset in product((-1, 0, 1), repeat=3):
+                key = tuple(a + b for a, b in zip(cell, offset, strict=True))
+                for j, other, q in proposed_cells.get(key, ()):
+                    poses = candidate.changes
+                    if j != i:
+                        poses = poses | candidates[j].changes
+                    if env.clash(ref, point, other, q, poses):
+                        failures[i] = failures[j] = (
+                            f"colliding backbone placements: {ref.display_token()} and {other.display_token()}"
+                        )
+            proposed_cells[cell].append((i, ref, point))
+    return failures
+
+
+@dataclass(slots=True)
+class _AdmittedBackbones:
+    source: ProteinStructure
+    library: ComponentLibrary
+    targets: frozenset[AtomRef]
+    accepted: dict[BackboneFit, BackbonePlacement]
+    _last: tuple[ProteinStructure, dict[AtomRef, str]] | None = None
+
+    def branch_refusals(self, structure: ProteinStructure) -> dict[AtomRef, str]:
+        # Many planning and reporting consumers ask about the same immutable carrier.
+        last = self._last
+        if last is not None and last[0] is structure:
+            return last[1]
+        supported = {
+            fit
+            for fit, placement in self.accepted.items()
+            if placement.keeps_fitted_frame(structure, self.source)
+        }
+        failures = {
+            fit.targets[0]: "backbone frame or atom identity changed"
+            for fit in self.accepted.keys() - supported
+        }
+        if supported:
+            env = BackboneEnvironment(structure, self.library)
+            current = set(
+                BackboneFit.connected(
+                    self.targets, structure.constitution.iter_residues(), env.right
+                )
+            )
+            for fit in supported - current:
+                failures[fit.targets[0]] = "verified peptide path changed"
+            candidates: dict[BackboneFit, _Candidate] = {}
+            reintroduced = {
+                held.parent
+                for held in self.source.provenance.withheld_backbone_hydrogens
+                if structure.constitution.resolve_atom_index(
+                    held.original.source_identity.atom_ref
+                )
+                is not None
+            }
+            for fit, placement in self.accepted.items():
+                if fit not in supported or fit not in current:
+                    continue
+                if not reintroduced.isdisjoint(fit.targets):
+                    failures[fit.targets[0]] = "withheld backbone hydrogen reintroduced"
+                    continue
+                try:
+                    candidates[fit] = _propose(
+                        fit, env, self.library, admitted=placement
+                    )
+                except (GeometryPlacementError, np.linalg.LinAlgError) as error:
+                    failures[fit.targets[0]] = str(error)
+            failures.update(
+                (fit.targets[0], reason)
+                for fit, reason in _collisions(candidates, env).items()
+            )
+        self._last = (structure, failures)
+        return failures
 
 
 def rebuild_selected_backbones(
@@ -226,49 +338,18 @@ def rebuild_selected_backbones(
         return TransformationResult(structure=structure, repairs=(), issues=()), None
 
     env = BackboneEnvironment(structure, library)
-    failures: dict[ResidueId, str] = {}
-    candidates: dict[ResidueId, _Candidate] = {}
-    for left, right in env.right.items():
-        if selections.get(left, frozenset()) & {"CA", "C", "O"} and selections.get(
-            right.residue_id, frozenset()
-        ) & {"N", "CA"}:
-            failures[left] = failures[right.residue_id] = (
-                "unsupported coupled cross-junction mask"
-            )
-    for rid, names in selections.items():
-        site = c.residue_site_at(c.residue_index(rid))
-        if rid in failures:
-            continue
-        if names == {"O"}:
-            failures[rid] = (
-                "isolated carbonyl oxygen placement has not met the positional error bound"
-            )
-            continue
-        if library.get(site.component_id) is None:
-            failures[rid] = "no component template"
-            continue
-        try:
-            candidates[rid] = _propose(site, names, env)
-        except (GeometryPlacementError, np.linalg.LinAlgError) as error:
-            failures[rid] = str(error)
-
-    proposed_cells: dict[tuple[int, ...], list[tuple[AtomRef, Vec3]]] = defaultdict(
-        list
+    targets = frozenset(
+        AtomRef(rid, k) for rid, names in selections.items() for k in names
     )
-    for candidate in candidates.values():
-        for ref, point in candidate.changes.items():
-            cell = env.cell(point)
-            for offset in product((-1, 0, 1), repeat=3):
-                key = tuple(a + b for a, b in zip(cell, offset, strict=True))
-                for other, q in proposed_cells.get(key, ()):
-                    poses = candidate.changes
-                    if other.residue_id != ref.residue_id:
-                        poses = poses | candidates[other.residue_id].changes
-                    if env.clash(ref, point, other, q, poses):
-                        failures[ref.residue_id] = failures[other.residue_id] = (
-                            "colliding backbone placements"
-                        )
-            proposed_cells[cell].append((ref, point))
+    fits = tuple(BackboneFit.connected(targets, c.iter_residues(), env.right))
+    failures: dict[BackboneFit, str] = {}
+    candidates: dict[BackboneFit, _Candidate] = {}
+    for fit in fits:
+        try:
+            candidates[fit] = _propose(fit, env, library)
+        except (GeometryPlacementError, np.linalg.LinAlgError) as error:
+            failures[fit] = str(error)
+    failures.update(_collisions(candidates, env))
 
     records = {
         r.source_identity: r for r in structure.provenance.original_backbone_coordinates
@@ -279,48 +360,64 @@ def rebuild_selected_backbones(
     }
     events: list[RepairEvent] = []
     issues: list[ValidationIssue] = []
-    placements: dict[ResidueId, BackbonePlacement] = {}
+    placements: dict[ResidueId, list[BackbonePlacement]] = defaultdict(list)
+    writes: dict[ResidueId, dict[str, Vec3]] = defaultdict(dict)
+    withheld: dict[ResidueId, dict[str, AtomRef]] = defaultdict(dict)
+    accepted: dict[BackboneFit, BackbonePlacement] = {}
+    for fit in fits:
+        local: dict[ResidueId, set[str]] = defaultdict(set)
+        for ref in fit.targets:
+            local[ref.residue_id].add(ref.atom_name)
+        reason = failures.get(fit)
+        positions: dict[AtomRef, Vec3] = {}
+        if reason is None:
+            candidate = candidates[fit]
+            positions = candidate.anchors | candidate.changes
+            for ref, point in candidate.changes.items():
+                writes[ref.residue_id][ref.atom_name] = point
+            for ref, parent in candidate.withheld.items():
+                withheld[ref.residue_id][ref.atom_name] = parent
+        for rid, names in local.items():
+            site = c.residue_site_at(c.residue_index(rid))
+            placement = BackbonePlacement(
+                site.component_id, frozenset(names), positions, reason, fit.targets[0]
+            )
+            placements[rid].append(placement)
+            if reason is None:
+                accepted[fit] = placement
+            if reason is not None:
+                issues.append(
+                    ValidationIssue.for_residue(
+                        kind=ValidationIssueKind.BACKBONE_REBUILD_REFUSED,
+                        severity=IssueSeverity.WARNING,
+                        residue_id=rid,
+                        component_id=site.component_id,
+                        atom_names=tuple(sorted(names)),
+                        message=reason,
+                    )
+                )
     facets = []
-    for rid, names in selections.items():
+    for rid, changes in writes.items():
         idx = c.residue_index(rid)
         site = c.residue_site_at(idx)
-        if rid in failures:
-            placements[rid] = BackbonePlacement(
-                site.component_id, names, {}, failures[rid]
-            )
-            issues.append(
-                ValidationIssue.for_residue(
-                    kind=ValidationIssueKind.BACKBONE_REBUILD_REFUSED,
-                    severity=IssueSeverity.WARNING,
-                    residue_id=rid,
-                    component_id=site.component_id,
-                    atom_names=tuple(sorted(names)),
-                    message=failures[rid],
-                )
-            )
-            continue
-        cand = candidates[rid]
-        changes = cand.changes
-        placements[rid] = BackbonePlacement(
-            site.component_id, names, {**cand.anchors, **changes}, None
-        )
+        removed = withheld.get(rid, {})
         old = structure.residue_geometry(idx)
         moved = {
-            ref.atom_name: old.atom_geometry(ref.atom_name).with_position(p)
-            for ref, p in changes.items()
-            if p.distance_to(old.position(ref.atom_name)) > _FILE_PRECISION
+            name: old.atom_geometry(name).with_position(p)
+            for name, p in changes.items()
+            if p.distance_to(old.position(name)) > BACKBONE_COORDINATE_TOLERANCE
         }
-        if not moved and not cand.withheld:
+        if not moved and not removed:
             continue
-        for k in (*moved, *cand.withheld):
+        for k in (*moved, *removed):
             g = old.atom_geometry(k)
             identity = SourceAtomIdentity(AtomRef(rid, k), site.component_id, g.altloc)
             records.setdefault(
                 identity,
                 ZeroOccupancyOmission(identity, site.atom_site(k).element_identity, g),
             )
-            if k in cand.withheld:
-                parent = cand.withheld[k]
+            if k in removed:
+                parent = removed[k]
                 bond = structure.topology.bond_between(
                     c.atom_index(identity.atom_ref), c.atom_index(parent)
                 )
@@ -335,12 +432,12 @@ def rebuild_selected_backbones(
         after = old.with_atom_geometries(moved.items())
         facets.append(
             (
-                site.without_atom_sites(cand.withheld),
-                after.without_atoms(cand.withheld),
+                site.without_atom_sites(removed),
+                after.without_atoms(removed),
                 tuple(
                     (k, v)
                     for k, v in structure.residue_formal_charge_by_atom_name(idx)
-                    if k not in cand.withheld
+                    if k not in removed
                 ),
             )
         )
@@ -353,13 +450,13 @@ def rebuild_selected_backbones(
                     atom_names=tuple(sorted(moved)),
                 )
             )
-        if cand.withheld:
+        if removed:
             events.append(
                 RepairEvent.for_residue(
                     kind=RepairEventKind.HYDROGENS_REMOVED,
                     residue_id=rid,
                     component_id=site.component_id,
-                    atom_names=tuple(sorted(cand.withheld)),
+                    atom_names=tuple(sorted(removed)),
                     details="Undetermined zero-occupancy dependent hydrogen",
                 )
             )
@@ -374,4 +471,8 @@ def rebuild_selected_backbones(
         )
     return TransformationResult(
         structure=result, repairs=tuple(events), issues=tuple(issues)
-    ), BackboneAvailability(result, placements)
+    ), BackboneAvailability(
+        result,
+        {rid: tuple(ps) for rid, ps in placements.items()},
+        _AdmittedBackbones(result, library, targets, accepted).branch_refusals,
+    )

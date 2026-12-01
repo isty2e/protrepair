@@ -27,7 +27,13 @@ _CORPUS = Path(__file__).parents[1] / "fixtures/corpus"
 
 
 def _masked_input(
-    entry, *, declared=False, pose="native", isotope="H", beta_angle=None
+    entry,
+    *,
+    declared=False,
+    pose="native",
+    isotope="H",
+    beta_angle=None,
+    mask_parent=False,
 ):
     n, h_res, parent, h_name = (
         (24, 25, "N", "H") if entry == "1div" else (40, 40, "CA", "HA")
@@ -66,6 +72,8 @@ def _masked_input(
         )
     elif pose == "coincident":
         h.pos = carbon.pos
+    elif pose == "zero_hydrogen":
+        h.occ, h.pos = 0.0, gemmi.Position(-70, 80, -90)
     elif pose == "unrelated":
         next(a for a in residues[n + 3] if a.name == "H").pos = carbon.pos
     if isotope != "H":
@@ -88,12 +96,14 @@ def _masked_input(
         connect(h_res, parent, h_res, h.name)
     if pose == "other_parent":
         connect(h_res, "CB", h_res, h.name)
+    elif pose == "substituted_nitrogen":
+        connect(h_res, "N", h_res, "CB")
     if pose == "surplus":
         extra = h.clone()
         extra.name = "H2"
         extra.pos = gemmi.Position(-80, -80, -80)
         residues[h_res].add_atom(extra)
-    for atom in (carbon, moving):
+    for atom in (heavy,) if mask_parent else (carbon, moving):
         atom.occ, atom.pos = 0.0, gemmi.Position(80, -80, 120)
     doc = st.make_mmcif_document()
     if isotope == "T":
@@ -103,6 +113,67 @@ def _masked_input(
             if row[1] == h.name:
                 row[0] = "T"
     return read_structure_string(doc.as_string(), FileFormat.MMCIF)
+
+
+@pytest.mark.parametrize("isotope", ("H", "D", "T"))
+@pytest.mark.parametrize("pose", ("native", "bent"))
+@pytest.mark.parametrize("declared", (False, True))
+def test_rebuilt_nitrogen_must_fit_the_retained_amide_hydrogen(isotope, pose, declared):
+    src = _masked_input(
+        "1div", isotope=isotope, pose=pose, declared=declared, mask_parent=True
+    )
+    out, binding = rebuild_selected_backbones(src, build_default_component_library())
+    rid = ResidueId("A", 25)
+    idx = src.constitution.residue_index(rid)
+    original, current = src.residue_geometry(idx), out.structure.residue_geometry(idx)
+    assert binding is not None
+    assert current.atom_geometry(isotope) == original.atom_geometry(isotope)
+    assert out.structure.topology == src.topology
+    if pose == "native":
+        assert binding.placements[rid][0].reason is None
+        assert [e.atom_names for e in out.repairs] == [("N",)]
+        assert current.atom_geometry("N") == original.atom_geometry("N").with_position(
+            current.position("N")
+        )
+    else:
+        assert (
+            binding.placements[rid][0].reason
+            == "incompatible retained amide hydrogen direction"
+        )
+        assert not out.repairs and current == original
+
+
+@pytest.mark.parametrize("pose", ("substituted_nitrogen", "surplus"))
+def test_nitrogen_fit_refuses_a_nonstandard_amide_valence(pose):
+    src = _masked_input("1div", pose=pose, mask_parent=True)
+    out, binding = rebuild_selected_backbones(src, build_default_component_library())
+    assert binding is not None
+    assert (
+        binding.placements[ResidueId("A", 25)][0].reason
+        == "incompatible peptide nitrogen chemistry"
+    )
+    assert out.structure == src and not out.repairs
+
+
+@pytest.mark.parametrize("declared", (False, True))
+def test_zero_amide_isotope_is_not_left_on_the_previous_nitrogen_frame(declared):
+    src = _masked_input(
+        "1div", isotope="D", pose="zero_hydrogen", declared=declared, mask_parent=True
+    )
+    out, binding = rebuild_selected_backbones(src, build_default_component_library())
+    rid = ResidueId("A", 25)
+    assert binding is not None
+    if declared:
+        assert (
+            binding.placements[rid][0].reason == "cannot withhold explicitly bonded D"
+        )
+        assert out.structure == src and not out.repairs
+    else:
+        assert binding.placements[rid][0].reason is None
+        (record,) = out.structure.provenance.withheld_backbone_hydrogens
+        assert record.original.source_identity.atom_ref == AtomRef(rid, "D")
+        assert record.original.geometry.occupancy == 0
+        assert out.structure.constitution.resolve_atom_index(AtomRef(rid, "D")) is None
 
 
 @pytest.mark.parametrize("declared", (False, True))
@@ -256,8 +327,8 @@ def test_refused_neighbor_does_not_change_contact_exclusions_in_either_order(
     backward, second = rebuild_selected_backbones(source, lib)
     assert first is not None and second is not None
     assert first.placements == second.placements
-    assert first.placements[ResidueId("A", 24)].reason is None
-    assert first.placements[rid].reason
+    assert first.placements[ResidueId("A", 24)][0].reason is None
+    assert first.placements[rid][0].reason
     assert forward.structure == backward.structure
 
 
@@ -342,6 +413,46 @@ def test_three_bonds_across_a_verified_peptide_exempt_heavy_atoms_only():
     assert env.clash(next_h, h, ca, close, {ca: close})
 
 
+@pytest.mark.parametrize("isotope", ("H", "D", "T"))
+@pytest.mark.parametrize(
+    ("acceptor_name", "angle", "distance", "clashes"),
+    (
+        ("O", 160, 1.75, False),
+        ("O", 100, 1.75, True),
+        ("O", 160, 1.55, True),
+        ("N", 160, 1.75, True),
+    ),
+)
+def test_nonbonded_contact_uses_the_posed_donor_and_acceptor(
+    isotope, acceptor_name, angle, distance, clashes
+):
+    s = _masked_input("1div", isotope=isotope, mask_parent=True, declared=True)
+    rid = ResidueId("A", 25)
+    h, donor = (AtomRef(rid, name) for name in (isotope, "N"))
+    acceptor = AtomRef(ResidueId("A", 28), acceptor_name)
+    hp = Vec3(40, 40, 40)
+    ap = hp.with_offset(distance, 0, 0)
+    # A plausible source donor would qualify even the bent trial if used by mistake.
+    raw = hp.with_offset(-1, 0, 0)
+    rg = s.residue_geometry(s.constitution.residue_index(rid))
+    s = s.with_updated_residue_geometries(
+        [
+            (
+                rid,
+                rg.with_atom_geometries(
+                    [("N", rg.atom_geometry("N").with_position(raw))]
+                ),
+            )
+        ]
+    )
+    env = BackboneEnvironment(s, build_default_component_library())
+    dp = hp.with_offset(cos(radians(angle)), sin(radians(angle)), 0)
+    proposed = {h: hp, donor: dp, acceptor: ap}
+    assert env.clash(h, hp, acceptor, ap, proposed) is clashes
+    assert env.clash(acceptor, ap, h, hp, proposed) is clashes
+    assert env.clash(h, hp, acceptor, ap, {h: hp, acceptor: ap})
+
+
 @pytest.mark.parametrize(
     "relationship", (BondRelationshipType.COVALENT, BondRelationshipType.UNKNOWN)
 )
@@ -381,12 +492,12 @@ def test_template_projection_cannot_unprotect_an_untyped_backbone_bond(relations
     assert avail is not None
     if relationship is BondRelationshipType.UNKNOWN:
         assert (
-            avail.placements[rid].reason
+            avail.placements[rid][0].reason
             == "unsupported or externally bound backbone site"
         )
         assert out.structure is s
     else:
-        assert avail.placements[rid].reason is None
+        assert avail.placements[rid][0].reason is None
     assert out.structure.topology == topology
 
 
@@ -398,7 +509,7 @@ def test_coupled_alpha_carbon_fit_checks_a_beta_hydrogen_angle(declared, angle):
         src, build_default_component_library()
     )
     assert availability is not None
-    reason = availability.placements[ResidueId("A", 40)].reason
+    reason = availability.placements[ResidueId("A", 40)][0].reason
     if angle == 82:
         assert reason == "steric clash with A:40.HB2"
         assert not result.repairs

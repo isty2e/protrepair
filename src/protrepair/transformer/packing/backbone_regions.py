@@ -25,7 +25,6 @@ from typing_extensions import Self
 
 from protrepair.chemistry.component.defaults import build_default_component_library
 from protrepair.chemistry.component.library import ComponentLibrary
-from protrepair.chemistry.standard.components import build_standard_component_library
 from protrepair.diagnostics.clashes import (
     ClashPolicy,
     StericClash,
@@ -51,6 +50,7 @@ from protrepair.transformer.packing.faspr.backend import (
     FASPR_ALPHABET,
     FasprPackingBackend,
     PackingBackendError,
+    faspr_missing_heavy_atoms,
     validate_faspr_residue_site,
 )
 from protrepair.transformer.packing.faspr.selection import (
@@ -442,7 +442,7 @@ def _plan_regions(
             residue_id = site.residue_id
             if residue_id in omitted or residue_id in active_set:
                 continue
-            missing = _missing_heavy_atoms(site)
+            missing = faspr_missing_heavy_atoms(site)
             if missing:
                 omitted[residue_id] = (
                     "incomplete side chain cannot be held fixed "
@@ -901,15 +901,6 @@ def _chain_neighbors(plan: PackingPlan) -> dict[ResidueId, tuple[ResidueId, ...]
                 ids[max(index - 1, 0) : index] + ids[index + 1 : index + 2]
             )
     return neighbors
-
-
-def _missing_heavy_atoms(site: ResidueSite) -> tuple[str, ...]:
-    template = build_standard_component_library().require(site.component_id)
-    return tuple(
-        name
-        for name in template.expected_polymer_heavy_atom_names()
-        if not site.has_atom_site(name)
-    )
 
 
 def _point(geometry: ResidueGeometry, atom_name: str) -> np.ndarray:

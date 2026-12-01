@@ -1,8 +1,10 @@
 """Rotatable-hydrogen orientation primitives and packed environments."""
 
+from bisect import bisect_left, bisect_right
 from collections.abc import Sequence
 from dataclasses import dataclass
 from math import isfinite
+from operator import attrgetter
 
 from protrepair.chemistry import (
     HydrogenSemantics,
@@ -221,6 +223,7 @@ def build_rotatable_hydrogen_environments(
     residues: tuple[CompletionResiduePayload, ...],
     templates: Sequence[ResidueTemplate | None],
     polar_chemistry: PolarContactChemistry,
+    fixed_hydrogens: tuple[Vec3, ...] = (),
 ) -> tuple[RotatableHydrogenEnvironment, ...]:
     """Pack per-residue interaction environments for rotatable hydrogen search.
 
@@ -232,6 +235,8 @@ def build_rotatable_hydrogen_environments(
         Aligned placement templates and partial-charge parameters.
     polar_chemistry : PolarContactChemistry
         Current full-structure chemistry, before H are omitted from payloads.
+    fixed_hydrogens : tuple[Vec3, ...], optional
+        Stationary H/D/T on residues with a backbone repair, including other chains.
 
     Returns
     -------
@@ -271,6 +276,8 @@ def build_rotatable_hydrogen_environments(
         )
 
     environments: list[RotatableHydrogenEnvironment] = []
+    x_coord = attrgetter("x")
+    fixed = sorted(fixed_hydrogens, key=x_coord)
     for residue_index, (
         residue,
         template,
@@ -323,6 +330,9 @@ def build_rotatable_hydrogen_environments(
                 max_hydrogen_site_interaction_horizon_angstrom
             ),
         )
+        reach = interaction_radius_sq**0.5
+        start = bisect_left(fixed, donor_position.x - reach, key=x_coord)
+        stop = bisect_right(fixed, donor_position.x + reach, key=x_coord)
 
         for site in environment_sites:
             if site.residue_index == residue_index:
@@ -354,6 +364,11 @@ def build_rotatable_hydrogen_environments(
                 charges=tuple(charges),
                 sigmas_nm=tuple(sigmas_nm),
                 epsilons_kj_mol=tuple(epsilons_kj_mol),
+                fixed_hydrogens=tuple(
+                    point
+                    for point in fixed[start:stop]
+                    if point.distance_to(donor_position) <= reach
+                ),
                 local_sites=_rotatable_hydrogen_local_sites(
                     residue=residue,
                     template=template,

@@ -150,8 +150,8 @@ def run_normalized_workflow(
         ):
             usable = frozenset(
                 rid
-                for rid, placement in availability.placements.items()
-                if placement.reason is None
+                for rid, placements in availability.placements.items()
+                if all(p.reason is None for p in placements)
             )
             normalized_structure, deferred_issues = revisit_sidechain_omissions(
                 normalized_structure, usable
@@ -267,14 +267,17 @@ def run_normalized_workflow(
                     residue_id=rid,
                     component_id=placement.component,
                     atom_names=tuple(sorted(placement.targets)),
-                    message="backbone placement no longer matches its anchors or residue identity on the selected structure",
+                    message=f"backbone placement no longer matches the selected structure: {reason}",
                 )
-                for rid, placement in availability.placements.items()
+                for rid, placements in availability.placements.items()
+                for placement in placements
                 if placement.reason is None
                 and (
-                    availability.placement_for(result.structure, rid) is None
-                    or availability.unresolved(result.structure, rid)
+                    reason := availability.placement_refusal(
+                        result.structure, placement
+                    )
                 )
+                is not None
             )
         )
 

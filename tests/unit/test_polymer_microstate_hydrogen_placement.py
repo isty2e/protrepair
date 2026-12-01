@@ -9,6 +9,10 @@ from rdkit import Chem
 from rdkit.Chem import rdForceFieldHelpers
 
 from protrepair.chemistry import build_default_component_library
+from protrepair.chemistry.microstate.bound_protonation import (
+    BoundSiteProtonations,
+    site_protonation_run,
+)
 from protrepair.chemistry.microstate.catalog import (
     PolymerChemicalSite,
     standard_microstate_candidates,
@@ -26,6 +30,7 @@ from protrepair.chemistry.microstate.resolution import (
     MicrostateConstraints,
     MicrostateSelectionBasis,
 )
+from protrepair.chemistry.microstate.selection import SiteProtonation
 from protrepair.chemistry.standard.components import build_standard_component_library
 from protrepair.errors import RdkitUnavailableError
 from protrepair.geometry import GeometryPlacementError, Vec3
@@ -331,14 +336,14 @@ def test_modified_terminal_placement_preserves_canonical_selenium_identity() -> 
     assert repaired.provenance.ingress is source.provenance.ingress
 
 
-def _with_original_h(source, component, name, element, parent):
+def _with_original_h(source, component, name, element, parent, *, occupancy=0.7):
     residue_id, _site_value = _site(source, component)
     residue_index = source.constitution.residue_index(residue_id)
     residue = source.constitution.residue_site_at(residue_index)
     geometry = source.residue_geometry(residue_index)
     h_geometry = AtomGeometry(
         Vec3.from_iterable(geometry.position(parent).to_array() + (1.0, 0.0, 0.0)),
-        0.7,
+        occupancy,
         12.0,
     )
     changed = source.with_updated_residue_facets(
@@ -381,6 +386,38 @@ def test_original_h_identity_scalars_and_geometry_authority(
     assert (
         repaired.provenance.ingress.observation
         is original.provenance.ingress.observation
+    )
+
+
+@pytest.mark.parametrize("occupancy", [0.0, 1.0])
+def test_requested_reposition_cannot_promote_an_observed_zero(source, occupancy):
+    src, rid = _with_original_h(source, "HIS", "HD1", "H", "ND1", occupancy=occupancy)
+    ref = AtomRef(rid, "HD1")
+    request = SiteProtonation(
+        rid,
+        PolymerChemicalSite.SIDECHAIN,
+        site_charge=0,
+        parent_hydrogens={"ND1": 1, "NE2": 0},
+    )
+    with site_protonation_run(BoundSiteProtonations.bind(src, (request,))):
+        prepared = AminoAcidPreparation(
+            PolymerMicrostateContext(src), build_standard_component_library()
+        )
+        assert all(
+            t.site.kind is not PolymerChemicalSite.SIDECHAIN
+            for t in prepared.ordinary_hydrogen_targets_for(rid)
+        )
+        patch = _place(src, "HIS", rebuild_existing=True)
+        result = apply_polymer_microstate_patches(src, (patch,))
+    assert patch.resolution.basis is MicrostateSelectionBasis.REQUESTED
+    assert ref.atom_name in patch.reposition_hydrogens
+    entry = next(h for h in patch.hydrogens if h.atom.name == ref.atom_name)
+    written = result.geometry.atom_geometry(result.constitution.atom_index(ref))
+    assert written == src.geometry.atom_geometry(src.constitution.atom_index(ref))
+    assert entry.confirms_position(written) is (occupancy > 0)
+    assert entry.confirms_position(replace(written, occupancy=1.0)) is (occupancy > 0)
+    assert not entry.confirms_position(
+        written.with_position(written.position.with_offset(1, 0, 0))
     )
 
 

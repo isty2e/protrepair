@@ -20,8 +20,8 @@ resolution and scope boundaries.
 
 ## Rebuild Zero-Occupancy Backbone Atoms
 
-To rebuild an existing zero-occupancy carbonyl carbon, or a zero-occupancy
-alpha carbon and carbonyl carbon together, request a backbone repair:
+To rebuild zero-occupancy backbone atoms (`N`, `CA`, `C`, or `O`) in a
+partially observed residue of the selected conformer:
 
 ```python
 from pathlib import Path
@@ -34,24 +34,41 @@ result = process_structure(
 )
 ```
 
-The fit uses positive-occupancy atoms of the selected conformer and a verified
-peptide neighbor. A successful fit changes the coordinates but keeps their
-zero occupancies and B factors. Look for `backbone_atoms_rebuilt` in
-`result.repairs`. If the anchors are insufficient, the geometry conflicts
-with the surrounding structure, or the pattern of zero atoms is unsupported,
-the original coordinates stay in place and `result.issues` gives the reason.
-In particular, an isolated zero-occupancy O or N is not rebuilt. An absent
-atom still belongs to ordinary completion.
+The repair fits peptide planes and the geometry around each alpha carbon to
+positive-occupancy atoms, which stay fixed. For example, the observed `CA`,
+`C`, and next residue's `N` can locate a zero-occupancy carbonyl `O` across
+a verified peptide link. When the same template constrains several
+zero-occupancy atoms, the repair fits them together, even across residues.
+An atom with no coordinate row still belongs to ordinary completion.
+
+Inspect a modeled carbonyl when several atoms in its peptide plane needed
+repair: even a fit with plausible bond lengths and angles can point the oxygen
+in the wrong direction.
+
+Look for `backbone_atoms_rebuilt` in `result.repairs`. The new coordinates
+keep their original occupancies and B factors. If the anchors cannot
+distinguish two placements, a necessary peptide link is unverified, or the
+fit conflicts with the surrounding structure, the affected atoms keep their
+coordinates and `result.issues` gives the reason. Independent fits continue.
 
 A nearby hydrogen does not need an explicit bond record if its name and the
 residue chemistry identify its parent. For example, a carbonyl C can be close
 to the next residue's amide H. The repair checks the N-H length and C-N-H
 angle before accepting that contact, even when the file lists the N-H bond.
 It uses the same check for D and T and does not add inferred bonds to the output.
+For a hydrogen bonded to a different donor, the repair checks the proposed
+coordinates against the [polar contact rules](radius-policy.md#polar-contacts).
 
-If you also request side-chain packing, FASPR can pack regions that do not
-depend on an unresolved backbone. Check `result.issues` for
-`packing_region_refused` before treating the request as fully applied.
+If you also request side-chain packing, FASPR may move an observed side-chain
+atom that helped locate the backbone, such as `CB`. The workflow checks the
+original backbone placement against the packed structure. A new clash can
+invalidate the placement; moving `CB` alone need not.
+If packing removes hydrogens, it reports `packing_invalidated_hydrogens`
+separately.
+
+When a fixed neighbor is missing side-chain atoms or a backbone could not be
+rebuilt, FASPR can still pack targets that do not depend on that residue. Check
+`result.issues` for `packing_region_refused` to see which targets it skipped.
 
 ## Request Only The State Changes You Need
 

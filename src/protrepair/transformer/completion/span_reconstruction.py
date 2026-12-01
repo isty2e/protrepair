@@ -1402,9 +1402,8 @@ def _source_span_boundary_failure(
     for anchor_id in scope.anchor_residue_ids():
         anchor = structure.constitution.residue_or_ligand(anchor_id)
         availability = active_backbone_availability()
-        if (
-            availability is not None
-            and availability.placement_for(structure, anchor_id) is not None
+        if availability is not None and availability.placements_for(
+            structure, anchor_id
         ):
             return SpanReconstructionFailure(
                 SpanReconstructionFailureKind.MISSING_BACKBONE_CONTEXT,

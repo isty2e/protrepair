@@ -277,7 +277,10 @@ def _place_site_hydrogens(
             assert parent_geometry is not None
             generated.append(
                 MicrostateHydrogenPlacement(
-                    atom, parent, parent_geometry.with_position(position)
+                    atom,
+                    parent,
+                    parent_geometry.with_position(position),
+                    generated_position=True,
                 )
             )
         placements += tuple(generated)

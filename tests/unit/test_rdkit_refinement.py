@@ -566,6 +566,33 @@ def test_refine_local_region_wraps_rdkit_sanitize_failures() -> None:
         continuous_rdkit.Chem.SanitizeMol = original_sanitize
 
 
+@pytest.mark.skipif(not RDKIT_AVAILABLE, reason="requires RDKit")
+@pytest.mark.parametrize("operation", ["Initialize", "Minimize"])
+def test_force_field_execution_failure_keeps_the_native_cause(monkeypatch, operation):
+    native_failure = RuntimeError("bad direction in linearSearch")
+    original_builder = continuous_rdkit.build_rdkit_force_field
+
+    def fail(*args, **kwargs):
+        raise native_failure
+
+    def failing_field(*args, **kwargs):
+        field = original_builder(*args, **kwargs)
+        monkeypatch.setattr(field, operation, fail)
+        return field
+
+    monkeypatch.setattr(continuous_rdkit, "build_rdkit_force_field", failing_field)
+    spec = DirectRegionTransformationSpec(
+        scope_spec=LocalScopeSpec.from_atoms((AtomRef(ResidueId("A", 1), "H1"),)),
+        force_field=ContinuousRelaxationForceField.UFF,
+        config=ContinuousRelaxationConfig(context_radius_angstrom=2.5),
+    )
+    with pytest.raises(RefinementError, match="bad direction in linearSearch") as exc:
+        transform_local_region(
+            build_toy_structure(), spec, component_library=build_toy_component_library()
+        )
+    assert exc.value.__cause__ is native_failure
+
+
 def test_refine_local_region_wraps_natural_uff_parameterization_failures() -> None:
     """Chemically impossible local graphs should still surface one refinement error."""
 
