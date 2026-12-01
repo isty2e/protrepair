@@ -1,5 +1,6 @@
 """Opt-in backbone coordinate replacement through the public workflow."""
 
+from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 from types import MappingProxyType
@@ -18,11 +19,20 @@ from protrepair.scope import WholeStructureScope
 from protrepair.state import BackboneHeavyAtomCompletenessState, HydrogenCoverageState
 from protrepair.structure import AtomRef, FileFormat, ResidueId
 from protrepair.structure.aggregate import ProteinStructure
+from protrepair.structure.backbone_availability import (
+    backbone_repair_run,
+    unresolved_atom_names,
+)
 from protrepair.structure.provenance import StructureIngress
 from protrepair.structure.topology import BondProvenance, StructureTopology
 from protrepair.transformer.completion.backbone_rebuild import (
     rebuild_selected_backbones,
 )
+from protrepair.transformer.completion.hydrogen.core import (
+    materialize_hydrogens_core,
+)
+from protrepair.transformer.completion.hydrogen.scoring import RotatableHydrogenSearch
+from protrepair.transformer.packing import PackingScope, PackingSpec
 from protrepair.workflow.contracts import (
     LigandPolicy,
     PolymerChemicalSite,
@@ -52,7 +62,13 @@ _MASK = MappingProxyType(
 )
 
 
-def _input(shift: float, *, break_after: int | None = None) -> str:
+def _input(
+    shift: float,
+    *,
+    break_after: int | None = None,
+    mask: Mapping[int, frozenset[str]] = _MASK,
+    absent: frozenset[tuple[int, str]] = frozenset(),
+) -> str:
     rows: list[str] = []
     for row in _PDB.read_text().splitlines():
         if not row.startswith("ATOM  "):
@@ -63,7 +79,9 @@ def _input(shift: float, *, break_after: int | None = None) -> str:
         if n == break_after and rows and rows[-1][22:26] != row[22:26]:
             rows.append("TER")
         atom = row[12:16].strip()
-        if atom in _MASK.get(n, ()):
+        if (n, atom) in absent:
+            continue
+        if atom in mask.get(n, ()):
             xyz = "".join(f"{float(row[i : i + 8]) + shift:8.3f}" for i in (30, 38, 46))
             row = row[:30] + xyz + "  0.00" + row[60:]
         rows.append(row)
@@ -84,6 +102,60 @@ def _events(result):
 
 def _geometry(structure, ref):
     return structure.geometry.atom_geometry(structure.constitution.atom_index(ref))
+
+
+@pytest.mark.parametrize("fmt", (FileFormat.PDB, FileFormat.MMCIF))
+def test_amide_nitrogen_uses_the_preceding_link_and_survives_reread(fmt):
+    rows = [
+        r
+        for r in _PDB.read_text().splitlines()
+        if r.startswith("ATOM  ") and 3 <= int(r[22:26]) <= 13
+    ]
+    nitrogen = _ref(7, "N")
+    native = read_structure_string("\n".join(rows) + "\nEND\n", FileFormat.PDB)
+    reference = _geometry(native, nitrogen)
+    for i, row in enumerate(rows):
+        if int(row[22:26]) == 7 and row[12:16].strip() == "N":
+            rows[i] = row[:30] + "  80.000 -80.000 120.000  0.00" + row[60:]
+    source = read_structure_string("\n".join(rows) + "\nEND\n", FileFormat.PDB)
+    before = _geometry(source, nitrogen)
+    assert not _events(process_structure(source))
+    result = process_structure(source, transform_requests=_REQUEST)
+    assert _events(result) == {nitrogen.residue_id: {"N"}}
+    after = _geometry(result.structure, nitrogen)
+    assert after.position.distance_to(reference.position) < 0.30
+    assert after == before.with_position(after.position)
+    assert result.structure.topology == source.topology
+    (record,) = result.structure.provenance.original_backbone_coordinates
+    assert record.source_identity.atom_ref == nitrogen and record.geometry == before
+    reread = read_structure_string(write_structure_string(result.structure, fmt), fmt)
+    repeated = process_structure(reread, transform_requests=_REQUEST)
+    assert not _events(repeated)
+    assert not any(
+        i.kind is ValidationIssueKind.BACKBONE_REBUILD_REFUSED for i in repeated.issues
+    )
+
+    split = next(i for i, row in enumerate(rows) if int(row[22:26]) == 7)
+    broken = read_structure_string(
+        "\n".join((*rows[:split], "TER", *rows[split:], "END", "")), FileFormat.PDB
+    )
+    refused = process_structure(broken, transform_requests=_REQUEST)
+    assert not _events(refused)
+    assert any(
+        i.kind is ValidationIssueKind.BACKBONE_REBUILD_REFUSED
+        and i.residue_id == nitrogen.residue_id
+        for i in refused.issues
+    )
+    assert _geometry(refused.structure, nitrogen) == before
+
+    # A break after the residue does not remove the peptide plane containing its N.
+    end = read_structure_string(
+        "\n".join(r for r in rows if int(r[22:26]) <= 7) + "\nTER\nEND\n",
+        FileFormat.PDB,
+    )
+    at_end = process_structure(end, transform_requests=_REQUEST)
+    assert _events(at_end) == {nitrogen.residue_id: {"N"}}
+    assert _geometry(at_end.structure, nitrogen) == after
 
 
 @pytest.mark.parametrize("fmt", (FileFormat.PDB, FileFormat.MMCIF))
@@ -163,8 +235,44 @@ def test_chain_break_withholds_only_the_carbonyl_that_needed_its_neighbor():
     assert _events(result)[ResidueId("A", 8)] == {"C", "CA"}
 
 
+def test_carbonyl_fit_responds_to_the_alpha_carbon_template():
+    source = read_structure_string(_input(9), FileFormat.PDB)
+    rid = ResidueId("A", 5)
+    g = source.residue_geometry(source.constitution.residue_index(rid))
+    cb = g.atom_geometry("CB")
+    x, y, z = cb.position
+    moved = source.with_updated_residue_geometries(
+        [(rid, g.with_atom_geometry("CB", cb.with_position(Vec3(x + 0.12, y, z))))]
+    )
+    outputs = [
+        process_structure(s, transform_requests=_REQUEST) for s in (source, moved)
+    ]
+    assert all(_events(r)[rid] == {"C"} for r in outputs)
+    ref = AtomRef(rid, "C")
+    shift = _geometry(outputs[0].structure, ref).position.distance_to(
+        _geometry(outputs[1].structure, ref).position
+    )
+    # All carbonyl-plane anchors are identical; a fit using only that plane cannot respond.
+    assert 0.001 < shift < 0.10
+
+
 def test_rebuilt_coordinates_follow_a_rigid_frame_but_not_a_displaced_anchor():
     source = read_structure_string(_input(9), FileFormat.PDB)
+    # This measured CA-CB bond is long, but neither endpoint was rebuilt at A:5.
+    anchor = _ref(5, "CB")
+    g = source.residue_geometry(source.constitution.residue_index(anchor.residue_id))
+    ca, cb = g.position("CA"), g.atom_geometry("CB")
+    stretched = ca.to_array() + (cb.position.to_array() - ca.to_array()) * (
+        1.64 / ca.distance_to(cb.position)
+    )
+    source = source.with_updated_residue_geometries(
+        (
+            (
+                anchor.residue_id,
+                g.with_atom_geometry("CB", cb.with_position(Vec3.coerce(stretched))),
+            ),
+        )
+    )
     result, availability = rebuild_selected_backbones(
         source, build_default_component_library()
     )
@@ -182,6 +290,8 @@ def test_rebuilt_coordinates_follow_a_rigid_frame_but_not_a_displaced_anchor():
         transformed.append((site.residue_id, geo.with_atom_geometries(rotated)))
     same = s.with_updated_residue_geometries(transformed)
     assert not availability.unresolved(same, rid)
+    assert not availability.unresolved(same, anchor.residue_id)
+    assert not availability.unresolved(s, anchor.residue_id)
     neighbor = _ref(9, "N")
     geo = same.residue_geometry(same.constitution.residue_index(neighbor.residue_id))
     n = geo.atom_geometry("N")
@@ -196,6 +306,212 @@ def test_rebuilt_coordinates_follow_a_rigid_frame_but_not_a_displaced_anchor():
     )
     assert availability.unresolved(changed, rid)
     assert not availability.unresolved(changed, ResidueId("A", 5))
+
+
+def test_committed_packing_rechecks_the_original_pose_in_the_packed_pocket():
+    names = frozenset({"CA", "C"})
+    source = read_structure_string(_input(6, mask={8: names}), FileFormat.PDB)
+    initial, binding = rebuild_selected_backbones(
+        source, build_default_component_library()
+    )
+    assert binding is not None
+    rid = ResidueId("A", 8)
+    packed = process_structure(
+        source,
+        transform_requests=WorkflowTransformRequests(
+            rebuild_zero_occupancy_backbone=True,
+            committed_sidechain_packing=PackingSpec(
+                "faspr", scope=PackingScope.LOCAL, mutable_residue_ids=(rid,)
+            ),
+        ),
+    )
+    assert _events(packed) == {rid: names}
+    assert not any(
+        i.kind is ValidationIssueKind.BACKBONE_REBUILD_REFUSED for i in packed.issues
+    )
+    for name in names:
+        assert _geometry(packed.structure, _ref(8, name)) == _geometry(
+            initial.structure, _ref(8, name)
+        )
+    cb = _geometry(packed.structure, _ref(8, "CB"))
+    assert (
+        cb.position.distance_to(_geometry(initial.structure, _ref(8, "CB")).position)
+        > 0.05
+    )
+    assert not binding.unresolved(packed.structure, rid)
+
+    # An idealized side chain is not a new observation of the fitted backbone.
+    geo = packed.structure.residue_geometry(
+        packed.structure.constitution.residue_index(rid)
+    )
+    moved = {}
+    for name in ("CA", "CB"):
+        atom = geo.atom_geometry(name)
+        x, y, z = atom.position
+        moved[name] = atom.with_position(Vec3(x + 0.3, y, z))
+    shifted = packed.structure.with_updated_residue_geometries(
+        ((rid, geo.with_atom_geometries(moved.items())),)
+    )
+    assert binding.unresolved(shifted, rid)
+
+    # Only the new pocket changes here; the stored frame still matches exactly.
+    obstacle = _ref(11, "NZ")
+    g = initial.structure.residue_geometry(
+        initial.structure.constitution.residue_index(obstacle.residue_id)
+    )
+    blocked = initial.structure.with_updated_residue_geometries(
+        (
+            (
+                obstacle.residue_id,
+                g.with_atom_geometry(
+                    "NZ",
+                    g.atom_geometry("NZ").with_position(
+                        _geometry(initial.structure, _ref(8, "CA")).position
+                    ),
+                ),
+            ),
+        )
+    )
+    (placement,) = binding.placements[rid]
+    assert "steric clash with A:11.NZ" in (
+        binding.placement_refusal(blocked, placement) or ""
+    )
+    assert not binding.unresolved(packed.structure, rid)
+
+
+@pytest.mark.parametrize("occupancy", [0.0, 1.0])
+def test_packing_can_invalidate_an_alpha_h_without_invalidating_the_backbone(occupancy):
+    rows = _input(6, mask={8: frozenset({"CA", "C"})}).splitlines()
+    after = next(
+        i
+        for i, row in enumerate(rows)
+        if row.startswith("ATOM") and int(row[22:26]) == 9
+    )
+    # The positive HA occupies the fourth tetrahedral vertex of native Leu8.
+    xyz = (28.519, 41.148, 19.403) if occupancy else (80.0, -80.0, 60.0)
+    rows.insert(
+        after,
+        "ATOM   9000  HA  LEU A   8    "
+        + "".join(f"{v:8.3f}" for v in xyz)
+        + f"{occupancy:6.2f} 10.00           H",
+    )
+    source = read_structure_string("\n".join(rows) + "\n", FileFormat.PDB)
+    rid = ResidueId("A", 8)
+    initial, binding = rebuild_selected_backbones(
+        source, build_default_component_library()
+    )
+    assert binding is not None and not binding.unresolved(initial.structure, rid)
+    packed = process_structure(
+        source,
+        transform_requests=WorkflowTransformRequests(
+            rebuild_zero_occupancy_backbone=True,
+            committed_sidechain_packing=PackingSpec(
+                "faspr", scope=PackingScope.LOCAL, mutable_residue_ids=(rid,)
+            ),
+        ),
+    )
+    assert any(
+        i.kind is ValidationIssueKind.PACKING_INVALIDATED_HYDROGENS
+        and i.residue_id == rid
+        for i in packed.issues
+    )
+    assert packed.structure.constitution.resolve_atom_index(_ref(8, "HA")) is None
+    assert not any(
+        i.kind is ValidationIssueKind.BACKBONE_REBUILD_REFUSED for i in packed.issues
+    )
+    for ref in (_ref(8, "C"), _ref(8, "CA")):
+        assert _geometry(packed.structure, ref) == _geometry(initial.structure, ref)
+
+
+def test_only_a_current_stationary_alpha_h_model_is_an_orientation_obstacle(
+    monkeypatch,
+):
+    rows = _input(6, mask={9: frozenset({"CA", "C"})}).splitlines()
+    i = next(
+        i
+        for i, line in enumerate(rows)
+        if line.startswith("ATOM") and int(line[22:26]) == 9
+    )
+    rows.insert(
+        i + 1,
+        "ATOM   9000  HA  THR A   9      80.000 -80.000  60.000  0.00 10.00           H",
+    )
+    source = read_structure_string("\n".join(rows) + "\n", FileFormat.PDB)
+    lib = build_default_component_library()
+    result, binding = rebuild_selected_backbones(source, lib)
+    rid = ResidueId("A", 9)
+    targets = frozenset((rid,))
+    ha = _geometry(result.structure, _ref(9, "HA"))
+    assert binding is not None and ha.occupancy == 0
+    assert ha.position != _geometry(source, _ref(9, "HA")).position
+
+    scored = []
+    optimize = RotatableHydrogenSearch.optimized_coordinate
+
+    def watch(search, environment):
+        scored.extend(environment.fixed_hydrogens)
+        return optimize(search, environment)
+
+    monkeypatch.setattr(RotatableHydrogenSearch, "optimized_coordinate", watch)
+
+    def obstacles(s, *, rebuild=False):
+        scored.clear()
+        materialize_hydrogens_core(
+            s, lib, target_residue_ids=targets, rebuild_existing=rebuild
+        )
+        return tuple(scored)
+
+    assert ha.position not in obstacles(result.structure)
+    with backbone_repair_run(binding):
+        assert ha.position in obstacles(result.structure)
+        assert ha.position not in obstacles(result.structure, rebuild=True)
+        g = result.structure.residue_geometry(
+            result.structure.constitution.residue_index(rid)
+        )
+        changed = g.with_atom_geometry(
+            "CA",
+            g.atom_geometry("CA").with_position(
+                g.position("CA").with_offset(0.5, 0, 0)
+            ),
+        )
+        stale = result.structure.with_updated_residue_geometries(((rid, changed),))
+        assert ha.position not in obstacles(stale)
+
+
+def test_recheck_validates_new_amide_h_on_a_modeled_n_without_removing_it():
+    source = read_structure_string(
+        _input(12, mask={7: frozenset({"N"})}), FileFormat.PDB
+    )
+    initial, binding = rebuild_selected_backbones(
+        source, build_default_component_library()
+    )
+    assert binding is not None
+    goal = requested_process_goal(
+        scope=WholeStructureScope(), value=HydrogenCoverageState.COMPLETE
+    )
+    ready = process_structure(initial.structure, requested_goals=(goal,)).structure
+    ref = _ref(7, "H")
+    h = _geometry(ready, ref)
+    assert (
+        h.occupancy == 0
+        and ready.topology.formal_charge(ready.constitution.atom_index(ref)) == 0
+    )
+    assert not binding.unresolved(ready, ref.residue_id)
+    g = ready.residue_geometry(ready.constitution.residue_index(ref.residue_id))
+    n = g.position("N")
+    x, y, z = h.position.to_array() - n.to_array()
+    wrong = ready.with_updated_residue_geometries(
+        (
+            (
+                ref.residue_id,
+                g.with_atom_geometry(
+                    "H", h.with_position(Vec3(n.x - x, n.y - y, n.z - z))
+                ),
+            ),
+        )
+    )
+    assert binding.unresolved(wrong, ref.residue_id)
+    assert _geometry(ready, ref) == h
 
 
 def test_labeled_peptide_link_does_not_depend_on_the_distance_to_a_zero_carbon():
@@ -313,7 +629,8 @@ def test_only_the_selected_alternate_is_a_rebuild_target():
         assert chosen.altloc == ("A" if policy is OccupancyPolicy.LOWEST else "B")
 
 
-def test_unvalidated_oxygen_is_preserved_without_suppressing_carbon_repairs():
+@pytest.mark.parametrize("atom", ("O", "CA"))
+def test_observed_peptide_geometry_can_locate_a_single_backbone_atom(atom):
     text = _input(6)
     rows = text.splitlines()
     i = next(
@@ -321,41 +638,182 @@ def test_unvalidated_oxygen_is_preserved_without_suppressing_carbon_repairs():
         for i, row in enumerate(rows)
         if row.startswith("ATOM")
         and int(row[22:26]) == 12
-        and row[12:16].strip() == "O"
+        and row[12:16].strip() == atom
     )
+    native = Vec3(*(float(rows[i][j : j + 8]) for j in (30, 38, 46)))
     rows[i] = rows[i][:30] + "  99.000" * 3 + "  0.00" + rows[i][60:]
     source = read_structure_string("\n".join(rows) + "\n", FileFormat.PDB)
     result = process_structure(source, transform_requests=_REQUEST)
     assert ResidueId("A", 8) in _events(result)
-    assert _geometry(result.structure, _ref(12, "O")) == _geometry(
-        source, _ref(12, "O")
+    assert _events(result)[ResidueId("A", 12)] == {atom}
+    before = _geometry(source, _ref(12, atom))
+    after = _geometry(result.structure, _ref(12, atom))
+    assert after.position.distance_to(native) < 0.30
+    assert after == before.with_position(after.position)
+    assert result.structure.topology == source.topology
+
+
+def test_fixed_neighbors_can_constrain_all_four_backbone_atoms():
+    rid = ResidueId("A", 6)
+    names = frozenset(("N", "CA", "C", "O"))
+    native = read_structure_string(_input(0, mask={}), FileFormat.PDB)
+    source = read_structure_string(_input(80, mask={6: names}), FileFormat.PDB)
+    placed = process_structure(source, transform_requests=_REQUEST)
+    assert _events(placed) == {rid: names}
+    for name in names:
+        ref = AtomRef(rid, name)
+        assert (
+            _geometry(placed.structure, ref).position.distance_to(
+                _geometry(native, ref).position
+            )
+            < 0.30
+        )
+
+    # Keep the same fit anchors but put the end of the Lys side chain in its way.
+    before = source.residue_geometry(source.constitution.residue_index(rid))
+    nz = before.atom_geometry("NZ").with_position(
+        _geometry(native, _ref(6, "CA")).position
     )
+    blocked = source.with_updated_residue_geometries(
+        ((rid, before.with_atom_geometries((("NZ", nz),))),)
+    )
+    refused = process_structure(blocked, transform_requests=_REQUEST)
+    assert not _events(refused)
+    assert refused.structure.geometry == blocked.geometry
     assert any(
-        i.residue_id == ResidueId("A", 12)
-        and i.kind is ValidationIssueKind.BACKBONE_REBUILD_REFUSED
-        for i in result.issues
+        issue.kind is ValidationIssueKind.BACKBONE_REBUILD_REFUSED
+        and set(issue.atom_names) == names
+        and "A:6.NZ" in issue.message
+        for issue in refused.issues
     )
 
 
-def test_a_shared_peptide_plane_cannot_be_built_one_residue_at_a_time():
-    rows = _input(6).splitlines()
-    for i, row in enumerate(rows):
-        if row.startswith("ATOM") and (int(row[22:26]), row[12:16].strip()) in {
-            (10, "O"),
-            (11, "N"),
-        }:
-            rows[i] = row[:30] + "  88.000" * 3 + "  0.00" + row[60:]
+@pytest.mark.parametrize("fmt", (FileFormat.PDB, FileFormat.MMCIF))
+def test_a_shared_peptide_plane_is_fitted_and_committed_together(fmt):
+    mask = {6: frozenset(("C", "O")), 7: frozenset(("N",))}
+    native = read_structure_string(_input(0, mask={}), FileFormat.PDB)
+    outputs = []
+    for shift in (-40, 88):
+        source = read_structure_string(_input(shift, mask=mask), FileFormat.PDB)
+        result = process_structure(source, transform_requests=_REQUEST)
+        assert _events(result) == {
+            ResidueId("A", n): set(names) for n, names in mask.items()
+        }
+        assert result.structure.topology == source.topology
+        targets = {_ref(n, k) for n, ks in mask.items() for k in ks}
+        assert {
+            (r.source_identity.atom_ref, r.geometry)
+            for r in result.structure.provenance.original_backbone_coordinates
+        } == {(ref, _geometry(source, ref)) for ref in targets}
+        for site in source.constitution.iter_residues():
+            for atom in site.atom_sites:
+                ref = AtomRef(site.residue_id, atom.name)
+                g = _geometry(result.structure, ref)
+                if ref in targets:
+                    assert (
+                        g.position.distance_to(_geometry(native, ref).position) < 0.30
+                    )
+                    assert g == _geometry(source, ref).with_position(g.position)
+                else:
+                    assert g == _geometry(source, ref)
+        outputs.append(result.structure.geometry)
+    assert outputs[0] == outputs[1]
+    reread = read_structure_string(write_structure_string(result.structure, fmt), fmt)
+    repeat = process_structure(reread, transform_requests=_REQUEST)
+    assert not _events(repeat)
+    assert not any(
+        i.kind is ValidationIssueKind.BACKBONE_REBUILD_REFUSED for i in repeat.issues
+    )
+
+
+def test_three_observed_atoms_locate_carbonyl_oxygen_without_a_full_residue():
+    ref = _ref(7, "O")
+    absent = frozenset(((7, "N"), (7, "CB"), (8, "CA")))
+    source = read_structure_string(
+        _input(80, mask={7: frozenset({"O"})}, absent=absent), FileFormat.PDB
+    )
+    native = read_structure_string(_input(0, mask={}, absent=absent), FileFormat.PDB)
+    result = process_structure(source, transform_requests=_REQUEST)
+    assert _events(result) == {ref.residue_id: {"O"}}
+    assert (
+        _geometry(result.structure, ref).position.distance_to(
+            _geometry(native, ref).position
+        )
+        < 0.20
+    )
+    assert result.structure.constitution == source.constitution
+
+    no_plane = read_structure_string(
+        _input(80, mask={7: frozenset({"O"})}, absent=absent | {(7, "CA")}),
+        FileFormat.PDB,
+    )
+    refused = process_structure(no_plane, transform_requests=_REQUEST)
+    assert not _events(refused)
+    assert _geometry(refused.structure, ref) == _geometry(no_plane, ref)
+    assert any(
+        i.residue_id == ref.residue_id and "anchors" in i.message
+        for i in refused.issues
+    )
+
+    # Three anchors on the other side (C, next N, next CA) still leave a
+    # cis/trans ambiguity for O when the carbonyl-side CA is unobserved.
+    ambiguous = read_structure_string(
+        _input(80, mask={7: frozenset({"O"})}, absent=frozenset({(7, "CA")})),
+        FileFormat.PDB,
+    )
+    refused = process_structure(ambiguous, transform_requests=_REQUEST)
+    assert _geometry(refused.structure, ref) == _geometry(ambiguous, ref)
+    assert any(
+        i.residue_id == ref.residue_id and "competing" in i.message
+        for i in refused.issues
+    )
+
+
+def test_one_incompatible_attachment_refuses_the_entire_shared_plane():
+    mask = {6: frozenset({"C", "O"}), 7: frozenset({"N"}), 10: frozenset({"C"})}
+    rows = _input(88, mask=mask).splitlines()
+    i = next(
+        i
+        for i, r in enumerate(rows)
+        if r.startswith("ATOM") and int(r[22:26]) == 6 and r[12:16].strip() == "O"
+    )
+    rows[i] = rows[i][:78] + "1-"
     source = read_structure_string("\n".join(rows) + "\n", FileFormat.PDB)
     result = process_structure(source, transform_requests=_REQUEST)
-    for n, names in ((10, ("C", "O")), (11, ("N",))):
-        assert any(
-            i.residue_id == ResidueId("A", n) and "cross-junction" in i.message
-            for i in result.issues
-        )
-        for name in names:
-            ref = _ref(n, name)
-            assert _geometry(source, ref) == _geometry(result.structure, ref)
-    assert ResidueId("A", 8) in _events(result)
+    assert _events(result) == {ResidueId("A", 10): {"C"}}
+    assert {
+        (i.residue_id, frozenset(i.atom_names))
+        for i in result.issues
+        if i.kind is ValidationIssueKind.BACKBONE_REBUILD_REFUSED
+        and "carbonyl oxygen chemistry" in i.message
+    } == {(ResidueId("A", n), mask[n]) for n in (6, 7)}
+    for n in (6, 7):
+        for k in mask[n]:
+            assert _geometry(result.structure, _ref(n, k)) == _geometry(
+                source, _ref(n, k)
+            )
+    assert result.structure.topology == source.topology
+
+
+def test_two_targets_sharing_only_fixed_anchors_can_have_different_outcomes():
+    # A TER before residue 7 removes its amide-N frame, but not its carbonyl plane.
+    source = read_structure_string(
+        _input(80, break_after=7, mask={7: frozenset({"N", "O"})}), FileFormat.PDB
+    )
+    result = process_structure(source, transform_requests=_REQUEST)
+    assert _events(result) == {ResidueId("A", 7): {"O"}}
+    assert _geometry(result.structure, _ref(7, "N")) == _geometry(source, _ref(7, "N"))
+    assert [
+        (i.atom_names, i.message)
+        for i in result.issues
+        if i.kind is ValidationIssueKind.BACKBONE_REBUILD_REFUSED
+    ] == [(("N",), "unverified peptide link for A:7.N")]
+    repaired, availability = rebuild_selected_backbones(
+        source, build_default_component_library()
+    )
+    assert availability is not None
+    with backbone_repair_run(availability):
+        assert unresolved_atom_names(repaired.structure, ResidueId("A", 7)) == {"N"}
 
 
 @pytest.mark.parametrize("charge", ["  ", "1+"])

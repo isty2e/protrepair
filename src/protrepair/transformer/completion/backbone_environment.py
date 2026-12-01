@@ -13,6 +13,7 @@ from protrepair.chemistry.radii import (
     covalent_radius_angstrom,
     van_der_waals_radius_angstrom,
 )
+from protrepair.diagnostics.clash_topology_rules import posed_hydrogen_bond
 from protrepair.geometry import GeometryPlacementError, Vec3
 from protrepair.structure.aggregate import ProteinStructure
 from protrepair.structure.constitution import ResidueSite
@@ -123,6 +124,10 @@ class BackboneEnvironment:
     def cell(point: Vec3) -> tuple[int, ...]:
         return tuple(floor(x / 6.0) for x in point)
 
+    def positive_anchor(self, ref: AtomRef, element: str) -> Vec3 | None:
+        """Return a finite positive-occupancy coordinate for the expected element."""
+        return self._positive.get(ref) if self._elements.get(ref) == element else None
+
     def hydrogen_parent(self, ref: AtomRef) -> AtomRef | None:
         """Return the unique local parent consistent with the selected H identity."""
         if self._chemistry is None:
@@ -142,6 +147,57 @@ class BackboneEnvironment:
             if named is not None and named != parent:
                 return None
         return AtomRef(ref.residue_id, parent)
+
+    def matches_amide_nitrogen(self, site: ResidueSite) -> bool:
+        """Check that the modeled neutral amide has no other declared substituent."""
+        ref = AtomRef(site.residue_id, "N")
+        c = self.structure.constitution
+        idx = c.atom_index(ref)
+        topology = self.structure.topology
+        if ref not in self._junctions or topology.formal_charge(idx) not in (None, 0):
+            return False
+        expected = {self._junctions[ref], AtomRef(site.residue_id, "CA")}
+        if site.component_id == "PRO":
+            expected.add(AtomRef(site.residue_id, "CD"))
+        for bond in topology.incident_bonds_by_atom().get(idx, ()):
+            if bond.relationship_type is BondRelationshipType.HYDROGEN_BOND:
+                continue
+            a, b = bond.endpoint_pair()
+            other = c.atom_ref_at(a if b == idx else b)
+            if (
+                bond.relationship_type is not BondRelationshipType.COVALENT
+                or (
+                    bond.order != 1
+                    and not (bond.order is None and other in self.hydrogens)
+                )
+                or bond.aromatic
+                or (other not in expected and other not in self.hydrogens)
+            ):
+                return False
+        return sum(
+            self.hydrogen_parent(AtomRef(site.residue_id, atom.name)) == ref
+            for atom in site.atom_sites
+            if atom.is_hydrogen()
+        ) <= (0 if site.component_id == "PRO" else 1)
+
+    def matches_carbonyl_oxygen(self, ref: AtomRef) -> bool:
+        """Reject a declared substituent or charge incompatible with peptide C=O."""
+        c = self.structure.constitution
+        topology = self.structure.topology
+        i = c.atom_index(ref)
+        carbon = c.resolve_atom_index(AtomRef(ref.residue_id, "C"))
+        if carbon is None or topology.formal_charge(i) not in (None, 0):
+            return False
+        return all(
+            bond.relationship_type is BondRelationshipType.HYDROGEN_BOND
+            or (
+                carbon in bond.endpoint_pair()
+                and bond.relationship_type is BondRelationshipType.COVALENT
+                and bond.order in (None, 2)
+                and not bond.aromatic
+            )
+            for bond in topology.incident_bonds_by_atom().get(i, ())
+        )
 
     def _nearby(self, point: Vec3) -> Iterator[tuple[AtomRef, Vec3]]:
         cell = self.cell(point)
@@ -234,6 +290,9 @@ class BackboneEnvironment:
             return False
         if other == parent:
             return self.fits_hydrogen_parent(h, point, parent, q, proposed)
+        center = proposed.get(parent, self._positive.get(parent))
+        if center is None:
+            return False
         other_is_h = other in self.hydrogens
         if other_is_h:
             if self.hydrogen_parent(other) != parent:
@@ -242,12 +301,23 @@ class BackboneEnvironment:
             self._junctions.get(parent) != other
             and self._chemistry.bond_hop_distance(parent, other) != 1
         ):
-            return False
+            return (
+                other not in self.protected
+                and posed_hydrogen_bond(
+                    self._chemistry,
+                    donor=parent,
+                    acceptor=other,
+                    donor_element=self._elements[parent],
+                    acceptor_element=self._elements[other],
+                    donor_position=center,
+                    hydrogen_position=point,
+                    acceptor_position=q,
+                    pair_distance=point.distance_to(q),
+                )
+                and self.fits_hydrogen_parent(h, point, parent, center, proposed)
+            )
 
-        center = proposed.get(parent, self._positive.get(parent))
-        if center is None or not self.fits_hydrogen_parent(
-            h, point, parent, center, proposed
-        ):
+        if not self.fits_hydrogen_parent(h, point, parent, center, proposed):
             return False
         a = center.distance_to(q)
         if other_is_h:
@@ -262,8 +332,18 @@ class BackboneEnvironment:
             if abs(a - expected) > 0.25:
                 return False
 
-        b = center.distance_to(point)
-        cosine = (a * a + b * b - point.distance_to(q) ** 2) / (2 * a * b)
+        return self.fits_hydrogen_angle(parent, center, point, q)
+
+    def fits_hydrogen_angle(
+        self, parent: AtomRef, center: Vec3, h: Vec3, neighbor: Vec3
+    ) -> bool:
+        """Check the H-parent-neighbor angle at the proposed parent position."""
+        if self._chemistry is None:
+            return False
+        a, b = center.distance_to(neighbor), center.distance_to(h)
+        if min(a, b) <= 0:
+            return False
+        cosine = (a * a + b * b - h.distance_to(neighbor) ** 2) / (2 * a * b)
         angle = (
             120.0
             if parent.atom_name == "N" and parent in self._junctions

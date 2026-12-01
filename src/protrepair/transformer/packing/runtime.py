@@ -1,6 +1,7 @@
 """Canonical side-chain packing execution runtime."""
 
 from protrepair.structure.aggregate import ProteinStructure
+from protrepair.structure.backbone_availability import active_backbone_availability
 from protrepair.transformer.packing.backbone_regions import (
     pack_usable_backbone_regions,
     unresolved_backbone_residue_ids,
@@ -19,12 +20,21 @@ def execute_sidechain_packing(
 
     When the active run marks backbone atoms unresolved, FASPR packs only the
     usable regions; otherwise the backend receives the ordinary single call.
+    A backbone repair run that applies to ``structure`` also uses region
+    packing when the ordinary call would refuse an incomplete fixed residue,
+    so only targets that depend on that residue are withheld.
     """
 
     packing_plan = PackingPlan.from_inputs(structure, spec)
     backend = resolve_sidechain_packing_backend(spec.backend_name)
+    if not isinstance(backend, FasprPackingBackend):
+        return backend.pack(packing_plan)
+
     unresolved = unresolved_backbone_residue_ids(structure)
-    if unresolved and isinstance(backend, FasprPackingBackend):
+    if unresolved or (
+        _backbone_repair_applies(structure)
+        and backend.incomplete_fixed_residue_ids(packing_plan)
+    ):
         return pack_usable_backbone_regions(
             packing_plan,
             backend=backend,
@@ -32,6 +42,16 @@ def execute_sidechain_packing(
         )
 
     return backend.pack(packing_plan)
+
+
+def _backbone_repair_applies(structure: ProteinStructure) -> bool:
+    """Return whether the active backbone repair run placed atoms in ``structure``."""
+
+    binding = active_backbone_availability()
+    return binding is not None and any(
+        binding.placements_for(structure, residue_id)
+        for residue_id in binding.placements
+    )
 
 
 def resolve_sidechain_packing_backend(

@@ -140,7 +140,7 @@ class RotatableHydrogenLocalSite:
 
 @dataclass(frozen=True, slots=True)
 class RotatableHydrogenEnvironment:
-    """Packed heavy-atom interaction data for one canonical residue.
+    """Local contacts and heavy-atom energy terms for orienting one donor H.
 
     Parameters
     ----------
@@ -158,6 +158,8 @@ class RotatableHydrogenEnvironment:
         Lennard-Jones parameters, aligned with sites.
     local_sites : tuple[RotatableHydrogenLocalSite, ...], default=()
         Same-residue sites with chemical hop exclusions.
+    fixed_hydrogens : tuple[Vec3, ...], default=()
+        Nearby stationary H/D/T coordinates used only for steric scoring.
 
     Raises
     ------
@@ -179,6 +181,7 @@ class RotatableHydrogenEnvironment:
     sigmas_nm: tuple[float, ...]
     epsilons_kj_mol: tuple[float, ...]
     local_sites: tuple[RotatableHydrogenLocalSite, ...] = ()
+    fixed_hydrogens: tuple[Vec3, ...] = ()
     van_der_waals_radius_lookup: ElementRadiusLookup = field(
         init=False,
         repr=False,
@@ -418,6 +421,19 @@ def hydrogen_clash_burden(
     hydrogen_z = hydrogen_position.z
     donor_vector = Vec3.coerce(search.donor)
     hydrogen_vdw_radius = environment.van_der_waals_radius("H")
+
+    if environment.fixed_hydrogens:
+        cutoff = _ROTATABLE_HYDROGEN_CLASH_POLICY.allowed_distance_angstrom(
+            left_van_der_waals_radius_angstrom=hydrogen_vdw_radius,
+            right_van_der_waals_radius_angstrom=hydrogen_vdw_radius,
+            left_is_hydrogen=True,
+            right_is_hydrogen=True,
+        )
+        overlaps.extend(
+            2 * hydrogen_vdw_radius - d
+            for fixed in environment.fixed_hydrogens
+            if (d := hydrogen_position.distance_to(fixed)) < cutoff
+        )
 
     for local_site in environment.local_sites:
         if (

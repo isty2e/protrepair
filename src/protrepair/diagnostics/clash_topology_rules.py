@@ -281,40 +281,67 @@ def probable_hydrogen_bond(
         hydrogen_site = right_site
         acceptor_site = left_site
 
-    if (
-        acceptor_site.atom_name
-        not in acceptor_site.context.polar_chemistry.acceptor_names(
-            acceptor_site.residue_id
-        )
-    ):
-        return False
-
     anchor_atom_name = hydrogen_site.context.hydrogen_anchor_by_name.get(
         hydrogen_site.atom_name
     )
     if anchor_atom_name is None:
         return False
 
-    if not hydrogen_site.context.polar_chemistry.supports_donor(
-        AtomRef(hydrogen_site.residue_id, anchor_atom_name)
-    ):
-        return False
-
     donor_atom = hydrogen_site.context.residue_site.atom_site(anchor_atom_name)
-    if (
-        donor_atom.element not in DONOR_ELEMENTS
-        or acceptor_site.element not in ACCEPTOR_ELEMENTS
-    ):
-        return False
-
-    donor_position = hydrogen_site.context.residue_geometry.atom_geometry(
-        anchor_atom_name
-    ).position
-    hydrogen_position = hydrogen_site.geometry.position
-    acceptor_position = acceptor_site.geometry.position
-    return probable_hydrogen_bond_geometry(
+    return posed_hydrogen_bond(
+        hydrogen_site.context.polar_chemistry,
+        donor=AtomRef(hydrogen_site.residue_id, anchor_atom_name),
+        acceptor=AtomRef(acceptor_site.residue_id, acceptor_site.atom_name),
         donor_element=donor_atom.element,
         acceptor_element=acceptor_site.element,
+        donor_position=hydrogen_site.context.residue_geometry.atom_geometry(
+            anchor_atom_name
+        ).position,
+        hydrogen_position=hydrogen_site.geometry.position,
+        acceptor_position=acceptor_site.geometry.position,
+        pair_distance=pair_distance,
+    )
+
+
+def posed_hydrogen_bond(
+    chemistry: PolarContactChemistry,
+    *,
+    donor: AtomRef,
+    acceptor: AtomRef,
+    donor_element: str,
+    acceptor_element: str,
+    donor_position: ClashTopologyVector,
+    hydrogen_position: ClashTopologyVector,
+    acceptor_position: ClashTopologyVector,
+    pair_distance: float,
+) -> bool:
+    """Classify a nonbonded contact on one pose and its current chemistry.
+
+    Parameters
+    ----------
+    chemistry : PolarContactChemistry
+        Shared observation for both endpoints; the caller establishes H parentage.
+    donor, acceptor : AtomRef
+        Heavy-atom identities in that observation.
+    donor_element, acceptor_element : str
+        Corresponding element symbols.
+    donor_position, hydrogen_position, acceptor_position : ClashTopologyVector
+        Coordinates in angstrom from the same pose, including any proposed atoms.
+    pair_distance : float
+        H-to-acceptor distance in that pose, in angstrom.
+
+    Returns
+    -------
+    bool
+        Whether the contact qualifies for the polar exemption.
+    """
+    if acceptor.atom_name not in chemistry.acceptor_names(
+        acceptor.residue_id
+    ) or not chemistry.supports_donor(donor):
+        return False
+    return probable_hydrogen_bond_geometry(
+        donor_element=donor_element,
+        acceptor_element=acceptor_element,
         hydrogen_acceptor_distance_angstrom=pair_distance,
         donor_x=donor_position.x,
         donor_y=donor_position.y,

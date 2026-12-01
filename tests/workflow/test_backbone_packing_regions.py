@@ -29,6 +29,15 @@ from protrepair.structure.backbone_availability import (
     BackboneAvailability,
     backbone_repair_run,
 )
+from protrepair.structure.labels import AtomRef
+from protrepair.structure.topology import (
+    BondProvenance,
+    BondRelationshipType,
+    SourceBondMetadata,
+    SourceBondRecordType,
+    StructureTopology,
+    TopologyBond,
+)
 from protrepair.transformer.completion.backbone_rebuild import (
     rebuild_selected_backbones,
 )
@@ -42,6 +51,7 @@ from protrepair.transformer.packing import (
 from protrepair.transformer.packing.faspr import backend as faspr_backend
 from protrepair.transformer.packing.faspr.backend import (
     FasprPackingBackend,
+    FasprRuntimeAssets,
     PackingBackendError,
     PackingBackendExecutionError,
 )
@@ -61,6 +71,10 @@ _MASK: Mapping[int, frozenset[str]] = MappingProxyType(
 _RESIDUES = tuple(range(3, 14))
 _REMOTE = np.array((80.0, 0.0, 0.0))
 _FULL = PackingSpec(backend_name="faspr")
+_ACCEPTED: Mapping[int, frozenset[str]] = MappingProxyType(
+    {number: names for number, names in _MASK.items() if number != 3}
+)
+_INCOMPLETE = ResidueId("C", 6)
 
 
 @cache
@@ -126,6 +140,90 @@ def _read(*chains: list[str]) -> ProteinStructure:
 
 def _with_refused_site(*remote: list[str], shift: float = 6.0) -> ProteinStructure:
     return _read(_chain_rows("A", np.zeros(3), mask=_MASK, shift=shift), *remote)
+
+
+def _with_remote_incomplete_residue() -> ProteinStructure:
+    """Accepted rebuild sites on A; C:6 lacks NZ and B is complete."""
+
+    return _read(
+        _chain_rows("A", np.zeros(3), mask=_ACCEPTED, shift=6.0),
+        _chain_rows("B", _REMOTE),
+        _chain_rows("C", 2 * _REMOTE, drop=frozenset({(6, "NZ")})),
+    )
+
+
+def _local(*residue_ids: ResidueId) -> PackingSpec:
+    return PackingSpec(
+        backend_name="faspr",
+        scope=PackingScope.LOCAL,
+        mutable_residue_ids=residue_ids,
+    )
+
+
+def _with_local_incomplete_residue() -> ProteinStructure:
+    """Accepted rebuild sites on A; A:9 beside rebuilt A:8 lacks OG1; B is complete."""
+
+    return _read(
+        _chain_rows(
+            "A", np.zeros(3), mask=_ACCEPTED, shift=6.0, drop=frozenset({(9, "OG1")})
+        ),
+        _chain_rows("B", _REMOTE),
+    )
+
+
+def _applicable_rebuild(
+    source: ProteinStructure,
+) -> tuple[ProteinStructure, BackboneAvailability]:
+    """Rebuild ``source`` and require accepted placements and no unresolved site."""
+
+    carrier, availability = _rebuilt(source)
+    assert any(
+        availability.placements_for(carrier, residue_id)
+        for residue_id in availability.placements
+    )
+    assert not any(
+        availability.unresolved(carrier, residue_id)
+        for residue_id in availability.placements
+    )
+    return carrier, availability
+
+
+def _with_sidechain_link(
+    structure: ProteinStructure, left: AtomRef, right: AtomRef
+) -> ProteinStructure:
+    """Add a source-explicit covalent link between two side-chain atoms."""
+
+    constitution = structure.constitution
+    link = TopologyBond(
+        constitution.atom_index(left),
+        constitution.atom_index(right),
+        relationship_type=BondRelationshipType.COVALENT,
+        provenance=BondProvenance.SOURCE_EXPLICIT,
+        source_metadata=SourceBondMetadata(SourceBondRecordType.PDB_CONECT),
+    )
+    return ProteinStructure.from_payload(
+        constitution=constitution,
+        geometry=structure.geometry,
+        topology=StructureTopology(
+            constitution=constitution,
+            atom_topologies=structure.topology.atom_topologies,
+            bonds=(*structure.topology.bonds, link),
+        ),
+        polymer_blueprint=structure.polymer_blueprint,
+        provenance=structure.provenance,
+    )
+
+
+def _packing_requests(
+    request_kind: str, spec: PackingSpec, *, rebuild: bool
+) -> WorkflowTransformRequests:
+    if request_kind == "committed":
+        return WorkflowTransformRequests(
+            rebuild_zero_occupancy_backbone=rebuild, committed_sidechain_packing=spec
+        )
+    return WorkflowTransformRequests(
+        rebuild_zero_occupancy_backbone=rebuild, reference_sidechain_packing=spec
+    )
 
 
 def _methanol_rows(carbon: np.ndarray, away: np.ndarray) -> list[str]:
@@ -203,7 +301,9 @@ def test_no_unresolved_backbone_keeps_the_ordinary_call():
     carrier, availability = _rebuilt(
         _read(_chain_rows("A", np.zeros(3), mask=accepted, shift=6.0))
     )
-    assert all(p.reason is None for p in availability.placements.values())
+    assert all(
+        p.reason is None for group in availability.placements.values() for p in group
+    )
 
     assert _pack(carrier, availability, _FULL) == _ordinary(carrier, _FULL)
 
@@ -521,6 +621,225 @@ def test_incomplete_fixed_residue_is_omitted_instead_of_failing_the_call():
     )
     assert not _chain_ids("B") & refused.keys()
     assert _chain_ids("B") & set(result.changed_residue_ids)
+
+
+def test_incomplete_fixed_residue_recovers_without_unresolved_sites(monkeypatch):
+    carrier, availability = _applicable_rebuild(_with_remote_incomplete_residue())
+    remote, dependent = ResidueId("B", 8), ResidueId("C", 7)
+    spec = _local(remote, dependent)
+    with pytest.raises(PackingBackendError, match="incomplete fixed residue C:6"):
+        _ordinary(carrier, spec)
+
+    real_run = faspr_backend.run_faspr
+    submitted: list[frozenset[ResidueId]] = []
+
+    def recording_run(execution_input, *args, **kwargs):
+        submitted.append(
+            frozenset(
+                site.residue_id
+                for site in execution_input.structure.constitution.iter_residues()
+            )
+        )
+        return real_run(execution_input, *args, **kwargs)
+
+    monkeypatch.setattr(faspr_backend, "run_faspr", recording_run)
+    result = _pack(carrier, availability, spec)
+
+    assert submitted
+    assert not any(_INCOMPLETE in residue_ids for residue_ids in submitted)
+    refused = _refused(result.issues)
+    assert refused.keys() == {dependent}
+    assert "chain neighbor C:6" in refused[dependent]
+    assert result.changed_residue_ids == (remote,)
+    ordinary = _ordinary(carrier.select_chains(("B",)), _local(remote))
+    assert _positions(result.packed_structure, remote) == _positions(
+        ordinary.packed_structure, remote
+    )
+    for residue_id in (_INCOMPLETE, dependent, *_chain_ids("A")):
+        assert _positions(result.packed_structure, residue_id) == _positions(
+            carrier, residue_id
+        )
+
+
+def test_incomplete_fixed_residue_without_an_applicable_run_still_raises():
+    carrier, _ = _rebuilt(_with_remote_incomplete_residue())
+    _, unrelated = _rebuilt(
+        _read(_chain_rows("A", np.zeros(3), mask=_ACCEPTED, shift=6.0))
+    )
+    spec = _local(ResidueId("B", 8))
+
+    for run in (
+        lambda: execute_sidechain_packing(carrier, spec),
+        lambda: _pack(carrier, unrelated, spec),
+    ):
+        with pytest.raises(PackingBackendError) as error:
+            run()
+        assert type(error.value) is PackingBackendError
+        assert "incomplete fixed residue C:6" in str(error.value)
+
+
+def test_incomplete_fixed_residue_beside_a_rebuild_withholds_that_target():
+    carrier, availability = _applicable_rebuild(_with_local_incomplete_residue())
+    rebuilt, incomplete, remote = (
+        ResidueId("A", 8),
+        ResidueId("A", 9),
+        ResidueId("B", 8),
+    )
+    spec = _local(rebuilt, remote)
+    with pytest.raises(PackingBackendError, match="incomplete fixed residue A:9"):
+        _ordinary(carrier, spec)
+
+    result = _pack(carrier, availability, spec)
+
+    refused = _refused(result.issues)
+    assert refused.keys() == {rebuilt}
+    assert "chain neighbor A:9" in refused[rebuilt]
+    assert result.changed_residue_ids == (remote,)
+    for residue_id in (rebuilt, incomplete):
+        assert _positions(result.packed_structure, residue_id) == _positions(
+            carrier, residue_id
+        )
+
+
+def test_incomplete_fixed_recovery_reports_missing_runtime_once(monkeypatch):
+    def unavailable(self: FasprPackingBackend) -> FasprRuntimeAssets:
+        raise OSError("no FASPR here")
+
+    carrier, availability = _applicable_rebuild(_with_remote_incomplete_residue())
+    monkeypatch.setattr(FasprPackingBackend, "runtime_assets", unavailable)
+    spec = _local(ResidueId("B", 8), ResidueId("C", 7))
+
+    result = _pack(carrier, availability, spec)
+
+    assert result.packed_structure == carrier
+    assert result.changed_residue_ids == ()
+    missing = [m for m in _refused_messages(result) if "unavailable" in m]
+    assert len(missing) == 1
+
+
+@pytest.mark.parametrize(
+    ("spec", "message"),
+    (
+        (
+            PackingSpec(backend_name="faspr", target_sequence="A"),
+            "must match polymer residue count",
+        ),
+        (
+            PackingSpec(
+                backend_name="faspr",
+                scope=PackingScope.LOCAL,
+                target_sequence="X",
+                mutable_residue_ids=(ResidueId("B", 8),),
+            ),
+            "does not support token 'X'",
+        ),
+    ),
+)
+def test_incomplete_fixed_recovery_keeps_the_ordinary_request_error(spec, message):
+    carrier, availability = _applicable_rebuild(_with_remote_incomplete_residue())
+
+    with pytest.raises(PackingError, match=message):
+        _ordinary(carrier, spec)
+    with pytest.raises(PackingError, match=message):
+        _pack(carrier, availability, spec)
+
+
+def test_incomplete_fixed_recovery_keeps_the_unsupported_component_error():
+    carrier, availability = _applicable_rebuild(
+        _read(
+            _chain_rows("A", np.zeros(3), mask=_ACCEPTED, shift=6.0),
+            _chain_rows("B", _REMOTE, rename={8: "DLE"}),
+            _chain_rows("C", 2 * _REMOTE, drop=frozenset({(6, "NZ")})),
+        )
+    )
+    spec = _local(ResidueId("C", 10))
+
+    with pytest.raises(PackingError, match="does not support component DLE"):
+        _ordinary(carrier, spec)
+    with pytest.raises(PackingError, match="does not support component DLE"):
+        _pack(carrier, availability, spec)
+
+
+def test_protected_no_op_ignores_an_incomplete_fixed_residue(monkeypatch):
+    carrier, availability = _applicable_rebuild(_with_remote_incomplete_residue())
+    remote = ResidueId("B", 8)
+    linked = _with_sidechain_link(
+        carrier, AtomRef(remote, "CD1"), AtomRef(ResidueId("B", 6), "NZ")
+    )
+    spec = _local(remote)
+
+    def forbidden(self: FasprPackingBackend) -> FasprRuntimeAssets:
+        raise AssertionError("a protected no-op must not resolve FASPR")
+
+    monkeypatch.setattr(FasprPackingBackend, "runtime_assets", forbidden)
+    ordinary = _ordinary(linked, spec)
+    result = _pack(linked, availability, spec)
+
+    assert result == ordinary
+    assert result.packed_structure is linked
+    assert [(issue.kind, issue.residue_id) for issue in result.issues] == [
+        (ValidationIssueKind.PACKING_PRESERVED_LINKED_SIDECHAIN, remote)
+    ]
+
+
+@pytest.mark.parametrize("request_kind", ("committed", "reference"))
+def test_workflow_packing_recovers_from_an_incomplete_fixed_residue(request_kind):
+    remote, dependent = ResidueId("B", 8), ResidueId("C", 7)
+    spec = _local(remote, dependent)
+    source = _with_remote_incomplete_residue()
+
+    result = process_structure(
+        source,
+        transform_requests=_packing_requests(request_kind, spec, rebuild=True),
+    )
+
+    rebuilt = {
+        event.residue_id
+        for event in result.repairs
+        if event.kind is RepairEventKind.BACKBONE_ATOMS_REBUILT
+    }
+    assert rebuilt == {ResidueId("A", 5), ResidueId("A", 8), ResidueId("A", 10)}
+    assert not any(
+        issue.kind is ValidationIssueKind.BACKBONE_REBUILD_REFUSED
+        for issue in result.issues
+    )
+    refused = _refused(result.issues)
+    assert refused.keys() == {dependent}
+    assert "chain neighbor C:6" in refused[dependent]
+    with pytest.raises(PackingBackendError, match="incomplete fixed residue C:6"):
+        process_structure(
+            _read(
+                _chain_rows("A", np.zeros(3)),
+                _chain_rows("B", _REMOTE),
+                _chain_rows("C", 2 * _REMOTE, drop=frozenset({(6, "NZ")})),
+            ),
+            transform_requests=_packing_requests(request_kind, spec, rebuild=False),
+        )
+
+
+@pytest.mark.parametrize("request_kind", ("committed", "reference"))
+def test_workflow_keeps_a_rebuild_beside_an_incomplete_fixed_residue(request_kind):
+    rebuilt_target = ResidueId("A", 8)
+    spec = _local(rebuilt_target, ResidueId("B", 8))
+
+    result = process_structure(
+        _with_local_incomplete_residue(),
+        transform_requests=_packing_requests(request_kind, spec, rebuild=True),
+    )
+
+    rebuilt = {
+        event.residue_id
+        for event in result.repairs
+        if event.kind is RepairEventKind.BACKBONE_ATOMS_REBUILT
+    }
+    assert rebuilt == {ResidueId("A", 5), rebuilt_target, ResidueId("A", 10)}
+    assert not any(
+        issue.kind is ValidationIssueKind.BACKBONE_REBUILD_REFUSED
+        for issue in result.issues
+    )
+    refused = _refused(result.issues)
+    assert refused.keys() == {rebuilt_target}
+    assert "chain neighbor A:9" in refused[rebuilt_target]
 
 
 @pytest.mark.parametrize("failing_chain", ("B", "C"))

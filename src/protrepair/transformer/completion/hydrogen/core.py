@@ -1,6 +1,7 @@
 """Hydrogen materialization with one authority for coupled polymer chemistry."""
 
 from collections import Counter
+from math import isfinite
 
 from protrepair.chemistry import (
     ComponentLibrary,
@@ -40,6 +41,7 @@ from protrepair.geometry.placement_vector import normalized_vector_or_none
 from protrepair.state.structure_topology import StructureDisulfideHydrogenFacts
 from protrepair.structure.aggregate import ProteinStructure
 from protrepair.structure.backbone_availability import (
+    active_backbone_availability,
     eligible_geometry_targets,
     unresolved_atom_names,
 )
@@ -83,7 +85,10 @@ from protrepair.transformer.completion.hydrogen.topology import (
 from protrepair.transformer.completion.shared.domain import CompletionResiduePayload
 from protrepair.transformer.completion.shared.patch import OrderedAtomPatch
 from protrepair.transformer.completion.targets import require_non_water_hydrogen_targets
-from protrepair.transformer.polymer_microstate import apply_polymer_microstate_patches
+from protrepair.transformer.polymer_microstate import (
+    MicrostateHydrogenPlacement,
+    apply_polymer_microstate_patches,
+)
 from protrepair.transformer.result import TransformationResult
 
 _NO_NEW_HISTIDINE_REQUEST = DisabledHistidineProtonationRequest()
@@ -214,6 +219,11 @@ def materialize_hydrogens_core(
     # Carbonyl orders are prerequisites for neighboring amide-H geometry.
     # These immutable staging snapshots never escape to FF or the workflow.
     prepared = preparation
+    track_hydrogen_positions = (
+        bool(structure.provenance.original_backbone_coordinates)
+        or active_backbone_availability() is not None
+    )
+    settled_hydrogens: dict[AtomRef, MicrostateHydrogenPlacement] = {}
     for carbonyls in (True, False):
         requests = histidine_microstate_requests(result.structure, request)
         prepared = (
@@ -295,6 +305,12 @@ def materialize_hydrogens_core(
             repairs=tuple(repairs),
             issues=tuple(issues),
         )
+        if track_hydrogen_positions:
+            settled_hydrogens.update(
+                (AtomRef(patch.residue_id, entry.atom.name), entry)
+                for patch in patches
+                for entry in patch.hydrogens
+            )
 
     # Orient fixed H against applied chemistry, not choices that may fail or
     # belong to residues outside the requested mutation scope.
@@ -305,7 +321,12 @@ def materialize_hydrogens_core(
         requests=histidine_microstate_requests(result.structure, request),
     )
     fixed = _fixed_hydrogens(
-        result.structure, library, prepared, targets=targets, rebuilding=rebuilding
+        result.structure,
+        library,
+        prepared,
+        targets=targets,
+        rebuilding=rebuilding,
+        settled_hydrogens=settled_hydrogens,
     )
     structure = fixed.structure
     repairs = [*result.repairs, *fixed.repairs]
@@ -328,6 +349,75 @@ def materialize_hydrogens_core(
     ).checked_against_stationary_waters(water_baseline, library)
 
 
+def _stationary_hydrogen_positions(
+    structure: ProteinStructure,
+    prepared: AminoAcidPreparation,
+    targets: frozenset[ResidueId],
+    rebuilding: frozenset[ResidueId],
+    settled: dict[AtomRef, MicrostateHydrogenPlacement],
+) -> tuple[Vec3, ...]:
+    binding = active_backbone_availability()
+    # History scopes the search on a subsequent workflow call. It never supplies an H coordinate.
+    residues = {
+        record.source_identity.atom_ref.residue_id
+        for record in structure.provenance.original_backbone_coordinates
+        if not record.element.is_hydrogen()
+        and record.source_identity.resolve_index(
+            structure.constitution, structure.geometry
+        )
+        is not None
+    }
+    if binding is not None:
+        for rid in binding.placements:
+            placements = binding.placements_for(structure, rid)
+            if placements:
+                if any(
+                    not binding.placement_unresolved(structure, p) for p in placements
+                ):
+                    residues.add(rid)
+                else:
+                    residues.discard(rid)
+
+    positions = []
+    for rid in sorted(residues):
+        idx = structure.constitution.residue_index(rid)
+        site = structure.constitution.residue_site_at(idx)
+        geometry = structure.residue_geometry(idx)
+        pending: set[str] = set()
+        unusable = unresolved_atom_names(structure, rid)
+        accepted = binding.accepted_position_names(structure, rid) if binding else ()
+        for atom in site.atom_sites:
+            if not atom.is_hydrogen() or atom.name in unusable:
+                continue
+            g = geometry.atom_geometry(atom.name)
+            entry = settled.get(AtomRef(rid, atom.name))
+            if (
+                not isfinite(g.occupancy)
+                or g.occupancy < 0
+                or not all(isfinite(x) for x in g.position)
+            ):
+                continue
+            confirmed = g.occupancy > 0 if entry is None else entry.confirms_position(g)
+            if not confirmed and atom.name not in accepted:
+                continue
+            if entry is not None or rid not in targets:
+                positions.append(g.position)
+            elif rid not in rebuilding:
+                pending.add(atom.name)
+        if pending:
+            # Only selected existing identities survive the fixed-template stage.
+            try:
+                identities = prepared.fixed_hydrogen_atom_sites(rid)
+            except ValueError:
+                continue
+            positions.extend(
+                geometry.position(atom.name)
+                for atom, _ in identities
+                if atom.name in pending
+            )
+    return tuple(positions)
+
+
 def _fixed_hydrogens(
     structure: ProteinStructure,
     library: ComponentLibrary,
@@ -335,6 +425,7 @@ def _fixed_hydrogens(
     *,
     targets: frozenset[ResidueId],
     rebuilding: frozenset[ResidueId],
+    settled_hydrogens: dict[AtomRef, MicrostateHydrogenPlacement],
 ) -> TransformationResult:
     updates = []
     repairs = []
@@ -343,6 +434,9 @@ def _fixed_hydrogens(
     disulfides = disulfide_bonded_cysteine_residue_ids(structure)
     polar_chemistry = PolarContactChemistry(
         structure.constitution, structure.topology, library
+    )
+    stationary_hydrogens = _stationary_hydrogen_positions(
+        structure, prepared, targets, rebuilding, settled_hydrogens
     )
     for chain in structure.constitution.chains:
         if not any(residue.residue_id in targets for residue in chain.residues):
@@ -362,6 +456,7 @@ def _fixed_hydrogens(
             heavy,
             templates=templates,
             polar_chemistry=polar_chemistry,
+            fixed_hydrogens=stationary_hydrogens,
             disulfide_bonded_residue_ids=disulfides.intersection(
                 payload.residue_id for payload in payloads
             ),

@@ -56,6 +56,7 @@ class HydrogenCompletionEnvironment:
         templates: Sequence[ResidueTemplate | None],
         polar_chemistry: PolarContactChemistry,
         disulfide_bonded_residue_ids: frozenset[ResidueId],
+        fixed_hydrogens: tuple[Vec3, ...] = (),
     ) -> "HydrogenCompletionEnvironment":
         """Build the shared hydrogen environment for one chain residue tuple.
 
@@ -69,6 +70,8 @@ class HydrogenCompletionEnvironment:
             Current full-structure chemistry, including existing H evidence.
         disulfide_bonded_residue_ids : frozenset[ResidueId]
             Canonical disulfide members in this chain.
+        fixed_hydrogens : tuple[Vec3, ...], optional
+            Stationary H/D/T on repaired backbone residues in the current structure.
 
         Returns
         -------
@@ -88,6 +91,7 @@ class HydrogenCompletionEnvironment:
                 residues=residues,
                 templates=templates,
                 polar_chemistry=polar_chemistry,
+                fixed_hydrogens=fixed_hydrogens,
             ),
             disulfide_bonded_residue_ids=disulfide_bonded_residue_ids,
         )

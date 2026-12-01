@@ -249,8 +249,14 @@ class RdkitContinuousRelaxationBackend:
         hydrogen_guards = _covalent_hydrogen_bond_guards(
             problem, molecule, rdkit_atom_index_by_structure_atom_index
         )
-        force_field.Initialize()
-        minimizer_status = force_field.Minimize(maxIts=problem.spec.max_iterations)
+        try:
+            force_field.Initialize()
+            minimizer_status = force_field.Minimize(maxIts=problem.spec.max_iterations)
+        except RuntimeError as error:
+            raise RefinementError(
+                f"RDKit force-field optimization failed: {error}"
+            ) from error
+
         execution = ContinuousRelaxationExecution.from_native_return(
             problem,
             minimizer_status=minimizer_status,
