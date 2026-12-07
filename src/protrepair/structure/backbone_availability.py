@@ -90,7 +90,12 @@ class BackbonePlacement:
         if not moved:
             return True
         if len(observed) < 3:
-            return False
+            # A partial fit can leave only a line of observed backbone atoms.
+            # Use adjacent observed coordinates to recognize a rigid motion,
+            # without using the model or a repacked CB to define that motion.
+            observed.extend(self._adjacent_frame_points(structure, origin))
+            if len(observed) < 3:
+                return False
         transform = RigidTransform.fit(
             np.array([p.to_array() for p, _ in observed]),
             np.array([q.to_array() for _, q in observed]),
@@ -100,6 +105,45 @@ class BackbonePlacement:
             <= BACKBONE_COORDINATE_TOLERANCE
             for p, q in (*observed, *modeled)
         )
+
+    def _adjacent_frame_points(
+        self, structure: "ProteinStructure", origin: "ProteinStructure"
+    ) -> Iterator[tuple[Vec3, Vec3]]:
+        center = self.group.residue_id
+        chain = origin.constitution.chain(center.chain_id)
+        slot = chain.residue_ids().index(center)
+        for site in chain.residues[max(0, slot - 1) : slot + 2]:
+            current = structure.constitution.residue_or_ligand(site.residue_id)
+            if current is None or current.component_id != site.component_id:
+                continue
+            for name in ("N", "CA", "C", "O"):
+                ref = AtomRef(site.residue_id, name)
+                if (
+                    ref in self.positions
+                    or not site.has_atom_site(name)
+                    or not current.has_atom_site(name)
+                ):
+                    continue
+                if (
+                    site.atom_site(name).element != name[0]
+                    or current.atom_site(name).element != name[0]
+                ):
+                    continue
+                old = origin.geometry.atom_geometry(origin.constitution.atom_index(ref))
+                new = structure.geometry.atom_geometry(
+                    structure.constitution.atom_index(ref)
+                )
+                if (
+                    old.occupancy > 0
+                    and new.occupancy > 0
+                    and old.altloc == new.altloc
+                    and all(
+                        isfinite(value)
+                        for p in (old.position, new.position)
+                        for value in p
+                    )
+                ):
+                    yield old.position, new.position
 
 
 @dataclass(frozen=True, slots=True)

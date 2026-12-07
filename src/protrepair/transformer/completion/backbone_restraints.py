@@ -1,5 +1,6 @@
 """Fit backbone atoms to distances and signed volumes with fixed observations."""
 
+from collections.abc import Iterator
 from dataclasses import dataclass
 
 import numpy as np
@@ -47,8 +48,8 @@ class BackboneRestraints:
             np.concatenate((jac, block.reshape(len(q), free.size))),
         )
 
-    def fit(self, seed: FloatArray) -> tuple[float, FloatArray] | None:
-        """Return a converged, locally determined fit, or no candidate."""
+    def minimum(self, seed: FloatArray) -> tuple[float, FloatArray, FloatArray] | None:
+        """Minimize the full template; leave positional identifiability to the caller."""
         x = seed
         damping = 0.08
         r, jac = self._residual(x)
@@ -75,13 +76,41 @@ class BackboneRestraints:
                 damping *= 5
         else:
             return None
-        sv = np.linalg.svd(jac, compute_uv=False)
-        distance_errors = r[: len(self.lengths)] * self.distance_scale
-        if (
-            len(sv) < x.size
-            or sv[-1] <= 0.015 * sv[0]
-            or np.max(np.abs(r)) > 5
-            or np.any(np.abs(distance_errors[self.bonded]) > 0.10)
-        ):
+        if not self._allows(r):
             return None
-        return float(cost), x
+        return float(cost), x, jac
+
+    def _allows(self, residual: FloatArray) -> bool:
+        errors = residual[: len(self.lengths)] * self.distance_scale
+        return bool(
+            np.isfinite(residual).all()
+            and np.max(np.abs(residual)) <= 5
+            and np.all(np.abs(errors[self.bonded]) <= 0.10)
+        )
+
+    def allows_pose(self, positions: FloatArray) -> bool:
+        """Check the posed atoms against every original distance and volume bound."""
+        residual, _ = self._residual(positions)
+        return self._allows(residual)
+
+    def axial_positions(
+        self, positions: FloatArray, index: int
+    ) -> Iterator[FloatArray]:
+        """Sample a free rotation that preserves every incident template term."""
+        neighbors = [b if a == index else a for a, b in self.pairs if index in (a, b)]
+        if len(neighbors) != 2 or np.any(self.quartets == index):
+            return
+        points = np.vstack((positions, self.fixed))
+        a, b = points[neighbors]
+        axis = b - a
+        length = np.linalg.norm(axis)
+        if length < 1e-8:
+            return
+        axis /= length
+        center = a + axis * np.dot(positions[index] - a, axis)
+        radial = positions[index] - center
+        tangent = np.cross(axis, radial)
+        for angle in np.deg2rad(np.arange(10, 360, 10)):
+            trial = positions.copy()
+            trial[index] = center + np.cos(angle) * radial + np.sin(angle) * tangent
+            yield trial

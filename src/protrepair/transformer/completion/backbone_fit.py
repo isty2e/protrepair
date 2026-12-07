@@ -28,6 +28,57 @@ _ALPHA_NAMES = ("N", "CA", "C", "CB")
 _BOND_SCALE = 0.032
 _MAX_TARGETS_PER_FIT = 32
 _MAX_CIS_TRANS_BRANCHES = 64
+_DISTINCT_POSITION = 0.35
+
+
+@dataclass(frozen=True, slots=True)
+class _FitMinimum:
+    score: float
+    xyz: _Array
+    identified: frozenset[int]
+    restraints: BackboneRestraints
+
+    def hypotheses(
+        self, stable: frozenset[int], pinned: Mapping[int, _Array]
+    ) -> Iterator[_Array]:
+        yield self.xyz
+        for i in range(len(self.xyz)):
+            if i not in stable and i not in pinned:
+                yield from self.restraints.axial_positions(self.xyz, i)
+
+
+def _identified_atoms(jacobian: _Array) -> frozenset[int]:
+    singular = np.linalg.svd(jacobian, compute_uv=False)
+    cutoff = 0.015 * singular[0]
+    rank = np.count_nonzero(singular > cutoff)
+    columns = jacobian.shape[1]
+    if rank == columns:
+        return frozenset(range(columns // 3))
+    if rank < 3:
+        return frozenset()
+    # An atom is fixed by the linearized observations only if its three columns
+    # add three independent constraints beyond those on the remaining atoms.
+    identified = set()
+    for i in range(columns // 3):
+        others = np.concatenate(
+            (jacobian[:, : 3 * i], jacobian[:, 3 * i + 3 :]), axis=1
+        )
+        rest = np.linalg.svd(others, compute_uv=False)
+        if rank - np.count_nonzero(rest > cutoff) == 3:
+            identified.add(i)
+    return frozenset(identified)
+
+
+def _positions_agree(positions: _Array) -> bool:
+    span = np.ptp(positions, axis=0)
+    if np.linalg.norm(span) <= _DISTINCT_POSITION:
+        return True
+    if np.max(span) > _DISTINCT_POSITION:
+        return False
+    return all(
+        np.all(np.linalg.norm(positions[i + 1 :] - point, axis=1) <= _DISTINCT_POSITION)
+        for i, point in enumerate(positions[:-1])
+    )
 
 
 def _amide(cis: bool, proline: bool) -> _Array:
@@ -308,8 +359,7 @@ class BackboneFit:
             )
         )
 
-    def place(self, anchors: Mapping[AtomRef, Vec3]) -> dict[AtomRef, Vec3]:
-        """Return the best fit unless the search finds distinct admissible placements."""
+    def _minima(self, anchors: Mapping[AtomRef, Vec3]) -> Iterator[_FitMinimum]:
         if set(self.targets).intersection(anchors):
             raise ValueError("a target cannot supply an anchor")
         if len(self.targets) > _MAX_TARGETS_PER_FIT:
@@ -326,7 +376,6 @@ class BackboneFit:
                 for i in range(len(self.targets))
             ]
         )
-        roots: list[tuple[float, _Array]] = []
         alphas = tuple(_Fragment(a, _ALPHA[: len(a)], False) for a in self.alphas)
         options: list[list[tuple[_Fragment, float]]] = []
         for plane in self.planes:
@@ -365,21 +414,98 @@ class BackboneFit:
                 if (p := f.opposite_seed(seed, self.targets, visible)) is not None
             ]
             for start in (seed, seed + drift, seed - drift, *opposite):
-                result = restraints.fit(start)
+                result = restraints.minimum(start)
                 if result is not None:
-                    score, xyz = result
+                    score, xyz, jacobian = result
+                    identified = _identified_atoms(jacobian)
                     out = {
                         k: Vec3.coerce(v)
                         for k, v in zip(self.targets, xyz, strict=True)
                     }
                     if self.is_plausible(anchors, out):
-                        roots.append((score + fixed_score, xyz))
+                        yield _FitMinimum(
+                            score + fixed_score, xyz, identified, restraints
+                        )
+
+    def place(self, anchors: Mapping[AtomRef, Vec3]) -> dict[AtomRef, Vec3]:
+        """Return a whole placement when observations determine every target."""
+        for pose, supported in self.placements(anchors, locked={}):
+            if len(supported) == len(self.targets):
+                return pose
+            break
+        raise GeometryPlacementError("no admissible coupled placement")
+
+    def placements(
+        self,
+        anchors: Mapping[AtomRef, Vec3],
+        *,
+        locked: Mapping[AtomRef, Vec3],
+    ) -> Iterator[tuple[dict[AtomRef, Vec3], frozenset[AtomRef]]]:
+        """Yield a complete fit or witnesses for the supported part of a coupled fit.
+
+        Parameters
+        ----------
+        anchors : Mapping[AtomRef, Vec3]
+            Positive observations outside the target group.
+        locked : Mapping[AtomRef, Vec3]
+            Actual target coordinates to test on a later carrier. They do not
+            add evidence for identifiability.
+
+        Yields
+        ------
+        tuple[dict[AtomRef, Vec3], frozenset[AtomRef]]
+            A joint pose for chemistry checks, and its publishable subset.
+        """
+        roots = sorted(self._minima(anchors), key=lambda root: root.score)
         if not roots:
             raise GeometryPlacementError("no admissible coupled placement")
-        _, best = min(roots, key=lambda item: item[0])
-        if any(np.linalg.norm(xyz - best, axis=1).max() > 0.35 for _, xyz in roots):
-            raise GeometryPlacementError("competing coupled placements")
-        return {k: Vec3.coerce(v) for k, v in zip(self.targets, best, strict=True)}
+
+        all_targets = frozenset(self.targets)
+        best = roots[0].xyz
+        full_rank = all(len(root.identified) == len(self.targets) for root in roots)
+        if (
+            full_rank
+            and not locked
+            and all(
+                np.linalg.norm(root.xyz - best, axis=1).max() <= _DISTINCT_POSITION
+                for root in roots
+            )
+        ):
+            yield (
+                {k: Vec3.coerce(v) for k, v in zip(self.targets, best, strict=True)},
+                all_targets,
+            )
+            return
+
+        stable = frozenset(
+            i
+            for i in roots[0].identified
+            if all(i in root.identified for root in roots)
+            and _positions_agree(np.stack([root.xyz[i] for root in roots]))
+        )
+        if not stable:
+            raise GeometryPlacementError(
+                "competing coupled placements"
+                if full_rank
+                else "no admissible coupled placement"
+            )
+        supported = frozenset(self.targets[i] for i in stable)
+        pin = {
+            i: locked[k].to_array() for i, k in enumerate(self.targets) if k in locked
+        }
+        for root in roots:
+            for xyz in root.hypotheses(stable, pin):
+                if pin:
+                    xyz = xyz.copy()
+                    for i, point in pin.items():
+                        xyz[i] = point
+                if not root.restraints.allows_pose(xyz):
+                    continue
+                pose = {
+                    k: Vec3.coerce(v) for k, v in zip(self.targets, xyz, strict=True)
+                }
+                if self.is_plausible(anchors, pose):
+                    yield pose, supported
 
     def is_plausible(
         self,
@@ -392,13 +518,17 @@ class BackboneFit:
         points = {**anchors, **candidate}
         bonds: list[tuple[AtomRef, AtomRef, float]] = []
         for ca, c, o, n, right, *cd in self.planes:
-            if not PeptideJunctionGeometry.available_geometry_is_plausible(
-                points.get(ca),
-                points.get(c),
-                points.get(o),
-                points.get(n),
-                points.get(right),
-                tuple(points[k] for k in cd if k in points),
+            if (
+                c in points
+                and n in points
+                and not PeptideJunctionGeometry.available_geometry_is_plausible(
+                    points.get(ca),
+                    points.get(c),
+                    points.get(o),
+                    points.get(n),
+                    points.get(right),
+                    tuple(points[k] for k in cd if k in points),
+                )
             ):
                 return False
             bonds.extend(

@@ -20,8 +20,10 @@ resolution and scope boundaries.
 
 ## Rebuild Zero-Occupancy Backbone Atoms
 
-To rebuild zero-occupancy backbone atoms (`N`, `CA`, `C`, or `O`) in a
-partially observed residue of the selected conformer:
+To rebuild zero-occupancy backbone atoms (`N`, `CA`, `C`, or `O`), the
+selected conformer must have at least one positive-occupancy heavy atom in
+the same residue. For wholly zero-occupancy residues, see the
+[ingress options](ingress-policy.md#whole-zero-occupancy-residues).
 
 ```python
 from pathlib import Path
@@ -39,6 +41,10 @@ positive-occupancy atoms, which stay fixed. For example, the observed `CA`,
 `C`, and next residue's `N` can locate a zero-occupancy carbonyl `O` across
 a verified peptide link. When the same template constrains several
 zero-occupancy atoms, the repair fits them together, even across residues.
+The fit can locate some atoms without locating them all. For example, it
+can place a carbonyl carbon while several oxygen positions still fit the
+observations. Only the carbon is updated in that case; the oxygen keeps
+its input coordinates and is named in a `backbone_rebuild_refused` issue.
 An atom with no coordinate row still belongs to ordinary completion.
 
 Inspect a modeled carbonyl when several atoms in its peptide plane needed
@@ -69,6 +75,8 @@ separately.
 When a fixed neighbor is missing side-chain atoms or a backbone could not be
 rebuilt, FASPR can still pack targets that do not depend on that residue. Check
 `result.issues` for `packing_region_refused` to see which targets it skipped.
+FASPR needs a complete backbone for each residue it packs, so recovering the
+carbon alone does not make that residue eligible.
 
 ## Request Only The State Changes You Need
 
