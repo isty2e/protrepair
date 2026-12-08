@@ -4,11 +4,49 @@ from collections.abc import Iterable
 
 from protrepair.chemistry import ComponentLibrary
 from protrepair.diagnostics.clash_pair_generation import ContactDomain
-from protrepair.diagnostics.clashes import StericClash
+from protrepair.diagnostics.clashes import (
+    ClashPolicy,
+    StericClash,
+    has_clashes_in_residue_projection,
+)
+from protrepair.state.chemistry_observation import StructureChemistryObservation
+from protrepair.state.domain import ClashState
 from protrepair.state.structure_axes import ClashPresenceState
 from protrepair.state.structure_readiness import StructureChemistryReadinessFacts
 from protrepair.structure.aggregate import ProteinStructure
 from protrepair.structure.labels import ResidueId
+
+_RESIDUE_PROJECTION_CLASH_POLICY = ClashPolicy(
+    include_hydrogens=True, include_ligands=True
+)
+
+
+def residue_projection_clash_state(
+    observation: StructureChemistryObservation, residue_ids: tuple[ResidueId, ...]
+) -> ClashState:
+    """Check the selected residues for clashes, including hydrogens and ligands.
+
+    Parameters
+    ----------
+    observation : StructureChemistryObservation
+        Current coordinates and their bound chemical interpretation.
+    residue_ids : tuple[ResidueId, ...]
+        Residues selected from that structure.
+
+    Returns
+    -------
+    ClashState
+        Presence or absence of a clash within the projection.
+    """
+    if has_clashes_in_residue_projection(
+        observation.context_structure,
+        residue_ids=residue_ids,
+        component_library=observation.component_library,
+        policy=_RESIDUE_PROJECTION_CLASH_POLICY,
+        polar_chemistry=observation.polar_contact_chemistry,
+    ):
+        return ClashState.PRESENT
+    return ClashState.NONE
 
 
 def active_chemistry_readiness_facts(
@@ -123,6 +161,7 @@ __all__ = [
     "heavy_heavy_clashes",
     "polymer_ligand_clashes",
     "protein_self_clashes",
+    "residue_projection_clash_state",
     "total_clash_overlap_angstrom",
     "worst_clash_overlap_angstrom",
 ]

@@ -9,10 +9,16 @@ import pytest
 from protrepair import process_structure
 from protrepair.chemistry import build_default_component_library
 from protrepair.diagnostics.kinds import RepairEventKind, ValidationIssueKind
+from protrepair.errors import RefinementError
 from protrepair.geometry import Vec3
 from protrepair.io import read_structure_string, write_structure_string
-from protrepair.scope import WholeStructureScope
-from protrepair.state import BackboneHeavyAtomCompletenessState, HydrogenCoverageState
+from protrepair.scope import AtomSetScope, ResidueSetScope, WholeStructureScope
+from protrepair.state import (
+    BackboneHeavyAtomCompletenessState,
+    ClashState,
+    HydrogenCoverageState,
+    SidechainHeavyAtomCompletenessState,
+)
 from protrepair.structure import AtomRef, FileFormat, ResidueId
 from protrepair.structure.aggregate import ProteinStructure
 from protrepair.structure.backbone_availability import (
@@ -22,16 +28,22 @@ from protrepair.structure.backbone_availability import (
     unresolved_backbone,
 )
 from protrepair.structure.geometry import AtomGeometry
+from protrepair.structure.snapshot import ProteinStructureSnapshot
 from protrepair.structure.topology import BondRelationshipType
 from protrepair.transformer.completion.backbone_rebuild import (
     rebuild_selected_backbones,
 )
+from protrepair.transformer.continuous.readiness import (
+    derive_atom_scope_continuous_relaxation_facts,
+)
 from protrepair.transformer.packing import PackingSpec
 from protrepair.transformer.packing.faspr import backend as faspr_backend
 from protrepair.workflow.contracts import (
+    RequestedGoalStatus,
     WorkflowTransformRequests,
     requested_process_goal,
 )
+from protrepair.workflow.engine.reporting import evaluate_requested_goal_report
 
 pytestmark = pytest.mark.workflow
 
@@ -332,6 +344,58 @@ def test_only_the_locatable_atom_of_an_underdetermined_group_is_published(case):
     names = _unresolved(binding, carrier, rid)
     assert case.unknown.atom_name in names
     assert case.selected.atom_name not in names
+
+
+@pytest.mark.parametrize("case", _CASES)
+def test_scoped_goal_does_not_abort_a_partial_repair(case):
+    rid = case.selected.residue_id
+    complete = BackboneHeavyAtomCompletenessState.COMPLETE
+    result = process_structure(
+        _source(case),
+        requested_goals=(
+            requested_process_goal(scope=ResidueSetScope((rid,)), value=complete),
+            requested_process_goal(scope=WholeStructureScope(), value=complete),
+        ),
+        transform_requests=_REQUEST,
+    )
+
+    assert result.requested_goal_report is not None
+    scoped, whole = result.requested_goal_report.outcomes
+    assert scoped.status is RequestedGoalStatus.UNSUPPORTED
+    assert scoped.observed_state is None
+    assert whole.status is RequestedGoalStatus.UNMET
+    assert whole.observed_state is BackboneHeavyAtomCompletenessState.INCOMPLETE
+    assert _rebuilt(result) == {rid: {case.selected.atom_name}}
+    assert _refused(result) == {rid: {(case.unknown.atom_name,)}}
+
+
+@pytest.mark.parametrize("case", _CASES)
+def test_partial_backbone_is_observable_but_not_relaxable(case):
+    carrier, binding = _staged(_source(case))
+    scope = AtomSetScope((case.selected,))
+    goals = tuple(
+        requested_process_goal(scope=scope, value=value)
+        for value in (
+            BackboneHeavyAtomCompletenessState.COMPLETE,
+            SidechainHeavyAtomCompletenessState.COMPLETE,
+            HydrogenCoverageState.COMPLETE,
+            ClashState.NONE,
+        )
+    )
+
+    with backbone_repair_run(binding):
+        report = evaluate_requested_goal_report(carrier, requested_goals=goals)
+        backbone, sidechain, hydrogen, clash = report.outcomes
+        assert backbone.status is RequestedGoalStatus.UNMET
+        assert backbone.observed_state is BackboneHeavyAtomCompletenessState.INCOMPLETE
+        assert sidechain.observed_state is SidechainHeavyAtomCompletenessState.COMPLETE
+        assert hydrogen.observed_state is HydrogenCoverageState.NONE
+        assert clash.observed_state is ClashState.NONE
+
+        with pytest.raises(RefinementError, match="unresolved zero-occupancy backbone"):
+            derive_atom_scope_continuous_relaxation_facts(
+                ProteinStructureSnapshot.from_structure(carrier), scope
+            )
 
 
 @pytest.mark.parametrize("case", _CASES)
