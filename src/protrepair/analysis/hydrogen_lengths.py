@@ -170,7 +170,7 @@ class _ResidueAttachments:
         context = preparation.context
         structure = context.source
         c = structure.constitution
-        observation = structure.provenance.ingress.observation
+        observation = structure.provenance.local_chemistry_observation(rid)
         original = (
             observation.constitution.residue_or_ligand(rid)
             if observation is not None

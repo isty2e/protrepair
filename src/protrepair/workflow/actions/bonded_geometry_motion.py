@@ -44,6 +44,8 @@ class BondedGeometryMotion:
             site = constitution.atom_site_at(other)
             if not site.is_hydrogen():
                 continue
+            if bond.relationship_type is BondRelationshipType.UNKNOWN:
+                return frozenset()
             if bond.relationship_type is not BondRelationshipType.COVALENT:
                 continue
             if bond.order != 1 or not self._hydrogen_is_generated(residue, other_ref):
@@ -124,7 +126,10 @@ class BondedGeometryMotion:
         return self._unresolved_hydrogen_parents[rid]
 
     def _hydrogen_is_generated(self, residue: ResidueSite, ref: AtomRef) -> bool:
-        source = self.structure.provenance.ingress.observation
+        provenance = self.structure.provenance
+        if provenance.replacement_for(residue.residue_id) is not None:
+            return ref in provenance.generated_substitution_hydrogens
+        source = provenance.ingress.observation
         if source is None:
             return False
         original = source.constitution.residue_or_ligand(residue.residue_id)

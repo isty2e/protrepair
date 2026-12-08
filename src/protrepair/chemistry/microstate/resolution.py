@@ -315,6 +315,9 @@ class MicrostateResolution:
         source evidence even when an explicit override requests a different count.
     reason : SiteProtonationReason or None
         More specific cause when a named site request cannot be satisfied.
+    unassigned_h_family : MicrostateSite or None
+        Validated alternatives when a source H lacks a parent. These bound the
+        inventory but do not authorize a placement or select a microstate.
 
     Raises
     ------
@@ -332,12 +335,22 @@ class MicrostateResolution:
     details: tuple[str, ...] = ()
     observed_hydrogens: tuple[ObservedHydrogenAttachment, ...] = ()
     reason: SiteProtonationReason | None = field(default=None, kw_only=True)
+    unassigned_h_family: "MicrostateSite | None" = field(
+        default=None, kw_only=True, repr=False
+    )
 
     def __post_init__(self) -> None:
         if not isinstance(self.status, MicrostateResolutionStatus) or not isinstance(
             self.basis, MicrostateSelectionBasis
         ):
             raise TypeError("microstate resolution requires canonical enum values")
+        if self.unassigned_h_family is not None and (
+            self.status is not MicrostateResolutionStatus.INSUFFICIENT
+            or not isinstance(self.unassigned_h_family, MicrostateSite)
+        ):
+            raise ValueError(
+                "an unassigned H family requires an insufficient resolution"
+            )
         if self.reason is not None:
             if not isinstance(self.reason, SiteProtonationReason):
                 raise TypeError("site refusal reason must use a canonical reason")
@@ -389,6 +402,18 @@ class MicrostateResolution:
         ):
             raise ValueError("source hydrogen parents must belong to this site")
         object.__setattr__(self, "observed_hydrogens", tuple(self.observed_hydrogens))
+
+    @property
+    def inventory_alternatives(self) -> tuple[MicrostateGraph, ...]:
+        """Return unresolved alternatives supported by evidence, not by a default preference."""
+        if self.unassigned_h_family is not None:
+            return self.unassigned_h_family.candidates
+        if (
+            self.status is MicrostateResolutionStatus.AMBIGUOUS
+            and self.basis is not MicrostateSelectionBasis.DEFAULT
+        ):
+            return self.candidates
+        return ()
 
     @property
     def graph(self) -> MicrostateGraph | None:

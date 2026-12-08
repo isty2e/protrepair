@@ -99,7 +99,7 @@ class BoundPeptidePorts:
                 constitution,
                 source.geometry,
                 source.topology,
-                adjacent=ingress.pdb_adjacent_cap_links,
+                adjacent=source.provenance.current_pdb_cap_links(),
                 uncertain=ingress.uncertain_peptide_link_ports or frozenset(),
                 observation=observation,
             )
@@ -151,19 +151,25 @@ class BoundPeptidePorts:
     def reserves(self, structure: ProteinStructure, port: AtomRef) -> bool:
         """Rebind this end by source, polymer role and component on the current branch."""
         name = self.components.get(port)
-        if name is None:
-            return False
         origin = self.source.provenance.ingress
         current = structure.provenance.ingress
         if current is not origin and (
             origin.observation is None or current.observation is not origin.observation
         ):
             return False
+        if name is None:
+            return (
+                port in self.selected
+                and structure.provenance.replacement_reserves_port(port)
+            )
         constitution = structure.constitution
         site = constitution.residue_or_ligand(port.residue_id)
         return (
             site is not None
-            and site.component_id == name
+            and (
+                site.component_id == name
+                or structure.provenance.deposited_polymer_component(site) == name
+            )
             and constitution.role_at(constitution.residue_index(port.residue_id))
             is ResidueRole.POLYMER
         )

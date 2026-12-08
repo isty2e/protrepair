@@ -265,7 +265,7 @@ def _attached_hydrogens(
             pair = TetrahedralCenter(points["C"], points["N"], points["CA"]).pair()
             candidate.changes[ref] = pair[gly_vertices[slot]]
         else:
-            obs = s.provenance.ingress.observation
+            obs = s.provenance.local_chemistry_observation(ref.residue_id)
             if s.topology.formal_charge(idx) is not None:
                 raise GeometryPlacementError(
                     "cannot withhold hydrogen with declared charge: " + atom.name
@@ -341,7 +341,8 @@ class _AdmittedBackbones:
             reintroduced = {
                 held.parent
                 for held in self.source.provenance.withheld_backbone_hydrogens
-                if structure.constitution.resolve_atom_index(
+                if structure.provenance.replacement_for(held.parent.residue_id) is None
+                and structure.constitution.resolve_atom_index(
                     held.original.source_identity.atom_ref
                 )
                 is not None

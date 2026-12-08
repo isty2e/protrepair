@@ -174,6 +174,7 @@ class AminoAcidMicrostatePatch:
                 applied_choice=applied_choice,
                 preferences=preferences,
                 requirements=context.site_requirements(self.residue_id, self.site),
+                replacement=self.source.provenance.replacement_for(self.residue_id),
             )
         )
         graph = resolution.graph
@@ -257,7 +258,7 @@ class AminoAcidMicrostatePatch:
         current_hydrogens: dict[str, str],
     ) -> ResidueFacetPayload:
         source = self.source
-        observation = source.provenance.ingress.observation
+        observation = source.provenance.local_chemistry_observation(self.residue_id)
         observed = {
             entry.hydrogen.atom_name: entry.parent.atom_name
             for entry in self.resolution.observed_hydrogens
@@ -437,7 +438,7 @@ def apply_amino_acid_microstate_patches(
     )
     bonds = {bond.endpoint_pair(): bond for bond in prepared.topology.bonds}
     for patch in patches:
-        observation = structure.provenance.ingress.observation
+        observation = structure.provenance.local_chemistry_observation(patch.residue_id)
         observed_bonds = (
             {}
             if observation is None
@@ -529,7 +530,16 @@ def apply_amino_acid_microstate_patches(
         for patch in patches
         if patch.resolution.basis is not MicrostateSelectionBasis.EVIDENCE
     )
-    provenance = structure.provenance
+    provenance = prepared.provenance.with_generated_substitution_hydrogens(
+        AtomRef(patch.residue_id, entry.atom.name)
+        for patch in patches
+        for entry in patch.hydrogens
+        if entry.generated_position
+        and structure.constitution.resolve_atom_index(
+            AtomRef(patch.residue_id, entry.atom.name)
+        )
+        is None
+    )
     if tuple(overrides) != provenance.microstate_choices:
         provenance = replace(provenance, microstate_choices=tuple(overrides))
 

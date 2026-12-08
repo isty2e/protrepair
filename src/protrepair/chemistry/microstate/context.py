@@ -34,7 +34,11 @@ from protrepair.chemistry.retained_non_polymer.template_binding import (
 from protrepair.structure.aggregate import ProteinStructure
 from protrepair.structure.backbone_availability import unresolved_backbone
 from protrepair.structure.bound_peptide_ports import active_peptide_ports
-from protrepair.structure.constitution import AtomSite, ResidueRole
+from protrepair.structure.constitution import (
+    AtomSite,
+    ResidueRole,
+    StructureConstitution,
+)
 from protrepair.structure.labels import AtomRef, ResidueId
 from protrepair.structure.observation import StructureObservation
 from protrepair.structure.peptide import PEPTIDE_CAP_COMPONENT_IDS
@@ -44,6 +48,47 @@ from protrepair.structure.topology import (
     BondRelationshipType,
     TopologyBond,
 )
+
+
+def _hydrogen_parent(
+    constitution: StructureConstitution,
+    index: AtomIndex,
+    bonds: tuple[TopologyBond, ...],
+    named: str | None,
+    charge: int | None,
+) -> str:
+    if charge not in (None, 0):
+        raise ValueError("charged H is outside fixed-template chemistry")
+    ref = constitution.atom_ref_at(index)
+    parents = []
+    untyped = []
+    for bond in bonds:
+        if bond.relationship_type is BondRelationshipType.HYDROGEN_BOND:
+            continue
+        other = bond.atom_index_2 if index == bond.atom_index_1 else bond.atom_index_1
+        other_ref = constitution.atom_ref_at(other)
+        if (
+            other_ref.residue_id != ref.residue_id
+            or constitution.atom_site_at(other).is_hydrogen()
+            or bond.order not in (None, 1)
+            or bond.aromatic
+        ):
+            raise ValueError("H attachment requires one local heavy parent")
+        if bond.relationship_type is BondRelationshipType.COVALENT:
+            parents.append(other_ref.atom_name)
+        elif (
+            bond.relationship_type is BondRelationshipType.UNKNOWN
+            and bond.provenance is BondProvenance.SOURCE_EXPLICIT
+        ):
+            untyped.append(other_ref.atom_name)
+        else:
+            raise ValueError("unsupported H relationship")
+    if len(parents) > 1:
+        raise ValueError("H has multiple covalent parents")
+    parent = parents[0] if parents else named
+    if parent is None or any(other != parent for other in untyped):
+        raise ValueError(f"unresolved H attachment: {ref.atom_name}")
+    return parent
 
 
 def input_declares_thiolate(structure: ProteinStructure, residue_id: ResidueId) -> bool:
@@ -62,6 +107,8 @@ def input_declares_thiolate(structure: ProteinStructure, residue_id: ResidueId) 
         True for an explicit sulfur charge, never from the absence of HG.
     """
     sulfur = AtomRef(residue_id, "SG")
+    if structure.provenance.replacement_for(residue_id) is not None:
+        return False
     observation = structure.provenance.ingress.observation
     if observation is not None:
         return observation.formal_charge(sulfur) == -1
@@ -235,6 +282,8 @@ class AminoAcidMicrostateContext:
         self, residue_id: ResidueId, site: PolymerMicrostateSite
     ) -> StructureObservation | None:
         """Return deposited evidence, or the requested site's frozen canonical input."""
+        if self.source.provenance.replacement_for(residue_id) is not None:
+            return None
         selection = requested_site(self.source, residue_id, site.kind)
         binding = active_site_protonations()
         if binding is not None and selection is not None:
@@ -286,6 +335,7 @@ class AminoAcidMicrostateContext:
         index = constitution.residue_index(residue_id)
         residue = constitution.residue_site_at(index)
         catalog = site.candidates()
+        replacement = self.source.provenance.replacement_for(residue_id)
         selection = requested_site(self.source, residue_id, site.kind)
         if selection is not None:
             binding = active_site_protonations()
@@ -302,7 +352,13 @@ class AminoAcidMicrostateContext:
                     reason=SiteProtonationReason.PHYSICAL_CONSTRAINT,
                 )
             resolution = site.resolve(
-                residue, binding.observation, selection=selection, requirements=physical
+                residue,
+                self.source.provenance.ingress.observation
+                if replacement is not None
+                else binding.observation,
+                selection=selection,
+                requirements=physical,
+                replacement=replacement,
             )
             if resolution.graph is not None:
                 for attachment in resolution.observed_hydrogens:
@@ -387,6 +443,7 @@ class AminoAcidMicrostateContext:
             self.source.provenance.ingress.observation,
             override=override,
             applied_choice=saved[0] if len(saved) == 1 else None,
+            replacement=replacement,
             preferences=preferences,
             requirements=requirements,
         )
@@ -581,9 +638,11 @@ class AminoAcidMicrostateContext:
                     0 if kind is PolymerChemicalSite.BACKBONE_N else -1
                 ]
                 ports = active_peptide_ports()
-                if end.residue_id == residue_id and (
-                    ports is None
-                    or not ports.reserves(self.source, AtomRef(residue_id, name))
+                port = AtomRef(residue_id, name)
+                if (
+                    end.residue_id == residue_id
+                    and not self.source.provenance.replacement_reserves_port(port)
+                    and (ports is None or not ports.reserves(self.source, port))
                 ):
                     linkage = PeptideLinkage.FREE
                     assumed = True
@@ -833,6 +892,29 @@ class AminoAcidMicrostateContext:
             )
         return hydrogens
 
+    def inventory_hydrogen_parents(
+        self, residue_id: ResidueId, site: PolymerMicrostateSite
+    ) -> dict[str, str]:
+        """Identify current H/D/T parents for counting; leave uncertain atoms unassigned."""
+        constitution = self.source.constitution
+        residue = constitution.residue_site_at(constitution.residue_index(residue_id))
+        named = site.named_hydrogen_parents(residue)
+        result = {}
+        for atom in residue.atom_sites:
+            if atom.is_hydrogen():
+                index = constitution.atom_index(AtomRef(residue_id, atom.name))
+                try:
+                    result[atom.name] = _hydrogen_parent(
+                        constitution,
+                        index,
+                        self._bonds_by_atom.get(index, ()),
+                        named.get(atom.name),
+                        self.source.topology.formal_charge(index),
+                    )
+                except ValueError:
+                    continue
+        return result
+
     def hydrogen_parents(
         self,
         residue_id: ResidueId,
@@ -861,7 +943,7 @@ class AminoAcidMicrostateContext:
         ValueError
             A hydrogen has unresolved, nonlocal, charged or contradictory chemistry.
         """
-        observation = self.source.provenance.ingress.observation
+        observation = self.source.provenance.local_chemistry_observation(residue_id)
         if original and observation is None:
             return {}
         constitution = (
@@ -896,40 +978,13 @@ class AminoAcidMicrostateContext:
                 if original and observation is not None
                 else self.source.topology.formal_charge(index)
             )
-            if charge not in (None, 0):
-                raise ValueError("charged H is outside fixed-template chemistry")
-            parents = []
-            untyped = []
-            for bond in by_atom.get(index, ()):
-                if bond.relationship_type is BondRelationshipType.HYDROGEN_BOND:
-                    continue
-                other = (
-                    bond.atom_index_2
-                    if index == bond.atom_index_1
-                    else bond.atom_index_1
-                )
-                other_ref = constitution.atom_ref_at(other)
-                if (
-                    other_ref.residue_id != residue_id
-                    or constitution.atom_site_at(other).is_hydrogen()
-                    or bond.order not in (None, 1)
-                    or bond.aromatic
-                ):
-                    raise ValueError("H attachment requires one local heavy parent")
-                if bond.relationship_type is BondRelationshipType.COVALENT:
-                    parents.append(other_ref.atom_name)
-                elif (
-                    bond.relationship_type is BondRelationshipType.UNKNOWN
-                    and bond.provenance is BondProvenance.SOURCE_EXPLICIT
-                ):
-                    untyped.append(other_ref.atom_name)
-                else:
-                    raise ValueError("unsupported H relationship")
-            if len(parents) > 1:
-                raise ValueError("H has multiple covalent parents")
-            parent = parents[0] if parents else named.get(atom.name)
-            if parent is None or any(other != parent for other in untyped):
-                raise ValueError(f"unresolved H attachment: {atom.name}")
+            parent = _hydrogen_parent(
+                constitution,
+                index,
+                by_atom.get(index, ()),
+                named.get(atom.name),
+                charge,
+            )
             if atom.name in original_parents and parent != original_parents[atom.name]:
                 raise ValueError("current H attachment contradicts its source parent")
             result[atom.name] = parent

@@ -191,7 +191,9 @@ def _terminal_matches(
     if any(counts[atom.name] != atom.hydrogens for atom in candidate.atoms):
         return False
     snapshots = [(context.source.constitution, context.source.topology)]
-    observation = context.source.provenance.ingress.observation
+    observation = context.source.provenance.local_chemistry_observation(
+        residue.residue_id
+    )
     if observation is not None:
         snapshots.append((observation.constitution, observation.topology))
     site_names = {atom.name for atom in candidate.atoms}

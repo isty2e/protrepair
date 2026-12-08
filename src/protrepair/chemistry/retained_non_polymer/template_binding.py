@@ -437,7 +437,11 @@ class RetainedTemplateBinding:
             )
         resolution = PolymerMicrostateSite(
             partner_template, PolymerChemicalSite.BACKBONE_N, PeptideLinkage.LINKED
-        ).resolve(partner, structure.provenance.ingress.observation)
+        ).resolve(
+            partner,
+            structure.provenance.ingress.observation,
+            replacement=structure.provenance.replacement_for(partner.residue_id),
+        )
         if resolution.status is not MicrostateResolutionStatus.RESOLVED:
             raise ValueError(
                 "source polymer N is incompatible with linked amide chemistry"

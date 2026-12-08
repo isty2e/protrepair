@@ -229,7 +229,11 @@ def _place_site_hydrogens(
     missing = [
         (atom, parent) for atom, parent in identities if atom.name not in preserved
     ]
-    if resolution.basis is MicrostateSelectionBasis.REQUESTED and missing:
+    if (
+        resolution.basis is MicrostateSelectionBasis.REQUESTED
+        and missing
+        and resolution.observed_hydrogens
+    ):
         observation = context.site_observation(residue_id, site)
         assert observation is not None
         original = {h.hydrogen for h in resolution.observed_hydrogens}
@@ -308,7 +312,7 @@ def _existing_geometry(
     index = source.constitution.resolve_atom_index(atom_ref)
     if index is not None:
         return source.geometry.atom_geometry(index)
-    observation = source.provenance.ingress.observation
+    observation = source.provenance.local_chemistry_observation(atom_ref.residue_id)
     if observation is not None:
         index = observation.constitution.resolve_atom_index(atom_ref)
         if index is not None:

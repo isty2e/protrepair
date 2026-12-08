@@ -55,12 +55,22 @@ the original declarations remain in the input observation. Inter-residue,
 non-covalent and nonstandard explicit sidechain links are rejected rather than
 losing linked chemistry. FASPR does not choose the new protonation state.
 
-When the original input record names a different component, ordinary H
-completion cannot yet fully prepare the mutated residue: the microstate
-resolver cannot reconcile the two identities. Nonpolar template H may be
-added, but backbone and polar-site H can remain unresolved with warnings.
-The H-inventory goal excludes unresolved sites, so satisfying that goal does
-not certify mutation chemistry as complete.
+After a substitution, ordinary hydrogen completion uses the new component in
+the same workflow or in a later call on the returned structure. For example,
+an internal ASP changed to LYS can acquire its amide H and the hydrogens of
+the selected lysine side-chain state. Changing it back to ASP does not restore
+the deposited ASP's hydrogens or charges. The original observation and the
+declared polymer sequence remain available. A retained ACE or NME cap still
+occupies its original peptide port when the adjacent residue is substituted.
+Heavy-atom completion can normalize a residue name (for example, HSD to HIS)
+before packing. That rename preserves the original chemistry evidence until
+a requested substitution replaces the residue.
+
+The whole-structure H goal counts atoms. If independently assessed sites on a
+residue together require more hydrogens than are present, its inventory is
+incomplete. An H, D or T with an unknown parent counts at most once. If the
+inventory fits more than one state, completion alone does
+not establish which state is present or whether it is ready for relaxation.
 
 For same-component repacking, FASPR preserves a complete sidechain when one of
 its heavy atoms has an inter-residue covalent, disulfide, coordination or untyped

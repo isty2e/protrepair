@@ -15,6 +15,8 @@ import pytest
 
 from protrepair import process_structure
 from protrepair.chemistry.component.defaults import build_default_component_library
+from protrepair.chemistry.microstate.catalog import PolymerChemicalSite
+from protrepair.chemistry.microstate.selection import SiteProtonation
 from protrepair.diagnostics.clashes import (
     ClashPolicy,
     detect_clashes_involving_residues,
@@ -902,6 +904,64 @@ def test_explicit_mutation_is_all_or_nothing():
     assert site is not None
     assert site.component_id == "ALA"
     assert alone.changed_residue_ids == (remote,)
+
+
+def test_region_merge_retires_only_committed_site_choices():
+    remote = ResidueId("B", 6)
+    source = _with_refused_site(_chain_rows("B", _REMOTE))
+    chosen = process_structure(
+        source,
+        transform_requests=WorkflowTransformRequests(
+            site_protonations=(
+                SiteProtonation(remote, PolymerChemicalSite.SIDECHAIN, site_charge=1),
+            )
+        ),
+    ).structure
+    assert any(
+        choice.residue_id == remote for choice in chosen.provenance.microstate_choices
+    )
+    carrier, availability = _rebuilt(chosen)
+    spec = PackingSpec(
+        "faspr",
+        scope=PackingScope.LOCAL,
+        mutable_residue_ids=(remote,),
+        target_sequence="E",
+    )
+    packed = _pack(carrier, availability, spec).packed_structure
+    assert packed.constitution.chain("B").residue(remote).component_id == "GLU"
+    assert not any(
+        choice.residue_id == remote for choice in packed.provenance.microstate_choices
+    )
+    assert packed.provenance.local_chemistry_observation(remote) is None
+    assert (
+        packed.provenance.ingress.observation is carrier.provenance.ingress.observation
+    )
+    reverted = _pack(
+        packed,
+        availability,
+        PackingSpec(
+            "faspr",
+            scope=PackingScope.LOCAL,
+            mutable_residue_ids=(remote,),
+            target_sequence="K",
+        ),
+    )
+    assert reverted.changed_residue_ids == (remote,)
+    back = reverted.packed_structure
+    assert back.constitution.chain("B").residue(remote).component_id == "LYS"
+    assert back.provenance.local_chemistry_observation(remote) is None
+    assert not any(
+        choice.residue_id == remote for choice in back.provenance.microstate_choices
+    )
+
+    coupled = PackingSpec(
+        "faspr",
+        scope=PackingScope.LOCAL,
+        mutable_residue_ids=(ResidueId("A", 4), remote),
+        target_sequence="AE",
+    )
+    rollback = _pack(carrier, availability, coupled).packed_structure
+    assert rollback.provenance == carrier.provenance
 
 
 @pytest.mark.parametrize(

@@ -88,7 +88,8 @@ def has_verified_backbone_link(
         from_path = all(
             (original := obs.constitution.residue_or_ligand(site.residue_id))
             is not None
-            and original.component_id == site.component_id
+            and original.component_id
+            == structure.provenance.deposited_polymer_component(site)
             and obs.constitution.role_at(
                 obs.constitution.residue_index(site.residue_id)
             )

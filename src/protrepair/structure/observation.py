@@ -1,6 +1,7 @@
 """Original structure observations, independent of the current repaired graph."""
 
 from collections.abc import Mapping
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 
@@ -12,7 +13,10 @@ from protrepair.structure.constitution import (
 )
 from protrepair.structure.geometry import StructureGeometry
 from protrepair.structure.labels import AtomRef, ResidueId
-from protrepair.structure.sequence_boundary import DepositedPeptideBoundary
+from protrepair.structure.sequence_boundary import (
+    DepositedPeptideBoundary,
+    PeptideSequenceBoundary,
+)
 from protrepair.structure.source_connection import SourceAtomIdentity, SourceConnection
 from protrepair.structure.topology import (
     BondProvenance,
@@ -346,6 +350,31 @@ class StructureObservation:
                 for endpoint in connection.endpoint_pair()
             )
             == 1
+        )
+
+    def has_unresolved_polymer_boundary(
+        self, refs: AbstractSet[AtomRef], *, assumes_free_end: bool
+    ) -> bool:
+        """Check for an excluded partner, unbound declaration or unsupported free end at these atoms."""
+        return (
+            not refs.isdisjoint(self.unresolved_polymer_endpoints)
+            or not refs.isdisjoint(self.unresolved_conect_ports)
+            or any(
+                ep.atom_ref in refs
+                for link in self.excluded_coordination_connections
+                for ep in link.endpoint_pair()
+            )
+            or (
+                assumes_free_end
+                and (
+                    not refs.isdisjoint(self.unverified_polymer_ports)
+                    or any(
+                        fact.port in refs
+                        and fact.kind is PeptideSequenceBoundary.MISSING_CONTINUATION
+                        for fact in self.deposited_peptide_boundaries
+                    )
+                )
+            )
         )
 
     def formal_charge(self, atom_ref: AtomRef) -> int | None:

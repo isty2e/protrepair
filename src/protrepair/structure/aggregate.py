@@ -273,7 +273,9 @@ class ProteinStructure:
         object.__setattr__(structure, "geometry", geometry)
         object.__setattr__(structure, "topology", topology)
         object.__setattr__(structure, "polymer_blueprint", polymer_blueprint)
-        object.__setattr__(structure, "provenance", provenance)
+        object.__setattr__(
+            structure, "provenance", provenance.for_constitution(constitution)
+        )
         return structure
 
     def chain_ids(self) -> tuple[str, ...]:

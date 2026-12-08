@@ -9,20 +9,33 @@ from tests.unit.test_faspr_backend import (
     copy_template_faspr_executable,
 )
 
+from protrepair.chemistry import build_default_component_library
+from protrepair.chemistry.microstate.bound_protonation import BoundSiteProtonations
+from protrepair.chemistry.microstate.catalog import PeptideLinkage, PolymerChemicalSite
+from protrepair.chemistry.microstate.context import PolymerMicrostateContext
 from protrepair.chemistry.microstate.graph import MicrostateAtom, MicrostateGraph
+from protrepair.chemistry.microstate.polymer import PolymerMicrostateSite
 from protrepair.chemistry.microstate.resolution import (
     AppliedMicrostateChoice,
     MicrostateSelectionBasis,
 )
+from protrepair.chemistry.microstate.selection import SiteProtonation
 from protrepair.errors import PackingError
 from protrepair.geometry import Vec3
 from protrepair.io import FileFormat, write_structure_string
 from protrepair.io.pdb_projection import pdb_without_conect
 from protrepair.structure import ProteinStructure
+from protrepair.structure.bound_peptide_ports import BoundPeptidePorts
+from protrepair.structure.cap_attachment import PeptideCapAttachment
 from protrepair.structure.constitution import AtomSite, ResidueSite
 from protrepair.structure.geometry import AtomGeometry, StructureGeometry
 from protrepair.structure.labels import AtomRef, ResidueId
 from protrepair.structure.observation import StructureObservation
+from protrepair.structure.polymer_blueprint import (
+    PolymerBlueprint,
+    PolymerChainBlueprint,
+    PolymerResidueSlot,
+)
 from protrepair.structure.slots import AtomIndex
 from protrepair.structure.topology import (
     AtomTopology,
@@ -345,12 +358,150 @@ def test_requested_mutation_invalidates_old_charge_h_and_saved_choice(
     )
 
 
+def test_substitution_does_not_create_a_free_end_after_cap_omission(
+    tmp_path: Path,
+) -> None:
+    source = _saved_override(build_hydrogenated_test_structure())
+    rid = ResidueId("A", 1)
+    port = AtomRef(rid, "N")
+    source = source.with_provenance(
+        replace(
+            source.provenance,
+            omitted_peptide_caps=frozenset(
+                (PeptideCapAttachment(port, "ALA", ResidueId("A", 0)),)
+            ),
+        )
+    )
+    bound = BoundPeptidePorts.bind(source)
+    native = _with_sites(
+        build_heavy_only_packed_structure(), component="GLY", remove=frozenset({"CB"})
+    )
+    packed = _pack(tmp_path, source, native, PackingSpec("faspr", target_sequence="G"))
+    assert bound.reserves(packed, port)
+    assert BoundPeptidePorts.bind(packed).reserves(packed, port)
+    site = PolymerMicrostateContext(packed).backbone_site(
+        rid,
+        build_default_component_library().require("GLY"),
+        PolymerChemicalSite.BACKBONE_N,
+        assume_free_chain_ends=True,
+    )
+    assert site.linkage is PeptideLinkage.UNKNOWN
+
+
+@pytest.mark.parametrize("partner_atom", ("N", "CB"))
+def test_excluded_partner_is_not_erased_by_substitution(
+    tmp_path: Path, partner_atom: str
+) -> None:
+    source = _saved_override(build_hydrogenated_test_structure())
+    rid = ResidueId("A", 1)
+    ingress = source.provenance.ingress
+    assert ingress.observation is not None
+    observation = replace(
+        ingress.observation,
+        unresolved_polymer_endpoints=frozenset((AtomRef(rid, partner_atom),)),
+    )
+    source = source.with_provenance(
+        replace(source.provenance, ingress=replace(ingress, observation=observation))
+    )
+    native = _with_sites(
+        build_heavy_only_packed_structure(), component="GLY", remove=frozenset({"CB"})
+    )
+    spec = PackingSpec("faspr", target_sequence="G")
+    if partner_atom == "CB":
+        with pytest.raises(PackingBackendExecutionError, match="excluded partner"):
+            _pack(tmp_path, source, native, spec)
+        return
+    packed = _pack(tmp_path, source, native, spec)
+    site = PolymerMicrostateSite(
+        build_default_component_library().require("GLY"),
+        PolymerChemicalSite.BACKBONE_N,
+        PeptideLinkage.LINKED,
+    )
+    assert PolymerMicrostateContext(packed).resolve(rid, site).graph is None
+
+
 def test_unrequested_component_change_is_rejected(tmp_path: Path) -> None:
     native = _with_sites(
         build_heavy_only_packed_structure(), component="GLY", remove=frozenset({"CB"})
     )
     with pytest.raises(PackingBackendExecutionError, match="requested sequence"):
         _pack(tmp_path, build_hydrogenated_test_structure(), native)
+
+
+@pytest.mark.parametrize("batched", [False, True])
+def test_unexplained_identity_edit_cannot_restore_a_previous_substitution(
+    tmp_path: Path, batched: bool
+) -> None:
+    source = _saved_override(build_hydrogenated_test_structure())
+    native = _with_sites(
+        build_heavy_only_packed_structure(), component="GLY", remove=frozenset({"CB"})
+    )
+    packed = _pack(tmp_path, source, native, PackingSpec("faspr", target_sequence="G"))
+    rid = ResidueId("A", 1)
+    gly = packed.constitution.chain("A").residues[0]
+    site = PolymerMicrostateSite(
+        build_default_component_library().require("GLY"),
+        PolymerChemicalSite.BACKBONE_N,
+        PeptideLinkage.LINKED,
+    )
+    assert PolymerMicrostateContext(packed).resolve(rid, site).graph is not None
+
+    branch = packed
+    for identity in ("ALA", "GLY"):
+        geometry = branch.residue_geometry(branch.constitution.residue_index(rid))
+        updated = gly.with_component_id(identity)
+        branch = (
+            branch.with_updated_residue_facets_batch(((updated, geometry, ()),))
+            if batched
+            else branch.with_updated_residue_facets(updated, residue_geometry=geometry)
+        )
+    assert PolymerMicrostateContext(branch).resolve(rid, site).graph is None
+    assert (
+        branch.provenance.ingress.observation is source.provenance.ingress.observation
+    )
+    assert PolymerMicrostateContext(packed).resolve(rid, site).graph is not None
+
+
+@pytest.mark.parametrize(("tokens", "verified"), [("A", True), ("AA", False)])
+def test_substitution_preserves_deposited_chain_end_evidence(
+    tmp_path: Path, tokens: str, verified: bool
+) -> None:
+    source = _saved_override(build_hydrogenated_test_structure())
+    blueprint = PolymerBlueprint(
+        (
+            PolymerChainBlueprint(
+                "A",
+                tuple(
+                    PolymerResidueSlot(i, token) for i, token in enumerate(tokens, 1)
+                ),
+            ),
+        )
+    )
+    source = ProteinStructure.from_payload(
+        constitution=source.constitution,
+        topology=source.topology,
+        geometry=source.geometry,
+        provenance=source.provenance,
+        polymer_blueprint=blueprint,
+    )
+    request = SiteProtonation(
+        ResidueId("A", 1), PolymerChemicalSite.BACKBONE_N, site_charge=1
+    )
+    bound = BoundSiteProtonations.bind(source, (request,))
+    assert bound is not None
+    native = _with_sites(
+        build_heavy_only_packed_structure(), component="GLY", remove=frozenset({"CB"})
+    )
+    packed = _pack(tmp_path, source, native, PackingSpec("faspr", target_sequence="G"))
+    fresh = BoundSiteProtonations.bind(packed, (request,))
+    assert fresh is not None
+    assert bound.identity_failure(packed, request) is not None
+    assert fresh.identity_failure(packed, request) is None
+    assert packed.polymer_blueprint == blueprint
+    assert (bound.free_end_failure(source, request) is None) == verified
+    assert fresh.free_end_failure(packed, request) == bound.free_end_failure(
+        source, request
+    )
 
 
 @pytest.mark.parametrize("atom_name", ("N", "CA", "C", "O", "CB"))
