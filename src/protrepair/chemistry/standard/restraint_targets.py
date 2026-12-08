@@ -4,6 +4,8 @@ Derived from CCP4 monomer-library CIF entries at:
 https://ftp.ccp4.ac.uk/ccp4/6.3.0/ccp4-6.3.0/lib/data/monomers/<dir>/<RES>.cif
 
 Only heavy-atom bond-length and bond-angle targets are included here.
+The CCP4-derived data are distributed under the GNU LGPL version 3;
+see THIRD_PARTY_NOTICES.md for the source files and license texts.
 HIS uses the protonation-specific dictionary in ``histidine_restraints`` instead.
 """
 

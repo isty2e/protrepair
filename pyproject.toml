@@ -12,7 +12,7 @@ dynamic = ["version"]
 description = "Typed Python package for repairing protein structure files."
 readme = "README.md"
 requires-python = ">=3.10,<3.13"
-license = { text = "MIT AND BSD-3-Clause AND CC-BY-4.0" }
+license = { text = "ProtRepair code: MIT; CCP4 restraint data: GNU LGPL v3; other bundled materials: see THIRD_PARTY_NOTICES.md (BSD-3-Clause, CC-BY-4.0, CC0-1.0)" }
 license-files = [
   "LICENSE",
   "THIRD_PARTY_NOTICES.md",
@@ -27,7 +27,6 @@ license-files = [
 ]
 classifiers = [
   "Development Status :: 4 - Beta",
-  "License :: OSI Approved :: MIT License",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3.10",
   "Programming Language :: Python :: 3.11",

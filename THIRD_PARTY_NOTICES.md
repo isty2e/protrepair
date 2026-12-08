@@ -67,9 +67,16 @@ International (CC BY 4.0) and requires source acknowledgement.
 The heavy-atom bond and angle targets in
 `src/protrepair/chemistry/standard/restraint_targets.py` come from the
 [CCP4 6.3.0 monomer-library archive](https://ftp.ccp4.ac.uk/ccp4/6.3.0/ccp4-6.3.0/lib/data/monomers/).
-[CCP4 lists the monomer library under LGPL-3.0](https://www.ccp4.ac.uk/licensing/third_party_licences.html).
+ProtRepair distributes these data under the GNU LGPL version 3, the
+[license CCP4 lists for the monomer library](https://www.ccp4.ac.uk/licensing/third_party_licences.html).
 The archive's [COPYING](vendor/ccp4/COPYING) is reproduced verbatim, together
 with the [GNU GPL version 3](vendor/ccp4/GPL-3.0.txt) that it incorporates.
+
+Both the wheel and the source distribution contain the editable Python table.
+To use modified targets, edit `protrepair/chemistry/standard/restraint_targets.py`
+in the installed package and start a new Python process, or change the file
+under `src/` before rebuilding. The code that reads and applies the targets
+is ProtRepair code under the [MIT license](LICENSE).
 
 The [source checksums](vendor/ccp4/sources.sha256) identify the 19 CIF files
 relative to that archive. To reconstruct the table, read each `comp_<RES>`

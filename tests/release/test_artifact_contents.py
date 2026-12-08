@@ -134,6 +134,16 @@ def test_release_artifacts_include_monomer_library_provenance(
         metadata = BytesParser().parsebytes(
             _zip_member_bytes(wheel, ".dist-info/METADATA")
         )
+        pkg_info = BytesParser().parsebytes(_tar_member_bytes(sdist, "/PKG-INFO"))
+        assert pkg_info["License"] == metadata["License"]
+        assert {"ProtRepair code: MIT", "CCP4 restraint data: GNU LGPL v3"} <= set(
+            metadata["License"].split("; ")
+        )
+
+        path = "protrepair/chemistry/standard/restraint_targets.py"
+        source = (REPOSITORY_ROOT / "src" / path).read_bytes()
+        assert wheel.read(path) == _tar_member_bytes(sdist, f"/src/{path}") == source
+
         for name in ("COPYING", "GPL-3.0.txt", "sources.sha256"):
             path = f"vendor/ccp4/{name}"
             assert path in metadata.get_all("License-File", [])
