@@ -148,13 +148,25 @@ Choose the document that matches your task:
 
 ## Development
 
-Run the permanent verification surface with:
+Pyrefly uses `.venv/bin/python` to resolve imports. From the repository root,
+create and activate that environment, then install the development dependencies:
 
 ```bash
-ruff check src/protrepair tests --extend-select=I,UP
-basedpyright src/protrepair tests
-pytest tests/unit -q
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install -c constraints/release.txt ".[dev]"
 ```
+
+With `.venv` active, type-check and test the working tree:
+
+```bash
+python -m pyrefly check
+PYTHONPATH="$PWD/src" PROTREPAIR_RELEASE_STRICT_RDKIT=1 python -m pytest \
+  tests/unit tests/corpus tests/workflow -m "not benchmark" -q
+```
+
+The [release checklist](docs/release-checklist.md) also covers Ruff lint and
+format checks, supported Python versions, and how to test a built wheel or sdist.
 
 ## License And Provenance
 
