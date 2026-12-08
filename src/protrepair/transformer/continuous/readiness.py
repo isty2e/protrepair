@@ -15,7 +15,6 @@ from protrepair.chemistry import ComponentLibrary, build_default_component_libra
 from protrepair.chemistry.retained_non_polymer.evidence import (
     SelectedRetainedChemistry,
 )
-from protrepair.diagnostics import ClashPolicy, has_clashes_in_residue_projection
 from protrepair.errors import RefinementError
 from protrepair.scope import AtomSetScope
 from protrepair.state import (
@@ -29,7 +28,6 @@ from protrepair.state.chemistry_observation import StructureChemistryObservation
 from protrepair.state.domain import (
     AtomScopeObservation,
     AtomScopeStateFacts,
-    ClashState,
     ContinuousBondRealizabilityFacts,
     ContinuousBondRealizabilityState,
     ContinuousRegionReadinessFacts,
@@ -42,18 +40,13 @@ from protrepair.state.hydrogen_expectation import (
     StructureHydrogenExpectationModel,
 )
 from protrepair.state.scoped import CarrierScopedState
+from protrepair.state.structure_clash_observation import residue_projection_clash_state
 from protrepair.structure.constitution import ResidueRole, ResidueSite
-from protrepair.structure.labels import ResidueId
 from protrepair.structure.snapshot import ProteinStructureSnapshot
 from protrepair.transformer.atom_input import AtomInput, AtomInputBasis
 from protrepair.transformer.continuous.bonds import plan_continuous_region_bonds
 from protrepair.transformer.continuous.domain import ContinuousRelaxationRegion
 from protrepair.transformer.continuous.peptide_boundary import PeptideBoundaryPlan
-
-CONTINUOUS_RELAXATION_CLASH_POLICY = ClashPolicy(
-    include_hydrogens=True,
-    include_ligands=True,
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -468,10 +461,8 @@ def derive_atom_scope_continuous_relaxation_facts(
             clash_fact=CarrierScopedState(
                 carrier=snapshot.structure,
                 scope=atom_scope,
-                value=_atom_scope_clash_state(
-                    snapshot,
-                    residue_ids=referenced_residue_ids,
-                    chemistry_observation=observation,
+                value=residue_projection_clash_state(
+                    observation, referenced_residue_ids
                 ),
             ),
             topology_availability_facts=TopologyAvailabilityFacts.from_projection(
@@ -602,26 +593,6 @@ def _derive_execution_region_readiness_facts(
             blocker=continuous_bond_realizability_blocker,
         ),
     )
-
-
-def _atom_scope_clash_state(
-    snapshot: ProteinStructureSnapshot,
-    *,
-    residue_ids: tuple[ResidueId, ...],
-    chemistry_observation: StructureChemistryObservation,
-) -> ClashState:
-    """Return steric clash truth over one selected residue projection."""
-
-    if has_clashes_in_residue_projection(
-        snapshot.structure,
-        residue_ids=residue_ids,
-        component_library=chemistry_observation.component_library,
-        policy=CONTINUOUS_RELAXATION_CLASH_POLICY,
-        polar_chemistry=chemistry_observation.polar_contact_chemistry,
-    ):
-        return ClashState.PRESENT
-
-    return ClashState.NONE
 
 
 def topology_availability_state_supports_continuous_relaxation(

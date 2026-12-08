@@ -28,11 +28,10 @@ from protrepair.state import (
     StructureIntrinsicGeometryFacts,
 )
 from protrepair.state.chemistry_observation import StructureChemistryObservation
+from protrepair.state.structure_clash_observation import residue_projection_clash_state
 from protrepair.structure.aggregate import ProteinStructure
+from protrepair.structure.labels import ResidueId
 from protrepair.structure.snapshot import ProteinStructureSnapshot
-from protrepair.transformer.continuous.readiness import (
-    derive_atom_scope_continuous_relaxation_facts,
-)
 from protrepair.workflow.contracts.planning import WorkflowPlanningContext
 from protrepair.workflow.contracts.request import (
     RequestedGoalSet,
@@ -329,25 +328,18 @@ def observed_requested_goal_value(
             boundary_facts,
         )
 
-    if isinstance(
-        value, HydrogenCoverageState
-    ) and OBSERVED_ATOM_SCOPE_LOWERING.supports(scope):
-        if snapshot is None:
-            snapshot = ProteinStructureSnapshot.from_structure(structure)
-        atom_scope = OBSERVED_ATOM_SCOPE_LOWERING.lower(scope, carrier=snapshot)
-        scoped_chemistry = observation.projected_facts(
-            tuple(dict.fromkeys(ref.residue_id for ref in atom_scope.atom_refs))
-        )[1]
-        if _whole_structure_hydrogen_goal_observed_state(scoped_chemistry) is None:
-            return None, snapshot, boundary_facts
+    if not OBSERVED_ATOM_SCOPE_LOWERING.supports(scope):
+        return None, snapshot, boundary_facts
 
-    observed_state, active_snapshot = _lowered_scope_observed_state_value(
-        structure,
-        snapshot=snapshot,
-        goal=goal,
-        component_library=observation.component_library,
+    if snapshot is None:
+        snapshot = ProteinStructureSnapshot.from_structure(structure)
+    atom_scope = OBSERVED_ATOM_SCOPE_LOWERING.lower(scope, carrier=snapshot)
+    residue_ids = tuple(dict.fromkeys(ref.residue_id for ref in atom_scope.atom_refs))
+    return (
+        _projected_goal_observed_state_value(observation, residue_ids, value),
+        snapshot,
+        boundary_facts,
     )
-    return observed_state, active_snapshot, boundary_facts
 
 
 def requested_goal_is_satisfied(
@@ -360,65 +352,27 @@ def requested_goal_is_satisfied(
     return observed_state == goal.value
 
 
-def _lowered_scope_observed_state_value(
-    structure: ProteinStructure,
-    *,
-    snapshot: ProteinStructureSnapshot | None,
-    goal: WorkflowGoal,
-    component_library: ComponentLibrary | None = None,
-) -> tuple[WorkflowGoalStateValue | None, ProteinStructureSnapshot | None]:
-    """Return one lowered-scope observed value plus the snapshot used to derive it."""
-
-    scope = goal.scope
-    value = goal.value
-    if not OBSERVED_ATOM_SCOPE_LOWERING.supports(scope):
-        return None, snapshot
-
-    active_snapshot = snapshot
-    if active_snapshot is None:
-        active_snapshot = ProteinStructureSnapshot.from_structure(structure)
-
-    atom_scope = OBSERVED_ATOM_SCOPE_LOWERING.lower(
-        scope,
-        carrier=active_snapshot,
-    )
-    atom_scope_facts = derive_atom_scope_continuous_relaxation_facts(
-        active_snapshot,
-        atom_scope,
-        component_library=component_library,
-    )
-    selected_scope_facts = atom_scope_facts.selected_scope_facts
-    component_support_state = (
-        selected_scope_facts.structure_facts.component_support_fact.value
-    )
-    if not component_support_state.is_fully_supported() and isinstance(
-        value,
-        (
-            BackboneHeavyAtomCompletenessState,
-            SidechainHeavyAtomCompletenessState,
-            HydrogenCoverageState,
-        ),
-    ):
-        return None, active_snapshot
+def _projected_goal_observed_state_value(
+    observation: StructureChemistryObservation,
+    residue_ids: tuple[ResidueId, ...],
+    value: WorkflowGoalStateValue,
+) -> WorkflowGoalStateValue | None:
     if isinstance(value, ClashState):
-        return selected_scope_facts.clash_fact.value, active_snapshot
-    if isinstance(value, BackboneHeavyAtomCompletenessState):
-        return (
-            selected_scope_facts.structure_facts.backbone_heavy_atom_completeness_fact.value,
-            active_snapshot,
-        )
-    if isinstance(value, SidechainHeavyAtomCompletenessState):
-        return (
-            selected_scope_facts.structure_facts.sidechain_heavy_atom_completeness_fact.value,
-            active_snapshot,
-        )
-    if isinstance(value, HydrogenCoverageState):
-        return (
-            selected_scope_facts.structure_facts.hydrogen_coverage_fact.value,
-            active_snapshot,
-        )
+        return residue_projection_clash_state(observation, residue_ids)
 
-    return None, active_snapshot
+    coverage, chemistry = observation.projected_facts(residue_ids)
+    if not chemistry.component_support_state.is_fully_supported():
+        return None
+    if isinstance(value, BackboneHeavyAtomCompletenessState):
+        return coverage.backbone_heavy_atom_completeness_state
+    if isinstance(value, SidechainHeavyAtomCompletenessState):
+        return coverage.sidechain_heavy_atom_completeness_state
+    if isinstance(value, HydrogenCoverageState):
+        if _whole_structure_hydrogen_goal_observed_state(chemistry) is None:
+            return None
+        return chemistry.hydrogen_coverage_state
+
+    return None
 
 
 def _whole_structure_goal_observed_state_value(
