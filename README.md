@@ -148,11 +148,18 @@ Choose the document that matches your task:
 
 ## Development
 
-From the repository root, install the development dependencies in a virtual
-environment, then type-check and test your working tree:
+Pyrefly uses `.venv/bin/python` to resolve imports. From the repository root,
+create and activate that environment, then install the development dependencies:
 
 ```bash
+python -m venv .venv
+source .venv/bin/activate
 python -m pip install -c constraints/release.txt ".[dev]"
+```
+
+With `.venv` active, type-check and test the working tree:
+
+```bash
 python -m pyrefly check
 PYTHONPATH="$PWD/src" PROTREPAIR_RELEASE_STRICT_RDKIT=1 python -m pytest \
   tests/unit tests/corpus tests/workflow -m "not benchmark" -q
