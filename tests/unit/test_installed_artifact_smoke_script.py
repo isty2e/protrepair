@@ -3,9 +3,11 @@
 import importlib.util
 import os
 import sys
+import tarfile
 from pathlib import Path
 from types import ModuleType
 from typing import Protocol, cast
+from zipfile import ZipFile
 
 import pytest
 
@@ -16,6 +18,8 @@ class SmokeScriptModule(Protocol):
     """Typed surface used from the release smoke script."""
 
     REPOSITORY_ROOT: Path
+
+    def main(self) -> None: ...
 
     def prepare_virtual_environment(
         self,
@@ -30,6 +34,67 @@ class SmokeScriptModule(Protocol):
         artifact_path: Path,
         constraints_path: Path,
     ) -> None: ...
+
+
+@pytest.mark.parametrize("kind", ["wheel", "sdist"])
+@pytest.mark.parametrize(
+    ("version", "tag"),
+    [("1.2.3", "v1.2.3"), ("1.2.3.post1.dev1", "v1.2.3"), ("1.2.3.post1.dev1", None)],
+)
+def test_smoke_checks_release_version_only_for_tagged_builds(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+    version: str,
+    tag: str | None,
+) -> None:
+    script = _load_smoke_script()
+    venv = _managed_venv_path(script, tmp_path, monkeypatch)
+    metadata = tmp_path / "metadata"
+    metadata.write_text(
+        f"Metadata-Version: 2.1\nName: protrepair\nVersion: {version}\n"
+    )
+    if kind == "wheel":
+        artifact = tmp_path / "protrepair-1.2.3-py3-none-any.whl"
+        with ZipFile(artifact, "w") as wheel:
+            wheel.write(metadata, "protrepair-1.2.3.dist-info/METADATA")
+    else:
+        artifact = tmp_path / "protrepair-1.2.3.tar.gz"
+        with tarfile.open(artifact, "w:gz") as sdist:
+            sdist.add(metadata, arcname="protrepair-1.2.3/PKG-INFO")
+
+    commands: list[tuple[str, ...]] = []
+
+    def record_run(
+        command: tuple[str, ...],
+        *,
+        cwd: Path = REPOSITORY_ROOT,
+        env: dict[str, str] | None = None,
+    ) -> None:
+        commands.append(command)
+
+    monkeypatch.setattr(script, "run", record_run)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "smoke",
+            "--artifact-path",
+            str(artifact),
+            "--venv-path",
+            str(venv),
+            *(("--release-tag", tag) if tag is not None else ()),
+        ],
+    )
+    if tag is None or version == "1.2.3":
+        script.main()
+        assert any(
+            "install" in command and str(artifact) in command for command in commands
+        )
+    else:
+        with pytest.raises(SystemExit, match="does not match release tag"):
+            script.main()
+        assert not commands
 
 
 def test_prepare_virtual_environment_refuses_non_venv_directory(
