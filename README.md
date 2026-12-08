@@ -158,8 +158,10 @@ pytest tests/unit -q
 
 ## License And Provenance
 
-This repository is licensed under [MIT](LICENSE). Third-party provenance is
-listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+ProtRepair's own code is licensed under [MIT](LICENSE). The bundled CCP4
+restraint data are distributed under the GNU LGPL version 3. See
+[Third-Party Notices](THIRD_PARTY_NOTICES.md) for the terms and sources of
+bundled materials.
 
 ProtRepair descends from the original
 [PRAS](https://github.com/osita-sunday-nnyigide/Pras_Server) project. Donor

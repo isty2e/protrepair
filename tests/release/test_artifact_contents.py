@@ -124,6 +124,34 @@ def test_release_artifacts_include_the_complete_backbone_references(
             assert _tar_member_bytes(sdist, f"/src/{path}") == expected
 
 
+def test_release_artifacts_include_monomer_library_provenance(
+    built_release_artifacts: BuiltReleaseArtifacts,
+) -> None:
+    with (
+        ZipFile(built_release_artifacts.wheel_path) as wheel,
+        tarfile.open(built_release_artifacts.sdist_path) as sdist,
+    ):
+        metadata = BytesParser().parsebytes(
+            _zip_member_bytes(wheel, ".dist-info/METADATA")
+        )
+        pkg_info = BytesParser().parsebytes(_tar_member_bytes(sdist, "/PKG-INFO"))
+        assert pkg_info["License"] == metadata["License"]
+        assert {"ProtRepair code: MIT", "CCP4 restraint data: GNU LGPL v3"} <= set(
+            metadata["License"].split("; ")
+        )
+
+        path = "protrepair/chemistry/standard/restraint_targets.py"
+        source = (REPOSITORY_ROOT / "src" / path).read_bytes()
+        assert wheel.read(path) == _tar_member_bytes(sdist, f"/src/{path}") == source
+
+        for name in ("COPYING", "GPL-3.0.txt", "sources.sha256"):
+            path = f"vendor/ccp4/{name}"
+            assert path in metadata.get_all("License-File", [])
+            expected = (REPOSITORY_ROOT / path).read_bytes()
+            assert _zip_member_bytes(wheel, f".dist-info/licenses/{path}") == expected
+            assert _tar_member_bytes(sdist, f"/{path}") == expected
+
+
 def test_built_wheel_requires_native_chemistry_without_extras(
     built_release_artifacts: BuiltReleaseArtifacts,
 ) -> None:
