@@ -16,6 +16,9 @@ license = { text = "MIT AND BSD-3-Clause AND CC-BY-4.0" }
 license-files = [
   "LICENSE",
   "THIRD_PARTY_NOTICES.md",
+  "vendor/ccp4/COPYING",
+  "vendor/ccp4/GPL-3.0.txt",
+  "vendor/ccp4/sources.sha256",
   "vendor/rdkit/LICENSE",
   "vendor/faspr/LICENSE",
   "vendor/faspr/DUNBRACK_ROTAMER_LIBRARY_NOTICE.md",
@@ -101,6 +104,7 @@ only-include = [
   "pyproject.toml",
   "scripts/run_installed_artifact_smoke.py",
   "src/protrepair",
+  "vendor/ccp4",
   "vendor/faspr",
   "vendor/rdkit",
 ]
