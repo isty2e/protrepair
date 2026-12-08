@@ -1,7 +1,7 @@
 # Release Checklist
 
-This checklist defines the local gates required before tagging a `protrepair`
-release.
+Run these checks before pushing a release tag. Use the local tag to verify the
+version of the artifacts you plan to publish.
 
 ## Supported Release Matrix
 
@@ -73,18 +73,27 @@ that verifier active in release CI.
 
 ## Build And Install Smoke
 
-Build wheel and sdist artifacts from a clean worktree, then smoke-test each exact
-artifact path:
+Use a clean checkout with full Git history and tags. A shallow checkout can
+produce a different development version for the same commit. For a release,
+build from the tagged commit into an empty directory:
 
 ```bash
-python -m hatchling build
-python scripts/run_installed_artifact_smoke.py --artifact-path /absolute/path/to/protrepair-<version>-<tag>.whl \
+tag=$(git describe --tags --exact-match --match 'v[0-9]*' HEAD)
+dist_dir=$(mktemp -d)
+python -m hatchling build -d "$dist_dir"
+python scripts/run_installed_artifact_smoke.py --release-tag "$tag" \
+  --artifact-path "$dist_dir"/protrepair-*.whl \
   --venv-path .tmp/release-wheel-smoke
-python scripts/run_installed_artifact_smoke.py --artifact-path /absolute/path/to/protrepair-<version>.tar.gz \
+python scripts/run_installed_artifact_smoke.py --release-tag "$tag" \
+  --artifact-path "$dist_dir"/protrepair-*.tar.gz \
   --venv-path .tmp/release-sdist-smoke
 ```
 
-The script requires one explicit built wheel or source distribution. It
+The script compares the tag (without its leading `v`) to the wheel's
+`METADATA` or the sdist's `PKG-INFO` before installing. For an untagged
+development build, omit `--release-tag`.
+
+Each invocation takes one wheel or source distribution. It
 recreates a safe virtual environment under `.tmp`, force-installs that exact
 artifact under `constraints/release.txt`, and verifies that `protrepair` imports
 from the installed distribution rather than the source checkout. The install

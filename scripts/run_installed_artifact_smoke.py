@@ -5,8 +5,12 @@ import os
 import shutil
 import subprocess
 import sys
+import tarfile
 import textwrap
+from collections.abc import Iterable
+from email.parser import BytesHeaderParser
 from pathlib import Path
+from zipfile import ZipFile
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_VENV_PATH = REPOSITORY_ROOT / ".tmp" / "release-artifact-smoke"
@@ -18,6 +22,8 @@ def main() -> None:
 
     arguments = parse_args()
     artifact_path = resolve_artifact_path(arguments.artifact_path)
+    if arguments.release_tag is not None:
+        _check_release_version(artifact_path, arguments.release_tag)
     constraints_path = resolve_constraints_path(arguments.constraints_path)
     venv_path = prepare_virtual_environment(
         arguments.venv_path,
@@ -54,6 +60,10 @@ def parse_args() -> argparse.Namespace:
         type=Path,
         required=True,
         help="Built ProtRepair wheel or source distribution to install.",
+    )
+    parser.add_argument(
+        "--release-tag",
+        help="Require the archive's Version header to match this tag (e.g. v1.2.3).",
     )
     parser.add_argument(
         "--venv-path",
@@ -97,6 +107,35 @@ def artifact_kind(artifact_path: Path) -> str:
         "artifact path must name a ProtRepair wheel or source distribution "
         f"(.whl or .tar.gz): {artifact_path}"
     )
+
+
+def _check_release_version(artifact_path: Path, tag: str) -> None:
+    def root_metadata(names: Iterable[str], suffix: str) -> str:
+        matches = [
+            name for name in names if name.count("/") == 1 and name.endswith(suffix)
+        ]
+        if len(matches) != 1:
+            raise SystemExit(f"{artifact_path.name}: expected one root {suffix} member")
+        return matches[0]
+
+    if artifact_kind(artifact_path) == "wheel":
+        with ZipFile(artifact_path) as wheel:
+            data = wheel.read(root_metadata(wheel.namelist(), ".dist-info/METADATA"))
+    else:
+        with tarfile.open(artifact_path, "r:gz") as sdist:
+            member = root_metadata(sdist.getnames(), "/PKG-INFO")
+            stream = sdist.extractfile(member)
+            if stream is None:
+                raise SystemExit(f"{artifact_path.name}: cannot read {member}")
+            with stream:
+                data = stream.read()
+
+    versions = BytesHeaderParser().parsebytes(data).get_all("Version", [])
+    expected = tag.removeprefix("v")
+    if not expected or versions != [expected]:
+        raise SystemExit(
+            f"{artifact_path.name}: Version {versions!r} does not match release tag {tag!r}"
+        )
 
 
 def resolve_constraints_path(constraints_path: Path) -> Path:
