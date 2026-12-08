@@ -148,13 +148,18 @@ Choose the document that matches your task:
 
 ## Development
 
-Run the permanent verification surface with:
+From the repository root, install the development dependencies in a virtual
+environment, then type-check and test your working tree:
 
 ```bash
-ruff check src/protrepair tests --extend-select=I,UP
-basedpyright src/protrepair tests
-pytest tests/unit -q
+python -m pip install -c constraints/release.txt ".[dev]"
+python -m pyrefly check
+PYTHONPATH="$PWD/src" PROTREPAIR_RELEASE_STRICT_RDKIT=1 python -m pytest \
+  tests/unit tests/corpus tests/workflow -m "not benchmark" -q
 ```
+
+The [release checklist](docs/release-checklist.md) also covers Ruff lint and
+format checks, supported Python versions, and how to test a built wheel or sdist.
 
 ## License And Provenance
 
