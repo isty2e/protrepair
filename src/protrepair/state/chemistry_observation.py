@@ -33,6 +33,9 @@ from protrepair.state.bonded_geometry import (
 from protrepair.state.hydrogen_expectation import (
     StructureHydrogenExpectationModel,
 )
+from protrepair.state.polymer_mandatory_hydrogen import (
+    has_missing_mandatory_polymer_hydrogen,
+)
 from protrepair.state.retained_non_polymer_chemistry import (
     RetainedNonPolymerChemistryEvidenceSource,
 )
@@ -556,6 +559,11 @@ class StructureChemistryObservation:
                 if any(atom.is_hydrogen() for atom in residue.atom_sites)
                 else HydrogenCoverageState.NONE
             )
+        polymer_targets = (
+            self.hydrogen_expectation_model.polymer_preparation.targets_for(
+                residue.residue_id
+            )
+        )
         reference_assessment = (
             self.hydrogen_expectation_model.polymer_reference_assessments.get(
                 residue.residue_id
@@ -564,6 +572,13 @@ class StructureChemistryObservation:
         if reference_assessment is not None:
             h_applicability_state = HydrogenApplicabilityState.APPLICABLE
             h_coverage_state = reference_assessment.coverage_state
+        elif has_missing_mandatory_polymer_hydrogen(residue, polymer_targets):
+            h_applicability_state = HydrogenApplicabilityState.APPLICABLE
+            h_coverage_state = (
+                HydrogenCoverageState.PARTIAL
+                if any(atom.is_hydrogen() for atom in residue.atom_sites)
+                else HydrogenCoverageState.NONE
+            )
         heavy_atom_topology_availability_state = (
             _polymer_heavy_topology_availability_state(
                 self.context_structure,
@@ -607,11 +622,7 @@ class StructureChemistryObservation:
             hydrogen_topology_availability_state=attachment_state,
             hydrogen_applicability_state=h_applicability_state,
             hydrogen_coverage_state=h_coverage_state,
-            polymer_microstate_targets=(
-                self.hydrogen_expectation_model.polymer_preparation.targets_for(
-                    residue.residue_id
-                )
-            ),
+            polymer_microstate_targets=polymer_targets,
         )
 
     def _derive_retained_non_polymer_chemistry_readiness_fact(

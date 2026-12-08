@@ -1,18 +1,28 @@
 """Canonical structure provenance facets."""
 
-from dataclasses import dataclass, field
+from bisect import bisect_left
+from collections.abc import Collection, Iterable
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from itertools import pairwise
+from operator import attrgetter
 
 from protrepair.chemistry.microstate.resolution import AppliedMicrostateChoice
 from protrepair.structure.cap_attachment import PeptideCapAttachment
-from protrepair.structure.constitution import ResidueRole, StructureConstitution
+from protrepair.structure.constitution import (
+    ResidueRole,
+    ResidueSite,
+    StructureConstitution,
+)
 from protrepair.structure.element import ElementIdentity
 from protrepair.structure.endpoint import StructureEndpoint
 from protrepair.structure.geometry import AtomGeometry
 from protrepair.structure.labels import AtomRef, ResidueId
 from protrepair.structure.observation import StructureObservation
-from protrepair.structure.sequence_boundary import DepositedPeptideSequence
+from protrepair.structure.sequence_boundary import (
+    DepositedPeptideSequence,
+    PeptideSequenceBoundary,
+)
 from protrepair.structure.source_connection import (
     PdbAdjacentCapLink,
     SourceAtomIdentity,
@@ -584,6 +594,37 @@ class StructureIngress:
 
 
 @dataclass(frozen=True, slots=True)
+class PolymerComponentChange:
+    """A polymer slot's deposited and current component identities.
+
+    A normalization preserves local chemistry evidence. A substitution retires
+    it, even when the deposited component name returns. A missing current
+    component means that continuity itself was lost.
+    """
+
+    residue_id: ResidueId
+    original_component_id: str
+    component_id: str | None
+    replaced_chemistry: bool
+
+    def __post_init__(self) -> None:
+        if type(self.replaced_chemistry) is not bool:
+            raise TypeError("replaced_chemistry must be a bool")
+        if not isinstance(self.residue_id, ResidueId):
+            raise TypeError("polymer component change requires a residue id")
+        names = (
+            (self.original_component_id,)
+            if self.component_id is None
+            else (self.original_component_id, self.component_id)
+        )
+        for name in names:
+            if not isinstance(name, str) or not name or name.strip().upper() != name:
+                raise ValueError(
+                    "polymer component change requires canonical component ids"
+                )
+
+
+@dataclass(frozen=True, slots=True)
 class StructureProvenance:
     """Original observations, lineage and applied chemistry choices.
 
@@ -604,6 +645,11 @@ class StructureProvenance:
         dependent hydrogens that moved or were withheld.
     withheld_backbone_hydrogens : tuple of WithheldBackboneHydrogen
         Undetermined dependent hydrogen identities and their original parents.
+    polymer_component_changes : tuple of PolymerComponentChange
+        Recorded normalizations and substitutions. Only substitutions retire
+        the previous occurrence's local chemistry.
+    generated_substitution_hydrogens : frozenset of AtomRef
+        Hydrogens added by placement to the current substituted occurrences.
 
     Raises
     ------
@@ -625,10 +671,43 @@ class StructureProvenance:
     withheld_backbone_hydrogens: tuple[WithheldBackboneHydrogen, ...] = field(
         default=(), kw_only=True, repr=False
     )
+    polymer_component_changes: tuple[PolymerComponentChange, ...] = field(
+        default=(), kw_only=True
+    )
+    generated_substitution_hydrogens: frozenset[AtomRef] = field(
+        default_factory=frozenset, kw_only=True, repr=False
+    )
 
     def __post_init__(self) -> None:
         if not isinstance(self.ingress, StructureIngress):
             raise TypeError("structure provenance requires a StructureIngress value")
+        replacements = tuple(self.polymer_component_changes)
+        if any(not isinstance(r, PolymerComponentChange) for r in replacements):
+            raise TypeError("polymer component changes require typed records")
+        if len({r.residue_id for r in replacements}) != len(replacements):
+            raise ValueError("duplicate polymer component replacement")
+        object.__setattr__(
+            self,
+            "polymer_component_changes",
+            tuple(sorted(replacements, key=attrgetter("residue_id"))),
+        )
+        if not isinstance(self.generated_substitution_hydrogens, frozenset):
+            raise TypeError(
+                "generated substitution hydrogens require a frozenset of atom refs"
+            )
+        if self.generated_substitution_hydrogens:
+            substituted = {
+                r.residue_id
+                for r in replacements
+                if r.replaced_chemistry and r.component_id is not None
+            }
+            if not all(
+                isinstance(ref, AtomRef) and ref.residue_id in substituted
+                for ref in self.generated_substitution_hydrogens
+            ):
+                raise ValueError(
+                    "generated substitution hydrogens require an active substituted residue"
+                )
         if not isinstance(self.original_backbone_coordinates, tuple) or not all(
             isinstance(r, ZeroOccupancyOmission)
             for r in self.original_backbone_coordinates
@@ -695,6 +774,208 @@ class StructureProvenance:
             ),
         )
 
+    def replacement_for(self, residue_id: ResidueId) -> PolymerComponentChange | None:
+        """Return the active or retired substitution at this polymer position."""
+        records = self.polymer_component_changes
+        if not records:
+            return None
+        index = bisect_left(records, residue_id, key=attrgetter("residue_id"))
+        if index == len(records) or records[index].residue_id != residue_id:
+            return None
+        record = records[index]
+        return (
+            record if record.replaced_chemistry or record.component_id is None else None
+        )
+
+    def local_chemistry_observation(
+        self, residue_id: ResidueId
+    ) -> StructureObservation | None:
+        """Return input chemistry only while it still belongs to this occurrence."""
+        return (
+            None
+            if self.replacement_for(residue_id) is not None
+            else self.ingress.observation
+        )
+
+    def deposited_polymer_component(self, residue: ResidueSite) -> str | None:
+        """Identify the polymer slot for a sequence or backbone-port check."""
+        record = self.replacement_for(residue.residue_id)
+        if record is None:
+            return residue.component_id
+        return (
+            record.original_component_id
+            if record.component_id == residue.component_id
+            else None
+        )
+
+    def replacement_reserves_port(self, port: AtomRef) -> bool:
+        """Keep a deposited continuation or omitted cap across a component substitution."""
+        record = self.replacement_for(port.residue_id)
+        if record is None or record.component_id is None:
+            return False
+        if any(a.port == port for a in self.omitted_peptide_caps):
+            return True
+        observation = self.ingress.observation
+        return observation is not None and any(
+            fact.port == port
+            and fact.component_id == record.original_component_id
+            and fact.kind is PeptideSequenceBoundary.MISSING_CONTINUATION
+            for fact in observation.deposited_peptide_boundaries
+        )
+
+    def with_generated_substitution_hydrogens(
+        self, added: Iterable[AtomRef]
+    ) -> "StructureProvenance":
+        """Credit only newly placed hydrogens on active substitutions."""
+        if not self.polymer_component_changes:
+            return self
+        generated = self.generated_substitution_hydrogens.union(
+            ref
+            for ref in added
+            if (record := self.replacement_for(ref.residue_id)) is not None
+            and record.component_id is not None
+        )
+        return (
+            self
+            if generated == self.generated_substitution_hydrogens
+            else replace(self, generated_substitution_hydrogens=generated)
+        )
+
+    def current_pdb_cap_links(self) -> tuple[PdbAdjacentCapLink, ...]:
+        """Project deposited CONECT endpoints onto surviving polymer occurrences."""
+        links = self.ingress.pdb_adjacent_cap_links
+        if not self.polymer_component_changes or not links:
+            return links
+        result = []
+        for link in links:
+            acetyl = link.cap_residue_id == link.carbon.atom_ref.residue_id
+            partner = link.nitrogen if acetyl else link.carbon
+            record = self.replacement_for(partner.atom_ref.residue_id)
+            if record is None:
+                result.append(link)
+            elif (
+                record.original_component_id == partner.component_id
+                and record.component_id is not None
+            ):
+                current = replace(partner, component_id=record.component_id)
+                result.append(
+                    PdbAdjacentCapLink(link.carbon, current)
+                    if acetyl
+                    else PdbAdjacentCapLink(current, link.nitrogen)
+                )
+        return tuple(result)
+
+    def with_polymer_component_changes(
+        self,
+        before: StructureConstitution,
+        after: StructureConstitution,
+        written: Collection[ResidueId],
+        *,
+        replaces_chemistry: bool,
+    ) -> "StructureProvenance":
+        """Record an applied normalization or substitution at the original polymer slot."""
+        if not written:
+            return self
+        records = {r.residue_id: r for r in self.polymer_component_changes}
+        changed: set[ResidueId] = set()
+        observation = self.ingress.observation
+        for rid in written:
+            old_index, new_index = before.residue_index(rid), after.residue_index(rid)
+            prior = before.residue_site_at(old_index)
+            current = after.residue_site_at(new_index)
+            if prior.component_id == current.component_id:
+                continue
+            if (
+                before.role_at(old_index) is not ResidueRole.POLYMER
+                or after.role_at(new_index) is not ResidueRole.POLYMER
+            ):
+                raise ValueError("component changes require a polymer occurrence")
+            record = records.get(rid)
+            source = (
+                observation.constitution.residue_or_ligand(rid) if observation else None
+            )
+            origin = (
+                record.original_component_id
+                if record
+                else (source.component_id if source else prior.component_id)
+            )
+            valid = prior.component_id == (record.component_id if record else origin)
+            if (
+                record is not None
+                and record.replaced_chemistry
+                and not replaces_chemistry
+            ):
+                valid = False
+            if source is not None and observation is not None:
+                observed = observation.constitution
+                valid = (
+                    valid
+                    and observed.role_at(observed.residue_index(rid))
+                    is ResidueRole.POLYMER
+                )
+            records[rid] = PolymerComponentChange(
+                rid,
+                origin,
+                current.component_id if valid else None,
+                replaces_chemistry
+                or (record is not None and record.replaced_chemistry),
+            )
+            changed.add(rid)
+        if not changed:
+            return self
+        return replace(
+            self,
+            polymer_component_changes=tuple(records.values()),
+            generated_substitution_hydrogens=frozenset(
+                ref
+                for ref in self.generated_substitution_hydrogens
+                if ref.residue_id not in changed
+            ),
+            microstate_choices=tuple(
+                c
+                for c in self.microstate_choices
+                if not replaces_chemistry or c.residue_id not in changed
+            ),
+        )
+
+    def for_constitution(
+        self, constitution: StructureConstitution
+    ) -> "StructureProvenance":
+        """Invalidate substitution authority when an occurrence disappears or changes identity."""
+        if not self.polymer_component_changes:
+            return self
+        invalid = {
+            r.residue_id
+            for r in self.polymer_component_changes
+            if r.component_id is not None
+            and (
+                (site := constitution.residue_or_ligand(r.residue_id)) is None
+                or site.component_id != r.component_id
+                or constitution.role_at(constitution.residue_index(r.residue_id))
+                is not ResidueRole.POLYMER
+            )
+        }
+        generated = frozenset(
+            ref
+            for ref in self.generated_substitution_hydrogens
+            if ref.residue_id not in invalid
+            and (index := constitution.resolve_atom_index(ref)) is not None
+            and constitution.atom_site_at(index).element == "H"
+        )
+        if not invalid and generated == self.generated_substitution_hydrogens:
+            return self
+        return replace(
+            self,
+            polymer_component_changes=tuple(
+                replace(r, component_id=None) if r.residue_id in invalid else r
+                for r in self.polymer_component_changes
+            ),
+            generated_substitution_hydrogens=generated,
+            microstate_choices=tuple(
+                c for c in self.microstate_choices if c.residue_id not in invalid
+            ),
+        )
+
     def withheld_hydrogen_residues(
         self, constitution: StructureConstitution
     ) -> frozenset[ResidueId]:
@@ -703,6 +984,7 @@ class StructureProvenance:
             r.parent.residue_id
             for r in self.withheld_backbone_hydrogens
             if (site := constitution.residue_or_ligand(r.parent.residue_id)) is not None
+            and self.replacement_for(r.parent.residue_id) is None
             and site.component_id == r.original.source_identity.component_id
             and site.has_atom_site(r.parent.atom_name)
             and not site.has_atom_site(r.original.source_identity.atom_ref.atom_name)

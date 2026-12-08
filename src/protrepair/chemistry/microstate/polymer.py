@@ -32,6 +32,7 @@ from protrepair.structure.constitution import (
 )
 from protrepair.structure.labels import AtomRef, ResidueId
 from protrepair.structure.observation import StructureObservation
+from protrepair.structure.provenance import PolymerComponentChange
 from protrepair.structure.topology import BondRelationshipType, TopologyBond
 
 _HISTIDINE_COORDINATION_METALS = frozenset(
@@ -43,6 +44,21 @@ _STANDARD_OXYGEN_COORDINATION_METALS = frozenset(
 _CYSTEINE_COORDINATION_METALS = frozenset(
     {"FE", "ZN", "CU", "CO", "NI", "MN", "CD", "HG"}
 )
+
+
+@dataclass(frozen=True, slots=True)
+class _UnassignedSourceHydrogen:
+    constraints: MicrostateConstraints
+    detail: str
+
+    def unresolved(
+        self, alternatives: tuple[MicrostateGraph, ...] = ()
+    ) -> MicrostateResolution:
+        return MicrostateResolution(
+            MicrostateResolutionStatus.INSUFFICIENT,
+            details=(self.detail,),
+            unassigned_h_family=MicrostateSite(alternatives) if alternatives else None,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,6 +127,7 @@ class PolymerMicrostateSite:
         preferences: tuple[MicrostateConstraints, ...] = (),
         requirements: MicrostateConstraints | None = None,
         selection: SiteProtonation | None = None,
+        replacement: PolymerComponentChange | None = None,
     ) -> MicrostateResolution:
         """Resolve chemistry without treating generated atoms as source evidence.
 
@@ -134,6 +151,9 @@ class PolymerMicrostateSite:
         requirements : MicrostateConstraints or None
             Physical donor constraints bound by the current snapshot. Original
             coordination is enforced separately; overrides cannot bypass either.
+        replacement : PolymerComponentChange or None
+            Committed component transition at this position. Original inter-residue
+            bonds still apply, but original local H, charges and internal bonds do not.
 
         Returns
         -------
@@ -234,10 +254,9 @@ class PolymerMicrostateSite:
                 details=("site atom elements disagree with standard chemistry",),
             )
 
-        evidence = self._source_evidence(residue, observation, reference)
+        evidence = self._source_evidence(residue, observation, reference, replacement)
         if isinstance(evidence, MicrostateResolution):
             return evidence
-        constraints, attachments, details = evidence
         original_requirements = None
         if observation is not None:
             try:
@@ -247,21 +266,33 @@ class PolymerMicrostateSite:
                     observation.bonds_for_residue(residue.residue_id),
                 )
             except ValueError as error:
+                if isinstance(evidence, _UnassignedSourceHydrogen):
+                    return evidence.unresolved()
                 return MicrostateResolution(
                     MicrostateResolutionStatus.UNSUPPORTED, details=(str(error),)
                 )
-            if selection is None and not original_requirements.is_empty():
+            if (
+                selection is None or isinstance(evidence, _UnassignedSourceHydrogen)
+            ) and not original_requirements.is_empty():
                 feasible = tuple(
                     graph
                     for graph in site.candidates
                     if original_requirements.violations(graph).is_empty()
                 )
                 if not feasible:
+                    if isinstance(evidence, _UnassignedSourceHydrogen):
+                        return evidence.unresolved()
                     return MicrostateResolution(
                         MicrostateResolutionStatus.UNSUPPORTED,
                         details=("coordination is outside the standard site catalog",),
                     )
                 site = MicrostateSite(feasible)
+        if isinstance(evidence, _UnassignedSourceHydrogen):
+            compatible = site.resolve(
+                evidence.constraints, requirements=requirements
+            ).candidates
+            return evidence.unresolved(compatible)
+        constraints, attachments, details = evidence
         if self.free_terminal_assumption:
             details = (*details, "free-terminal linkage is a preparation assumption")
         resolution = (
@@ -450,6 +481,7 @@ class PolymerMicrostateSite:
         residue: ResidueSite,
         observation: StructureObservation | None,
         graph: MicrostateGraph,
+        replacement: PolymerComponentChange | None,
     ) -> (
         tuple[
             MicrostateConstraints,
@@ -457,7 +489,17 @@ class PolymerMicrostateSite:
             tuple[str, ...],
         ]
         | MicrostateResolution
+        | _UnassignedSourceHydrogen
     ):
+        if replacement is not None and (
+            not replacement.replaced_chemistry
+            or replacement.residue_id != residue.residue_id
+            or replacement.component_id != residue.component_id
+        ):
+            return MicrostateResolution(
+                MicrostateResolutionStatus.UNSUPPORTED,
+                details=("polymer substitution no longer identifies this occurrence",),
+            )
         if observation is None:
             return MicrostateConstraints(), (), ("original observation unavailable",)
         source = observation.constitution.residue_or_ligand(residue.residue_id)
@@ -469,19 +511,23 @@ class PolymerMicrostateSite:
             )
         # Aliases are not all chemically equivalent: HSD/HSE/HSP carry conventions
         # not represented by the current generic HIS template. Do not erase them.
-        if source.component_id != self.template.component_id:
+        if source.component_id != (
+            self.template.component_id
+            if replacement is None
+            else replacement.original_component_id
+        ):
             return MicrostateResolution(
                 MicrostateResolutionStatus.UNSUPPORTED,
                 details=(
                     "source component alias or identity needs explicit reconciliation",
                 ),
             )
-        if not self._scaffold_matches_template(source):
+        if replacement is None and not self._scaffold_matches_template(source):
             return MicrostateResolution(
                 MicrostateResolutionStatus.UNSUPPORTED,
                 details=("original heavy scaffold differs from standard chemistry",),
             )
-        if any(
+        if replacement is None and any(
             source.has_atom_site(atom.name)
             and source.atom_site(atom.name).element != atom.element
             for atom in graph.atoms
@@ -493,11 +539,26 @@ class PolymerMicrostateSite:
 
         names = {atom.name for atom in graph.atoms}
         refs = {AtomRef(residue.residue_id, name) for name in names}
-        charges = tuple(
-            (name, charge)
-            for name in sorted(names)
-            if (charge := observation.formal_charge(AtomRef(residue.residue_id, name)))
-            is not None
+        if replacement is not None and observation.has_unresolved_polymer_boundary(
+            refs, assumes_free_end=self.linkage is PeptideLinkage.FREE
+        ):
+            return MicrostateResolution(
+                MicrostateResolutionStatus.INSUFFICIENT,
+                details=("source partner or peptide boundary is unresolved",),
+            )
+        charges = (
+            ()
+            if replacement is not None
+            else tuple(
+                (name, charge)
+                for name in sorted(names)
+                if (
+                    charge := observation.formal_charge(
+                        AtomRef(residue.residue_id, name)
+                    )
+                )
+                is not None
+            )
         )
         orders: list[BondDefinition] = []
         hydrogen_neighbors: dict[AtomRef, list[AtomRef]] = {}
@@ -507,6 +568,8 @@ class PolymerMicrostateSite:
         for bond in observation.bonds_for_residue(residue.residue_id):
             first = observation.constitution.atom_ref_at(bond.atom_index_1)
             second = observation.constitution.atom_ref_at(bond.atom_index_2)
+            if replacement is not None and first.residue_id == second.residue_id:
+                continue
             for atom_ref, other_ref in ((first, second), (second, first)):
                 if (
                     atom_ref.residue_id == residue.residue_id
@@ -612,7 +675,10 @@ class PolymerMicrostateSite:
                     details=("source external bonds disagree with site boundary",),
                 )
 
+        if replacement is not None:
+            return MicrostateConstraints(), (), ()
         hydrogens: Counter[str] = Counter()
+        unassigned = None
         anchors = self.named_hydrogen_parents(source)
         for hydrogen in observation.hydrogen_atoms(residue.residue_id):
             parents = hydrogen_neighbors.get(hydrogen, [])
@@ -637,12 +703,15 @@ class PolymerMicrostateSite:
             else:
                 name = anchors.get(hydrogen.atom_name)
                 if name is None:
-                    return MicrostateResolution(
-                        MicrostateResolutionStatus.INSUFFICIENT,
-                        details=(
-                            f"unresolved source H attachment: {hydrogen.atom_name}",
-                        ),
-                    )
+                    detail = f"unresolved source H attachment: {hydrogen.atom_name}"
+                    if observation.bonds_for_atom(
+                        hydrogen
+                    ) or observation.formal_charge(hydrogen) not in (None, 0):
+                        return MicrostateResolution(
+                            MicrostateResolutionStatus.INSUFFICIENT, details=(detail,)
+                        )
+                    unassigned = unassigned or detail
+                    continue
                 parent = AtomRef(residue.residue_id, name)
                 basis = HydrogenAttachmentBasis.STANDARD_NAME
             if any(
@@ -664,15 +733,14 @@ class PolymerMicrostateSite:
                 )
             hydrogens[parent.atom_name] += 1
             attachments.append(ObservedHydrogenAttachment(hydrogen, parent, basis))
-        return (
-            MicrostateConstraints(
-                charges=charges,
-                minimum_hydrogens=tuple(hydrogens.items()),
-                bonds=tuple(orders),
-            ),
-            tuple(attachments),
-            (),
+        constraints = MicrostateConstraints(
+            charges=charges,
+            minimum_hydrogens=tuple(hydrogens.items()),
+            bonds=tuple(orders),
         )
+        if unassigned is not None:
+            return _UnassignedSourceHydrogen(constraints, unassigned)
+        return constraints, tuple(attachments), ()
 
     def _scaffold_matches_template(self, residue: ResidueSite) -> bool:
         expected = set(self.template.expected_atom_names()) | {"OXT"}

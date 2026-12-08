@@ -326,7 +326,18 @@ def _structure_from_repaired_chain_results(
             bonds=(*preserved_bonds, *repaired_atom_bonds),
         ),
         polymer_blueprint=source_structure.polymer_blueprint,
-        provenance=source_structure.provenance,
+        provenance=source_structure.provenance.with_polymer_component_changes(
+            source_structure.constitution,
+            updated_constitution,
+            {
+                repair.residue_id
+                for chain in chain_results
+                for repair in chain.repairs
+                if repair.kind is RepairEventKind.COMPONENT_NORMALIZED
+                and repair.residue_id is not None
+            },
+            replaces_chemistry=False,
+        ),
     )
 
 

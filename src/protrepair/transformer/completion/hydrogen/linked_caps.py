@@ -75,7 +75,7 @@ def stage_complete_cap_topology(
             constitution,
             structure.geometry,
             structure.topology,
-            adjacent=ingress.pdb_adjacent_cap_links,
+            adjacent=structure.provenance.current_pdb_cap_links(),
             uncertain=ingress.uncertain_peptide_link_ports,
             observation=ingress.observation,
         )

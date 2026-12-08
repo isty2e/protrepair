@@ -220,9 +220,10 @@ def _realized_pdb_cap_links_for_egress(
 ) -> tuple[TopologyBond, ...]:
     """Retain realized cap chemistry if archival PDB ordering loses the source path."""
     ingress = structure.provenance.ingress
+    current_links = structure.provenance.current_pdb_cap_links()
     qualified_source = (
         bond
-        for link in ingress.pdb_adjacent_cap_links
+        for link in current_links
         if (
             bond := link.bond_in(
                 structure.constitution, structure.geometry, structure.topology
@@ -236,7 +237,7 @@ def _realized_pdb_cap_links_for_egress(
             structure.constitution,
             structure.geometry,
             structure.topology,
-            adjacent=ingress.pdb_adjacent_cap_links,
+            adjacent=current_links,
             uncertain=ingress.uncertain_peptide_link_ports or frozenset(),
             observation=ingress.observation,
         )

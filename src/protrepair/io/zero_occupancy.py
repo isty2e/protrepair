@@ -248,6 +248,7 @@ def revisit_sidechain_omissions(
         site = structure.constitution.residue_or_ligand(rid)
         if (
             rid not in usable
+            or structure.provenance.replacement_for(rid) is not None
             or site is None
             or site.component_id != decision.component_id
         ):

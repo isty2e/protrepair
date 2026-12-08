@@ -1187,7 +1187,7 @@ def apply_structure_normalization_policy(
                 structure.constitution,
                 structure.geometry,
                 structure.topology,
-                adjacent=provenance.ingress.pdb_adjacent_cap_links,
+                adjacent=provenance.current_pdb_cap_links(),
                 uncertain=provenance.ingress.uncertain_peptide_link_ports
                 or frozenset(),
                 observation=provenance.ingress.observation,

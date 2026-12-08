@@ -867,17 +867,8 @@ def _restore_faspr_canonical_state(
             ),
         ),
         polymer_blueprint=original.polymer_blueprint,
-        provenance=(
-            replace(
-                original.provenance,
-                microstate_choices=tuple(
-                    choice
-                    for choice in original.provenance.microstate_choices
-                    if choice.residue_id not in mutations
-                ),
-            )
-            if mutations
-            else original.provenance
+        provenance=original.provenance.with_polymer_component_changes(
+            original.constitution, constitution, mutations, replaces_chemistry=True
         ),
     )
 
@@ -900,18 +891,56 @@ def _require_faspr_projection_equivalence(
             )
 
 
+def _check_external_mutation_link(
+    constitution: StructureConstitution,
+    bond: TopologyBond,
+    mutations: frozenset[ResidueId],
+) -> None:
+    if bond.relationship_type is BondRelationshipType.HYDROGEN_BOND:
+        return
+    left, right = (constitution.atom_ref_at(i) for i in bond.endpoint_pair())
+    if left.residue_id != right.residue_id and any(
+        ref.residue_id in mutations and ref.atom_name not in FIXED_BACKBONE_ATOM_NAMES
+        for ref in (left, right)
+    ):
+        raise PackingBackendExecutionError(
+            "FASPR mutation would invalidate linked chemistry"
+        )
+
+
 def _faspr_merged_heavy_bonds(
     original: ProteinStructure,
     constitution: StructureConstitution,
     *,
     mutations: frozenset[ResidueId],
 ) -> tuple[TopologyBond, ...]:
+    observation = original.provenance.ingress.observation
+    if mutations and observation is not None:
+        excluded = observation.unresolved_polymer_endpoints | {
+            ep.atom_ref
+            for link in observation.excluded_coordination_connections
+            for ep in link.endpoint_pair()
+        }
+        if any(
+            ref.residue_id in mutations
+            and ref.atom_name not in FIXED_BACKBONE_ATOM_NAMES
+            for ref in excluded
+        ):
+            raise PackingBackendExecutionError(
+                "FASPR mutation would invalidate linked chemistry at an excluded partner"
+            )
+        for rid in mutations:
+            for bond in observation.bonds_for_residue(rid):
+                _check_external_mutation_link(observation.constitution, bond, mutations)
+
     retained_pairs: set[frozenset[AtomRef]] = set()
     for bond in original.topology.bonds:
         if any(
             original.constitution.atom_site_at(index).is_hydrogen()
             for index in bond.endpoint_pair()
         ):
+            if mutations:
+                _check_external_mutation_link(original.constitution, bond, mutations)
             continue
         refs = tuple(
             original.constitution.atom_ref_at(index) for index in bond.endpoint_pair()

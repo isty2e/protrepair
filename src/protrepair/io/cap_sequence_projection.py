@@ -97,7 +97,7 @@ class CapSequenceProjection:
                 structure.constitution,
                 structure.geometry,
                 structure.topology,
-                adjacent=ingress.pdb_adjacent_cap_links,
+                adjacent=structure.provenance.current_pdb_cap_links(),
                 uncertain=ingress.uncertain_peptide_link_ports or frozenset(),
                 observation=ingress.observation,
             )

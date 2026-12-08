@@ -17,7 +17,7 @@ from protrepair.chemistry.microstate.resolution import (
 from protrepair.chemistry.microstate.selection import SiteProtonation
 from protrepair.chemistry.standard.components import STANDARD_COMPONENT_ATOMS
 from protrepair.relation.sequence_alignment import (
-    ObservedChainSequence,
+    RESIDUE_TOKEN_BY_COMPONENT_ID,
     sequence_requires_observed_end,
 )
 from protrepair.structure.aggregate import ProteinStructure
@@ -78,6 +78,8 @@ class BoundSiteProtonations:
         if (
             current_site is None
             or current_site.component_id != original.component_id
+            or current.provenance.replacement_for(rid)
+            is not self.source.provenance.replacement_for(rid)
             or current.constitution.role_at(current.constitution.residue_index(rid))
             is not ResidueRole.POLYMER
         ):
@@ -117,9 +119,13 @@ class BoundSiteProtonations:
             and rid.chain_id in current.polymer_blueprint.chain_ids()
         ):
             sequence = current.polymer_blueprint.chain(rid.chain_id).sequence()
-            tokens = ObservedChainSequence.from_chain(
-                current.constitution.chain(rid.chain_id)
-            ).tokens()
+            tokens = tuple(
+                RESIDUE_TOKEN_BY_COMPONENT_ID.get(
+                    current.provenance.deposited_polymer_component(site) or "", "X"
+                )
+                for site in current.constitution.chain(rid.chain_id).residues
+                if not site.is_hetero
+            )
 
             if "X" in tokens or not sequence_requires_observed_end(
                 tokens, sequence, n_terminal=n_end

@@ -790,7 +790,9 @@ def _merged_structure(
             bonds=tuple(bonds),
         ),
         polymer_blueprint=updated.polymer_blueprint,
-        provenance=updated.provenance,
+        provenance=carrier.provenance.with_polymer_component_changes(
+            carrier.constitution, constitution, rewritten, replaces_chemistry=True
+        ),
     )
 
 

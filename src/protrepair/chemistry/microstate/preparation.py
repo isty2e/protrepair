@@ -926,7 +926,9 @@ class AminoAcidPreparation:
                 continue
             names_by_parent.setdefault(parent, []).append(name)
 
-        observation = self.context.source.provenance.ingress.observation
+        observation = self.context.source.provenance.local_chemistry_observation(
+            residue_id
+        )
         original = (
             None
             if observation is None

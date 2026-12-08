@@ -362,6 +362,10 @@ def _stationary_hydrogen_positions(
         record.source_identity.atom_ref.residue_id
         for record in structure.provenance.original_backbone_coordinates
         if not record.element.is_hydrogen()
+        and structure.provenance.replacement_for(
+            record.source_identity.atom_ref.residue_id
+        )
+        is None
         and record.source_identity.resolve_index(
             structure.constitution, structure.geometry
         )
@@ -634,7 +638,9 @@ def _fixed_hydrogens(
                     )
                 else:
                     geometry = candidate.atom_geometry(generated_name)
-                    observation = structure.provenance.ingress.observation
+                    observation = structure.provenance.local_chemistry_observation(
+                        payload.residue_id
+                    )
                     if observation is not None:
                         source_index = observation.constitution.resolve_atom_index(
                             AtomRef(payload.residue_id, atom.name)
@@ -683,6 +689,11 @@ def _fixed_hydrogens(
         )
         is None
     )
+    provenance = result.provenance.with_generated_substitution_hydrogens(
+        hydrogen
+        for _, hydrogen in fixed_bond_refs
+        if structure.constitution.resolve_atom_index(hydrogen) is None
+    )
     if added_bonds:
         result = ProteinStructure.from_payload(
             constitution=result.constitution,
@@ -693,8 +704,10 @@ def _fixed_hydrogens(
                 bonds=(*result.topology.bonds, *added_bonds),
             ),
             polymer_blueprint=result.polymer_blueprint,
-            provenance=result.provenance,
+            provenance=provenance,
         )
+    elif provenance is not result.provenance:
+        result = result.with_provenance(provenance)
     return TransformationResult(result, tuple(repairs), tuple(issues))
 
 

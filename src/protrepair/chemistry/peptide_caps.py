@@ -112,7 +112,14 @@ def observe_linked_peptide_cap(
             or neighbor.component_id in PEPTIDE_CAP_COMPONENT_IDS
         ):
             raise ValueError("the cap has no ordinary polymer partner")
-        evidence = structure.provenance.ingress.pdb_adjacent_cap_link_for(residue_id)
+        evidence = next(
+            (
+                link
+                for link in structure.provenance.current_pdb_cap_links()
+                if link.cap_residue_id == residue_id
+            ),
+            None,
+        )
         qualified_pdb_link = (
             evidence is not None
             and evidence.bond_in(
@@ -301,7 +308,8 @@ def _check_source_atoms(
     if (
         original_partner is not None
         and current_partner is not None
-        and original_partner.component_id != current_partner.component_id
+        and original_partner.component_id
+        != structure.provenance.deposited_polymer_component(current_partner)
     ):
         raise ValueError("the cap's original polymer partner changed component")
     refs = [AtomRef(original.residue_id, atom.name) for atom in original.atom_sites]
@@ -347,7 +355,11 @@ def _check_source_atoms(
             raise ValueError(
                 "the cap or its polymer port lost an original atom identity"
             )
-        if charge not in (None, 0):
+        if charge not in (None, 0) and (
+            ref.residue_id == original.residue_id
+            or structure.provenance.local_chemistry_observation(partner.residue_id)
+            is not None
+        ):
             raise ValueError(
                 "the cap or its polymer port has an incompatible source charge"
             )

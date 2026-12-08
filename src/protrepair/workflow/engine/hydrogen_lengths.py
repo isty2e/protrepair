@@ -142,6 +142,8 @@ class WorkflowHydrogenLengthPlan:
             for atom in self._hydrogens
             if (site := structure.constitution.resolve_atom_site(atom)) is not None
             and site.is_hydrogen()
+            and structure.provenance.replacement_for(atom.residue_id)
+            is self.source.provenance.replacement_for(atom.residue_id)
             and not unresolved_backbone(structure, atom.residue_id)
         )
         rows = (
@@ -164,6 +166,9 @@ class WorkflowHydrogenLengthPlan:
                 detail=(
                     "unresolved backbone: hydrogen length not assessed"
                     if unresolved_backbone(structure, atom.residue_id)
+                    else "selected input hydrogen belongs to a superseded residue"
+                    if structure.provenance.replacement_for(atom.residue_id)
+                    is not self.source.provenance.replacement_for(atom.residue_id)
                     else "selected input hydrogen is no longer present"
                 ),
             )
@@ -359,6 +364,8 @@ def _source_site_preserved(
     assert source_residue is not None and current_residue is not None
     return (
         source_residue.component_id == current_residue.component_id
+        and structure.provenance.replacement_for(atom.residue_id)
+        is source.provenance.replacement_for(atom.residue_id)
         and source.constitution.atom_site_at(source_index)
         == structure.constitution.atom_site_at(current_index)
         and source.geometry.atom_geometry(source_index)

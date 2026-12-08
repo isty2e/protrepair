@@ -312,10 +312,12 @@ def plan_hydrogen_completion_transformers(
             selected.add(fact.residue_id)
         if fact.residue_id in selected:
             fixed = preparation.fixed_hydrogen_context(fact.residue_id)
-            # Residue-wide coverage also counts H reserved for another writer.
+            # Residue-wide coverage also counts H reserved for another writer
+            # or proved missing at an unresolved site.
             if (
                 len(ordinary_targets) != len(targets)
                 or (fixed is not None and fixed.unresolved_parent_names)
+                or any(target.resolution.graph is None for target in targets)
             ) and not preparation.has_pending_hydrogen_updates(fact.residue_id):
                 selected.discard(fact.residue_id)
     if structure.provenance.withheld_backbone_hydrogens:
