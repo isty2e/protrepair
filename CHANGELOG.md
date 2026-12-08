@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 - 2026-12-08
 
 ### Added
 
@@ -22,6 +22,8 @@
   PDB `CONECT` attachments corroborated by source order and compatible
   chemistry. Preserve the declared connectivity and existing H/D/T; export
   resolved attachments as PDB `LINK` records without changing `DROP`
+- attach ACE or NME at a requested peptide end when the deposited sequence
+  continues beyond the coordinates. A numbering gap alone does not qualify
 - opt in to treating explicitly zero-occupancy coordinates on eligible
   standard polymer side chains as missing during PDB/mmCIF ingress. Keep
   withheld source coordinates in ingress provenance and use existing
@@ -30,6 +32,11 @@
   zero-occupancy source records and observed backbone flanks. Keep the
   original residue identity in ingress provenance and require a matching
   donor when explicitly reconstructing the recorded gap
+- withhold consecutive internal zero-occupancy residues with a separate
+  ingress option, then restore the interval from a sequence-matched donor
+- rebuild zero-occupancy backbone atoms with `rebuild_zero_occupancy_backbone`.
+  The fit keeps observed atoms fixed and can place a carbon even when the
+  available coordinates do not determine its oxygen
 - report measurable X-H lengths and parent-position conflicts for existing
   H/D/T by default. Grade supported polymer side-chain bonds against optional
   monomer restraints. An explicit repair request with a reference and declared
@@ -199,6 +206,9 @@
 
 ### Fixed
 
+- preserve a partial backbone repair when a residue-scoped completion goal
+  is unsupported. The workflow now reports the unsupported goal instead of
+  aborting the repair
 - preserve an explicit `SG=-1` when adding hydrogens to an unlinked polymer
   cysteine. If the input also places H, D or T on that sulfur, keep both
   declarations and report the conflict
@@ -514,6 +524,8 @@
 
 ### Documentation
 
+- identify the source and LGPL-3.0 license of the CCP4 heavy-atom restraint
+  data in [the third-party notices](THIRD_PARTY_NOTICES.md)
 - organize the documentation around tutorial, how-to, explanation, and
   reference needs; add an executable getting-started path, common repair
   recipes, workflow concepts, and a supported public API reference
