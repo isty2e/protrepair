@@ -16,7 +16,7 @@ from typing_extensions import assert_type
 
 from protrepair.geometry import Vec3
 from protrepair.io import FileFormat
-from protrepair.scope import ResidueSetScope, WholeStructureScope
+from protrepair.scope import AtomSetScope, ResidueSetScope, WholeStructureScope
 from protrepair.state import (
     ClashPresenceState,
     HydrogenCoverageState,
@@ -27,13 +27,14 @@ from protrepair.state.structure_topology import (
     StructureDisulfideHydrogenFacts,
     StructureDisulfideTopologyFacts,
 )
-from protrepair.structure.labels import ResidueId
+from protrepair.structure import AtomRef, ResidueId
 from protrepair.workflow.contracts import (
     RequestedGoalSet,
     WorkflowPlanningContext,
     WorkflowPlanningPhase,
     requested_process_goal,
 )
+from protrepair.workflow.engine.reporting import evaluate_requested_goal_report
 from protrepair.workflow.planning.assessment.blockers import (
     WorkflowBlocker,
     WorkflowBlockerKind,
@@ -256,36 +257,50 @@ def test_clash_goal_stays_unsupported_without_matching_capability() -> None:
     assert unsupported_goals == (requested_goal,)
 
 
-def test_whole_structure_hydrogen_goal_counts_retained_non_polymer_hydrogens() -> None:
-    """Whole-structure hydrogen satisfaction should include retained non-polymers."""
-
+def test_hydrogen_goals_count_only_selected_retained_ligands() -> None:
+    missing, complete = ResidueId("L", 1), ResidueId("L", 2)
     structure = build_structure(
         chains=(),
-        ligands=(
+        ligands=tuple(
             residue_payload(
                 component_id="LIG",
-                residue_id=ResidueId("L", 1),
+                residue_id=rid,
                 atoms=(
-                    atom_payload("C1", "C", Vec3(4.0, 0.0, 0.0)),
-                    atom_payload("O1", "O", Vec3(5.2, 0.0, 0.0)),
-                    atom_payload("N1", "N", Vec3(4.0, 1.2, 0.0)),
+                    atom_payload("C1", "C", Vec3(x, 0.0, 0.0)),
+                    atom_payload("O1", "O", Vec3(x + 1.2, 0.0, 0.0)),
+                    atom_payload("N1", "N", Vec3(x, 1.2, 0.0)),
+                    atom_payload("H1", "H", Vec3(x - 0.7, 0.8, 0.0)),
                 ),
                 is_hetero=True,
-            ),
+            )
+            for rid, x in ((missing, 4.0), (complete, 14.0))
         ),
         source_format=FileFormat.PDB,
-        source_name="workflow-goal-support-retained-non-polymer-hydrogen",
-    )
-    requested_goal = requested_process_goal(
-        scope=WholeStructureScope(),
-        value=HydrogenCoverageState.COMPLETE,
-    )
+    ).without_atom_refs((AtomRef(missing, "H1"),))
+    library = build_retained_non_polymer_component_library()
 
+    cases = (
+        (WholeStructureScope(), HydrogenCoverageState.PARTIAL),
+        (ResidueSetScope((missing,)), HydrogenCoverageState.NONE),
+        (AtomSetScope((AtomRef(missing, "O1"),)), HydrogenCoverageState.NONE),
+        (ResidueSetScope((complete,)), HydrogenCoverageState.COMPLETE),
+        (ResidueSetScope((missing, complete)), HydrogenCoverageState.PARTIAL),
+    )
+    goals = tuple(
+        requested_process_goal(scope=scope, value=HydrogenCoverageState.COMPLETE)
+        for scope, _ in cases
+    )
+    report = evaluate_requested_goal_report(
+        structure, requested_goals=goals, component_library=library
+    )
+    assert tuple(outcome.observed_state for outcome in report.outcomes) == tuple(
+        expected for _, expected in cases
+    )
+    satisfied = already_satisfied_requested_goals(
+        structure, requested_goals=goals, component_library=library
+    )
+    assert tuple(goal.scope for goal in satisfied) == (ResidueSetScope((complete,)),)
     assert (
-        already_satisfied_requested_goals(
-            structure,
-            requested_goals=(requested_goal,),
-            component_library=build_retained_non_polymer_component_library(),
-        )
-        == ()
+        tuple(o.requested_goal for o in report.outcomes if o.is_satisfied())
+        == satisfied
     )

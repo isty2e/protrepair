@@ -235,6 +235,62 @@ def test_unverified_ligand_does_not_block_or_change_independent_peptide_hydrogen
         current = result.structure
 
 
+def test_scoped_h_coverage_counts_a_ligand_beside_a_complete_peptide() -> None:
+    prepared = process_structure(
+        _source(carbon=True, peptide=True), ingress=KEEP, requested_goals=H_GOAL
+    )
+    assert _h_outcome(prepared).is_satisfied()
+    (ligand,) = prepared.structure.constitution.ligands
+    structure = prepared.structure.without_atom_refs(
+        tuple(
+            AtomRef(LIG, atom.name) for atom in ligand.atom_sites if atom.is_hydrogen()
+        )
+    )
+
+    scopes = (
+        ResidueSetScope((ALA, LIG)),
+        AtomSetScope((AtomRef(ALA, "CA"), AtomRef(LIG, "C1"))),
+        ResidueSetScope((ALA,)),
+        ResidueSetScope((LIG,)),
+    )
+    goals = tuple(
+        requested_process_goal(scope=scope, value=HydrogenCoverageState.COMPLETE)
+        for scope in scopes
+    )
+    report = evaluate_requested_goal_report(
+        structure,
+        requested_goals=goals,
+        component_library=build_default_component_library(),
+    )
+    assert tuple(outcome.observed_state for outcome in report.outcomes) == (
+        HydrogenCoverageState.PARTIAL,
+        HydrogenCoverageState.PARTIAL,
+        HydrogenCoverageState.COMPLETE,
+        HydrogenCoverageState.NONE,
+    )
+
+
+@pytest.mark.parametrize(
+    ("scope", "expected"),
+    (
+        (ResidueSetScope((LIG, ION)), None),
+        (ResidueSetScope((ION,)), HydrogenCoverageState.COMPLETE),
+    ),
+)
+def test_scoped_h_coverage_distinguishes_unknown_from_zero_requirement(
+    scope: ResidueSetScope, expected: HydrogenCoverageState | None
+) -> None:
+    goal = requested_process_goal(scope=scope, value=HydrogenCoverageState.COMPLETE)
+    report = evaluate_requested_goal_report(
+        _source(ion=True),
+        requested_goals=(goal,),
+        component_library=build_default_component_library(),
+    )
+    (outcome,) = report.outcomes
+    assert outcome.observed_state is expected
+    assert outcome.is_satisfied() is (expected is HydrogenCoverageState.COMPLETE)
+
+
 @pytest.mark.parametrize(
     "scope", [None, ResidueSetScope((LIG,)), AtomSetScope((AtomRef(LIG, "F1"),))]
 )

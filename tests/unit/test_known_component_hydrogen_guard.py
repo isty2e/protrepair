@@ -69,6 +69,7 @@ from protrepair.workflow.contracts import (
     requested_process_goal,
 )
 from protrepair.workflow.contracts.planning import WorkflowPlanningContext
+from protrepair.workflow.contracts.result import RequestedGoalStatus
 from protrepair.workflow.engine.hydrogen import project_hydrogen_issues
 from protrepair.workflow.engine.reporting import (
     evaluate_requested_goal_report,
@@ -374,22 +375,34 @@ def test_source_isotopes_are_verified_without_modification(isotope: str) -> None
     assert fact.hydrogen_coverage_state is HydrogenCoverageState.COMPLETE
 
 
-def test_scoped_h_evaluator_can_observe_verified_reference_inventory() -> None:
-    source = reference_structure("3CF", with_h=True)
+@pytest.mark.parametrize("with_h", (False, True))
+def test_scoped_h_observation_does_not_grant_workflow_support(with_h: bool) -> None:
+    source = reference_structure("3CF", with_h=with_h)
+    scope = ResidueSetScope((LIGAND,))
+    goal = requested_process_goal(scope=scope, value=HydrogenCoverageState.COMPLETE)
     report = evaluate_requested_goal_report(
         source,
-        requested_goals=(
-            requested_process_goal(
-                scope=ResidueSetScope((LIGAND,)),
-                value=HydrogenCoverageState.COMPLETE,
-            ),
-        ),
+        requested_goals=(goal,),
         component_library=build_default_component_library(),
     )
     outcome = report.outcomes[0]
-    assert outcome.observed_state is HydrogenCoverageState.COMPLETE
-    assert outcome.is_satisfied()
-    assert not outcome.blocking_scopes
+    assert outcome.observed_state is (
+        HydrogenCoverageState.COMPLETE if with_h else HydrogenCoverageState.NONE
+    )
+    assert outcome.is_satisfied() is with_h
+    assert outcome.blocking_scopes == (() if with_h else (scope,))
+
+    result = process_structure(
+        source,
+        ingress=StructureIngressOptions(ligand_policy=LigandPolicy.KEEP),
+        requested_goals=(goal,),
+    )
+    assert result.requested_goal_report is not None
+    assert (
+        result.requested_goal_report.outcomes[0].status
+        is RequestedGoalStatus.UNSUPPORTED
+    )
+    assert result.structure == source
 
 
 def test_full_reference_inventory_survives_all_nonstandard_template_projections() -> (

@@ -368,9 +368,7 @@ def _projected_goal_observed_state_value(
     if isinstance(value, SidechainHeavyAtomCompletenessState):
         return coverage.sidechain_heavy_atom_completeness_state
     if isinstance(value, HydrogenCoverageState):
-        if _whole_structure_hydrogen_goal_observed_state(chemistry) is None:
-            return None
-        return chemistry.hydrogen_coverage_state
+        return _hydrogen_goal_observed_state(chemistry)
 
     return None
 
@@ -401,7 +399,7 @@ def _whole_structure_goal_observed_state_value(
     if isinstance(goal_state_value, HydrogenCoverageState):
         if chemistry_readiness_facts is None:
             return None
-        return _whole_structure_hydrogen_goal_observed_state(chemistry_readiness_facts)
+        return _hydrogen_goal_observed_state(chemistry_readiness_facts)
 
     if isinstance(goal_state_value, ClashPresenceState):
         if chemistry_readiness_facts is None:
@@ -445,10 +443,10 @@ def _whole_structure_clash_goal_observed_state(
     return ClashPresenceState.NONE
 
 
-def _whole_structure_hydrogen_goal_observed_state(
+def _hydrogen_goal_observed_state(
     chemistry_readiness_facts: StructureChemistryReadinessFacts,
 ) -> HydrogenCoverageState | None:
-    """Return one whole-structure hydrogen state over retained components."""
+    """Combine polymer coverage and retained-ligand inventories in the selected scope."""
 
     if any(
         not fact.supports_hydrogen_verification()
