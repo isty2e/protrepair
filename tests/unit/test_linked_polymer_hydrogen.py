@@ -491,8 +491,14 @@ def test_branch_issue_burden_counts_current_h_state_not_preparation_history(
         component_library=library,
         planning_context=WorkflowPlanningContext(),
     )
-    assert score.warning_count == 3
-    assert score.issue_count == 3
+    projected = project_hydrogen_issues(
+        result, requested_goal_report=report, component_library=library
+    )
+    assert projected[:3] == (unrelated, unrelated, current_issue)
+    assert [(issue.kind, issue.residue_id) for issue in projected[3:]] == [
+        (ValidationIssueKind.UNRESOLVED_RETAINED_HYDROGEN, PARTNER)
+    ]
+    assert score.warning_count == score.issue_count == len(projected)
 
 
 @pytest.mark.parametrize("mode", ("no-goal", "other-scope", "resolved", "removed"))
@@ -547,12 +553,18 @@ def test_current_h_projection_drops_stale_warnings_not_unrelated_history(
     result = TransformationResult(
         source, repairs=(), issues=(stale, unrelated, stale, unrelated)
     )
-    assert project_hydrogen_issues(
+    projected = project_hydrogen_issues(
         result,
         requested_goal_report=report,
         component_library=library,
         preparation=preparation,
-    ) == (unrelated, unrelated)
+    )
+    assert projected[:2] == (unrelated, unrelated)
+    assert [(issue.kind, issue.residue_id) for issue in projected[2:]] == (
+        [(ValidationIssueKind.UNRESOLVED_RETAINED_HYDROGEN, PARTNER)]
+        if mode == "resolved"
+        else []
+    )
 
 
 def test_cleanup_preserves_h_when_its_template_parent_is_missing() -> None:

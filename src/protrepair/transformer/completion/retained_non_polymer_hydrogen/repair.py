@@ -69,7 +69,10 @@ from protrepair.diagnostics.kinds import (
     RepairEventKind,
     ValidationIssueKind,
 )
-from protrepair.diagnostics.retained_hydrogen import unresolved_retained_hydrogen_issue
+from protrepair.diagnostics.retained_hydrogen import (
+    retained_hydrogen_fallback_blocked_issue,
+    unresolved_retained_hydrogen_issue,
+)
 from protrepair.errors import (
     BondOrderConstraintError,
     CoordinationEvidenceConflictError,
@@ -1667,8 +1670,8 @@ def _hydrogenate_retained_non_polymer_payload(
             payload=None,
             repairs=(),
             issues=(
-                _retained_non_polymer_hydrogen_fallback_disabled_issue(
-                    payload.residue_site
+                retained_hydrogen_fallback_blocked_issue(
+                    payload.residue_id, payload.component_id
                 ),
             ),
         )
@@ -2809,23 +2812,4 @@ def _retained_non_polymer_template_hydrogen_placement_issue(
         residue_id=residue_site.residue_id,
         component_id=residue_site.component_id,
         atom_names=atom_names,
-    )
-
-
-def _retained_non_polymer_hydrogen_fallback_disabled_issue(
-    residue_site: ResidueSite,
-) -> ValidationIssue:
-    """Return one warning that strict policy blocked RDKit fallback."""
-
-    return ValidationIssue.for_residue(
-        kind=ValidationIssueKind.RETAINED_NON_POLYMER_FALLBACK_BLOCKED,
-        severity=IssueSeverity.WARNING,
-        message=(
-            f"{residue_site.residue_id.display_token()} "
-            f"{residue_site.component_id} retained non-polymer hydrogens require "
-            "RDKit coordinate/proximity fallback, but RDKit coordinate/proximity "
-            "fallback is disabled; provide a template or explicit chemistry "
-            "evidence for strict hydrogenation"
-        ),
-        residue_id=residue_site.residue_id,
     )

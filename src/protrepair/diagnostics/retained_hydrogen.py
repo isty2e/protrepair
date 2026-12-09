@@ -1,4 +1,4 @@
-"""Current H-preparation diagnostics for reference-backed retained components."""
+"""Current H-preparation diagnostics for retained components."""
 
 from protrepair.diagnostics.events import ValidationIssue
 from protrepair.diagnostics.kinds import IssueSeverity, ValidationIssueKind
@@ -6,6 +6,37 @@ from protrepair.state.retained_non_polymer_chemistry import (
     RetainedNonPolymerChemistryFailure,
 )
 from protrepair.structure.labels import ResidueId
+
+
+def retained_hydrogen_fallback_blocked_issue(
+    residue_id: ResidueId, component_id: str
+) -> ValidationIssue:
+    """Report that strict preparation cannot use the required RDKit fallback.
+
+    Parameters
+    ----------
+    residue_id : ResidueId
+        Retained occurrence requiring H or bond preparation.
+    component_id : str
+        Current component identifier.
+
+    Returns
+    -------
+    ValidationIssue
+        The same residue-local blocker for execution and current reporting.
+    """
+    return ValidationIssue.for_residue(
+        kind=ValidationIssueKind.RETAINED_NON_POLYMER_FALLBACK_BLOCKED,
+        severity=IssueSeverity.WARNING,
+        message=(
+            f"{residue_id.display_token()} "
+            f"{component_id} retained non-polymer hydrogens require "
+            "RDKit coordinate/proximity fallback, but RDKit coordinate/proximity "
+            "fallback is disabled; provide a template or explicit chemistry "
+            "evidence for strict hydrogenation"
+        ),
+        residue_id=residue_id,
+    )
 
 
 def unresolved_retained_hydrogen_issue(

@@ -8,9 +8,6 @@ from protrepair.chemistry.retained_non_polymer.definition import (
     NamedGraphAssignment,
 )
 from protrepair.chemistry.retained_non_polymer.evidence import RefusedSmiles
-from protrepair.chemistry.retained_non_polymer.orthophosphate import (
-    is_orthophosphate_component,
-)
 from protrepair.diagnostics.events import ValidationIssue
 from protrepair.diagnostics.kinds import ValidationIssueKind
 from protrepair.diagnostics.polymer_hydrogen import (
@@ -19,11 +16,18 @@ from protrepair.diagnostics.polymer_hydrogen import (
     linked_cap_issue,
     unresolved_fixed_hydrogen_issue,
 )
-from protrepair.diagnostics.retained_hydrogen import unresolved_retained_hydrogen_issue
+from protrepair.diagnostics.retained_hydrogen import (
+    retained_hydrogen_fallback_blocked_issue,
+    unresolved_retained_hydrogen_issue,
+)
 from protrepair.scope import WholeStructureScope
 from protrepair.scope.observed_atom_scope_lowering import OBSERVED_ATOM_SCOPE_LOWERING
 from protrepair.state import HydrogenCoverageState
 from protrepair.state.chemistry_observation import StructureChemistryObservation
+from protrepair.state.retained_non_polymer_chemistry import (
+    RetainedNonPolymerChemistryFailureKind,
+)
+from protrepair.state.structure_residue import RetainedNonPolymerChemistryReadinessFact
 from protrepair.structure.bound_peptide_ports import active_peptide_ports
 from protrepair.structure.labels import ResidueId
 from protrepair.structure.snapshot import ProteinStructureSnapshot
@@ -36,7 +40,42 @@ from protrepair.transformer.local.projection import (
 )
 from protrepair.transformer.refinement.spec import RepairRefinementSpec
 from protrepair.transformer.result import TransformationResult
-from protrepair.workflow.contracts.result import RequestedGoalReport
+from protrepair.workflow.contracts.result import (
+    RequestedGoalReport,
+    RequestedGoalStatus,
+)
+
+
+def _retained_preparation_issue(
+    fact: RetainedNonPolymerChemistryReadinessFact,
+    *,
+    allow_fallback: bool,
+    for_hydrogen_goal: bool,
+) -> ValidationIssue | None:
+    if fact.has_complete_reference_hydrogens():
+        return None
+    failure = fact.chemistry_failure
+    if failure is not None:
+        if failure.kind is RetainedNonPolymerChemistryFailureKind.FALLBACK_DISABLED:
+            return retained_hydrogen_fallback_blocked_issue(
+                fact.residue_id, fact.component_id
+            )
+        return unresolved_retained_hydrogen_issue(
+            fact.residue_id, fact.component_id, failure
+        )
+
+    if (
+        not allow_fallback
+        and fact.depends_on_rdkit_fallback_support()
+        and (
+            fact.requires_hydrogen_completion(for_hydrogen_goal=for_hydrogen_goal)
+            or fact.requires_topology_resolution(for_hydrogen_goal=for_hydrogen_goal)
+        )
+    ):
+        return retained_hydrogen_fallback_blocked_issue(
+            fact.residue_id, fact.component_id
+        )
+    return None
 
 
 def project_hydrogen_issues(
@@ -47,6 +86,7 @@ def project_hydrogen_issues(
     repair_refinement: RepairRefinementSpec | None = None,
     preparation: AminoAcidPreparation | None = None,
     chemistry_observation: StructureChemistryObservation | None = None,
+    allow_retained_non_polymer_rdkit_fallback: bool = True,
 ) -> tuple[ValidationIssue, ...]:
     """Replace H-preparation history with current requested-site warnings.
 
@@ -65,6 +105,8 @@ def project_hydrogen_issues(
         Optional seed rebound to the current structure and library before use.
     chemistry_observation : StructureChemistryObservation or None
         Current observation with the active retained chemistry evidence.
+    allow_retained_non_polymer_rdkit_fallback : bool
+        Whether preparation may use fallback; verification remains independent.
 
     Returns
     -------
@@ -116,9 +158,23 @@ def project_hydrogen_issues(
             outcome
             for outcome in requested_goal_report.outcomes
             if outcome.requested_goal.value is HydrogenCoverageState.COMPLETE
+            and outcome.status is not RequestedGoalStatus.UNSUPPORTED
         )
     )
+    retained_goal_requested = any(
+        isinstance(outcome.requested_goal.scope, WholeStructureScope)
+        for outcome in hydrogen_goals
+    )
     check_when_complete = set(assigned)
+    if retained_goal_requested and not allow_retained_non_polymer_rdkit_fallback:
+        # A complete H inventory can still need separately requested graph work.
+        check_when_complete.update(r.residue_id for r in structure.constitution.ligands)
+    check_when_complete.update(
+        issue.residue_id
+        for issue in retained
+        if issue.kind is ValidationIssueKind.RETAINED_NON_POLYMER_FALLBACK_BLOCKED
+        and issue.residue_id is not None
+    )
     if hydrogen_goals and (binding := active_site_protonations()) is not None:
         # A complete name count can still hide an incompatible fixed H/D inventory.
         check_when_complete.update(
@@ -160,6 +216,7 @@ def project_hydrogen_issues(
             else in_scope
         )
 
+    refinement_residues: set[ResidueId] = set()
     if repair_refinement is not None:
         if snapshot is None:
             snapshot = ProteinStructureSnapshot.from_structure(structure)
@@ -172,10 +229,11 @@ def project_hydrogen_issues(
                 component_library=component_library,
             )
             selected.update(projection.included_polymer_residue_ids)
-            selected.update(projection.included_retained_residue_ids)
+            refinement_residues.update(projection.included_retained_residue_ids)
         except ValueError:
             # Missing prerequisites can prevent region projection before H work.
-            selected.update(scope_spec.referenced_residue_ids())
+            refinement_residues.update(scope_spec.referenced_residue_ids())
+        selected.update(refinement_residues)
     check_thiolates.update(thiolates.intersection(selected))
     if not selected and not check_thiolates:
         return retained
@@ -222,32 +280,35 @@ def project_hydrogen_issues(
         )
         if issue is not None
     )
-    retained_issues = tuple(
-        unresolved_retained_hydrogen_issue(
-            fact.residue_id, fact.component_id, fact.chemistry_failure
-        )
-        for fact in observation.projected_facts(
-            tuple(
-                residue.residue_id
-                for residue in structure.constitution.ligands
-                if residue.residue_id in selected
-            )
-        )[1].retained_non_polymer_facts
-        if fact.chemistry_failure is not None
-        and not fact.has_complete_reference_hydrogens()
-        and (
-            observation.hydrogen_expectation_model.resolution_for_retained_non_polymer(
-                fact.residue_id
-            ).unresolved_hydrogen_requirement
-            is not None
-            or fact.residue_id in assigned
-            or (
-                fact.residue_id
-                in observation.retained_non_polymer_evidence_by_residue_id
-                and is_orthophosphate_component(fact.component_id)
-            )
-        )
+    selected_ligands = tuple(
+        residue.residue_id
+        for residue in structure.constitution.ligands
+        if residue.residue_id in selected
+        and (retained_goal_requested or residue.residue_id in refinement_residues)
     )
+    _, selected_chemistry = observation.projected_facts(selected_ligands)
+    retained_issues = tuple(
+        issue
+        for fact in selected_chemistry.retained_non_polymer_facts
+        if (
+            issue := _retained_preparation_issue(
+                fact,
+                allow_fallback=allow_retained_non_polymer_rdkit_fallback,
+                for_hydrogen_goal=retained_goal_requested,
+            )
+        )
+        is not None
+    )
+    if selected_ligands:
+        selected_ligand_set = frozenset(selected_ligands)
+        retained = tuple(
+            issue
+            for issue in retained
+            if not (
+                issue.kind is ValidationIssueKind.RETAINED_NON_POLYMER_FALLBACK_BLOCKED
+                and issue.residue_id in selected_ligand_set
+            )
+        )
     refused_retained_caps = tuple(
         linked_cap_issue(cap, cap.refusal)
         for residue in structure.constitution.ligands

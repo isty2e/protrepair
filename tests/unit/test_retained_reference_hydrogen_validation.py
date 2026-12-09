@@ -26,7 +26,7 @@ from protrepair.diagnostics.kinds import ValidationIssueKind
 from protrepair.errors import RdkitUnavailableError
 from protrepair.geometry import Vec3
 from protrepair.io import read_structure_string, write_structure_string
-from protrepair.state import HydrogenCoverageState
+from protrepair.state import HydrogenApplicabilityState, HydrogenCoverageState
 from protrepair.state.chemistry_observation import StructureChemistryObservation
 from protrepair.state.reference_hydrogen import ReferenceHydrogenParentInterpretation
 from protrepair.state.retained_non_polymer_chemistry import (
@@ -833,7 +833,7 @@ def test_unknown_charge_is_compatible_without_becoming_zero() -> None:
     )
 
 
-def test_unreferenced_false_local_complete_does_not_bypass_goal_support(
+def test_unreferenced_inventory_is_indeterminate_locally_and_for_the_goal(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(
@@ -844,7 +844,8 @@ def test_unreferenced_false_local_complete_does_not_bypass_goal_support(
     library = ComponentLibrary({})
     observation = StructureChemistryObservation(source, component_library=library)
     fact = observation.whole_structure_facts()[1].retained_non_polymer_facts[0]
-    assert fact.hydrogen_coverage_state is HydrogenCoverageState.COMPLETE
+    assert fact.hydrogen_applicability_state is HydrogenApplicabilityState.UNKNOWN
+    assert fact.hydrogen_coverage_state is None
     assert not fact.supports_hydrogen_verification()
     report = evaluate_requested_goal_report(
         source,

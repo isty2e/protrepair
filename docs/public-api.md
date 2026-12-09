@@ -348,6 +348,14 @@ An indeterminate whole-structure H goal uses `RequestedGoalOutcome`:
 `details`. The requested `HydrogenCoverageState` enum still has only
 `NONE`, `PARTIAL` and `COMPLETE`; indeterminate coverage is not a target.
 
+For a retained ligand, `HydrogenApplicabilityState.UNKNOWN` means the available
+chemistry cannot establish whether the ligand needs H. Its coverage is then
+Python `None`. A known zero-H ion instead has `NOT_APPLICABLE` and `COMPLETE`.
+Code matching applicability values should handle all three cases:
+`.is_applicable()` is true only for `APPLICABLE`. Selecting a ligand explicitly
+includes it in the H observation. The whole-structure planning summary still
+counts polymer residues; the public H goal checks retained ligands separately.
+
 The default workflow capability registry does not currently admit residue- or
 atom-scoped H goals containing retained ligands, even for an admitted component.
 Such requests report `UNSUPPORTED`; use a whole-structure H goal instead.

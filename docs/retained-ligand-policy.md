@@ -654,6 +654,13 @@ potential.
 
 ## RDKit Fallback
 
+If neither a usable reference nor an admitted chemistry assignment establishes
+the ligand's H requirement, its local applicability is `UNKNOWN` and its
+coverage is indeterminate. A rejected assignment describes the caller's
+molecule; its H count is not evidence about the deposited ligand. A whole-structure
+H goal reports the current reason once per affected ligand, even when
+no placement runs. Other ligands and polymer residues can still be prepared.
+
 RDKit fallback is enabled by default for retained components without explicit
 chemistry or a full active component reference. A known reference without an
 admitted preparation is not eligible for this fallback. A successful fallback
@@ -675,7 +682,10 @@ Set
 to require a bundled template or explicit chemistry evidence. If requested
 hydrogen completion would otherwise need RDKit, the workflow emits
 `RETAINED_NON_POLYMER_FALLBACK_BLOCKED` and leaves that retained component
-unchanged.
+unchanged. Existing H can still satisfy the public goal. If their bonds are
+missing and graph repair also needs fallback, the goal stays satisfied and the
+warning reports the blocked repair. If neither H nor bonds need work, fallback
+is not reported as blocked.
 
 ## Scope Boundaries
 

@@ -506,13 +506,10 @@ class StructureChemistryObservation:
         )
         if cap is not None:
             return _linked_cap_readiness(residue, cap, self.component_library)
-        if (
-            residue.is_hetero
-            and self.hydrogen_expectation_model.resolution_for_retained_non_polymer(
-                residue.residue_id
-            ).unresolved_hydrogen_requirement
-            is not None
-        ):
+        resolution = self.hydrogen_expectation_model.retained_non_polymer_resolution_by_residue_id.get(
+            residue.residue_id
+        )
+        if resolution is not None:
             retained = self._retained_readiness(residue)
             return ResidueChemistryReadinessFacts(
                 residue_id=retained.residue_id,
@@ -525,6 +522,13 @@ class StructureChemistryObservation:
                 ),
                 hydrogen_applicability_state=retained.hydrogen_applicability_state,
                 hydrogen_coverage_state=retained.hydrogen_coverage_state,
+                polymer_microstate_targets=(
+                    self.hydrogen_expectation_model.polymer_preparation.targets_for(
+                        residue.residue_id
+                    )
+                    if resolution.source.is_resolved()
+                    else ()
+                ),
             )
 
         support_state = component_support_state(
@@ -667,46 +671,12 @@ class StructureChemistryObservation:
         selected_expected_hydrogen_atom_names = (
             hydrogen_expectation_resolution.expected_hydrogen_atom_names
         )
-        expected_hydrogen_atom_names_by_residue = (
-            {}
-            if not selected_expected_hydrogen_atom_names
-            else {residue.residue_id: selected_expected_hydrogen_atom_names}
+        h_applicability_state, h_coverage_state = (
+            hydrogen_expectation_resolution.hydrogen_inventory_states(residue)
         )
-        h_applicability_state = hydrogen_applicability_state(
-            (residue,),
-            context_structure=self.context_structure,
-            component_library=self.component_library,
-            expected_hydrogen_atom_names_by_residue=(
-                expected_hydrogen_atom_names_by_residue
-            ),
-        )
-        h_coverage_state: HydrogenCoverageState | None = hydrogen_coverage_state(
-            self.context_structure,
-            residues=(residue,),
-            component_library=self.component_library,
-            expected_hydrogen_atom_names_by_residue=(
-                expected_hydrogen_atom_names_by_residue
-            ),
-        )
-        reference_need = hydrogen_expectation_resolution.unresolved_hydrogen_requirement
         reference_inventory = (
             hydrogen_expectation_resolution.reference_hydrogen_inventory
         )
-        if reference_need is not None:
-            h_applicability_state = (
-                HydrogenApplicabilityState.APPLICABLE
-                if reference_need
-                else HydrogenApplicabilityState.NOT_APPLICABLE
-            )
-            h_coverage_state = (
-                None
-                if any(atom.is_hydrogen() for atom in residue.atom_sites)
-                else HydrogenCoverageState.NONE
-                if reference_need
-                else HydrogenCoverageState.COMPLETE
-            )
-            if reference_inventory is not None:
-                h_coverage_state = reference_inventory.coverage_state()
         hydrogen_topology_availability_state = TopologyAvailabilityState.ABSENT
         if (
             hydrogen_expectation_resolution.source

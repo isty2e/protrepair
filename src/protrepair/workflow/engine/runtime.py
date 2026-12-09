@@ -205,6 +205,7 @@ class WorkflowBranchEvaluator:
     already_satisfied_requested_goals: tuple[WorkflowGoal, ...]
     repair_refinement: RepairRefinementSpec | None = None
     retained_non_polymer_chemistry_evidence: tuple[SelectedRetainedChemistry, ...] = ()
+    allow_retained_non_polymer_rdkit_fallback: bool = True
     _evaluations_by_result_depth: dict[
         tuple[int, int],
         tuple[TransformationResult, WorkflowBranchEvaluation],
@@ -281,6 +282,7 @@ class WorkflowBranchEvaluator:
             requested_goal_report=requested_goal_report,
             quality_score=evaluate_workflow_branch_quality_score(
                 result,
+                allow_retained_non_polymer_rdkit_fallback=self.allow_retained_non_polymer_rdkit_fallback,
                 requested_goal_report=requested_goal_report,
                 planning_context=self.planning_context,
                 component_library=self.component_library,
@@ -458,6 +460,7 @@ def execute_iterative_workflow(
         planning_outcome = planning_session.plan(runtime_state)
         if branch_evaluator is None:
             branch_evaluator = WorkflowBranchEvaluator(
+                allow_retained_non_polymer_rdkit_fallback=transform_requests.allow_retained_non_polymer_rdkit_fallback,
                 requested_goals=requested_goals,
                 component_library=component_library,
                 planning_context=planning_context,

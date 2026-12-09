@@ -82,13 +82,11 @@ def derive_hydrogen_applicability_state(
 ) -> HydrogenApplicabilityState:
     """Derive hydrogen applicability over one coarse residue projection."""
 
-    if any(
-        residue_fact.hydrogen_applicability_fact.value
-        is HydrogenApplicabilityState.APPLICABLE
-        for residue_fact in residue_facts
-    ):
+    states = {fact.hydrogen_applicability_fact.value for fact in residue_facts}
+    if HydrogenApplicabilityState.APPLICABLE in states:
         return HydrogenApplicabilityState.APPLICABLE
-
+    if HydrogenApplicabilityState.UNKNOWN in states:
+        return HydrogenApplicabilityState.UNKNOWN
     return HydrogenApplicabilityState.NOT_APPLICABLE
 
 
@@ -416,6 +414,12 @@ class StructureProjectionStateFacts:
         residue_facts = tuple(
             observation.residue_facts(residue.residue_id) for residue in residues
         )
+        # Whole-structure planning assesses retained chemistry separately.
+        hydrogen_facts = residue_facts
+        if isinstance(projection_scope, ResidueSetScope):
+            hydrogen_facts += tuple(
+                observation.residue_facts(ligand.residue_id) for ligand in ligands
+            )
         atom_count = sum(len(residue.atom_sites) for residue in (*residues, *ligands))
         hydrogen_atom_count = sum(
             1
@@ -451,12 +455,12 @@ class StructureProjectionStateFacts:
             hydrogen_applicability_fact=CarrierScopedState(
                 carrier=context_structure,
                 scope=projection_scope,
-                value=derive_hydrogen_applicability_state(residue_facts),
+                value=derive_hydrogen_applicability_state(hydrogen_facts),
             ),
             hydrogen_coverage_fact=CarrierScopedState(
                 carrier=context_structure,
                 scope=projection_scope,
-                value=derive_hydrogen_coverage_state(residue_facts),
+                value=derive_hydrogen_coverage_state(hydrogen_facts),
             ),
             stereochemistry_fact=CarrierScopedState(
                 carrier=context_structure,

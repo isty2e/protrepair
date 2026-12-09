@@ -63,6 +63,7 @@ def finalize_workflow_result(
     site_protonation_history: SiteProtonationHistory | None = None,
     peptide_capping_history: PeptideCappingHistory | None = None,
     retained_non_polymer_chemistry_evidence: tuple[SelectedRetainedChemistry, ...] = (),
+    allow_retained_non_polymer_rdkit_fallback: bool = True,
 ) -> ProcessResult:
     """Select the preferred assessed branch and attach final diagnostics.
 
@@ -92,6 +93,8 @@ def finalize_workflow_result(
         Attempted peptide caps to reconcile against the final selected structure.
     retained_non_polymer_chemistry_evidence : tuple
         Explicit chemistry used for final current-state diagnostics.
+    allow_retained_non_polymer_rdkit_fallback : bool
+        Preparation policy used to report blocked H work.
 
     Returns
     -------
@@ -163,6 +166,7 @@ def finalize_workflow_result(
         result,
         issues=project_hydrogen_issues(
             result,
+            allow_retained_non_polymer_rdkit_fallback=allow_retained_non_polymer_rdkit_fallback,
             requested_goal_report=result.requested_goal_report,
             component_library=component_library,
             repair_refinement=repair_refinement,
