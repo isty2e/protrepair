@@ -61,7 +61,10 @@ from protrepair.state.reference_hydrogen import (
 from protrepair.state.reference_hydrogen import (
     ReferenceHydrogenInventory as RetainedReferenceHydrogenInventory,
 )
-from protrepair.state.structure_axes import HydrogenCoverageState
+from protrepair.state.structure_axes import (
+    HydrogenApplicabilityState,
+    HydrogenCoverageState,
+)
 from protrepair.structure.aggregate import ProteinStructure
 from protrepair.structure.constitution import ResidueSite
 from protrepair.structure.disulfide import disulfide_bonded_cysteine_residue_ids
@@ -155,6 +158,64 @@ class RetainedNonPolymerChemistryResolution:
         """Return the readable detail of the typed failure, if any."""
 
         return "" if self.failure is None else self.failure.detail
+
+    def hydrogen_inventory_states(
+        self, residue: ResidueSite
+    ) -> tuple[HydrogenApplicabilityState, HydrogenCoverageState | None]:
+        """Compare the occurrence's H inventory with its established requirement.
+
+        Parameters
+        ----------
+        residue : ResidueSite
+            The retained residue for which this chemistry was resolved.
+
+        Returns
+        -------
+        tuple[HydrogenApplicabilityState, HydrogenCoverageState | None]
+            Whether this residue needs H, and its coverage when comparable.
+        """
+        present = {atom.name for atom in residue.atom_sites if atom.is_hydrogen()}
+        if self.source.is_resolved():
+            if not self.expected_hydrogen_atom_names:
+                return (
+                    HydrogenApplicabilityState.NOT_APPLICABLE,
+                    HydrogenCoverageState.COMPLETE,
+                )
+            if not present:
+                coverage = HydrogenCoverageState.NONE
+            elif present.issuperset(self.expected_hydrogen_atom_names):
+                coverage = HydrogenCoverageState.COMPLETE
+            else:
+                coverage = HydrogenCoverageState.PARTIAL
+            return HydrogenApplicabilityState.APPLICABLE, coverage
+
+        need = self.unresolved_hydrogen_requirement
+        inventory = self.reference_hydrogen_inventory
+        if need is None or (
+            inventory is None
+            and self.failure is not None
+            and self.failure.selected_source
+            in {
+                RetainedNonPolymerChemistryEvidenceSource.CALLER_COMPONENT_DEFINITION,
+                RetainedNonPolymerChemistryEvidenceSource.SMILES_CORRESPONDENCE,
+            }
+        ):
+            # A rejected model describes the query, not this occurrence.
+            return HydrogenApplicabilityState.UNKNOWN, None
+
+        applicable = (
+            HydrogenApplicabilityState.APPLICABLE
+            if need
+            else HydrogenApplicabilityState.NOT_APPLICABLE
+        )
+        if inventory is not None:
+            return applicable, inventory.coverage_state()
+        if present:
+            return applicable, None
+        return (
+            applicable,
+            HydrogenCoverageState.NONE if need else HydrogenCoverageState.COMPLETE,
+        )
 
     @classmethod
     def from_unprepared_reference(

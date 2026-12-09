@@ -44,9 +44,10 @@ class HydrogenApplicabilityState(str, Enum):
 
     NOT_APPLICABLE = "not_applicable"
     APPLICABLE = "applicable"
+    UNKNOWN = "unknown"
 
     def is_applicable(self) -> bool:
-        """Return whether hydrogens are applicable for this residue set."""
+        """Return whether at least one H requirement has been established."""
 
         return self is HydrogenApplicabilityState.APPLICABLE
 

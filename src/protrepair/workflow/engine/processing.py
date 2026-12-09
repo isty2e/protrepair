@@ -244,6 +244,7 @@ def run_normalized_workflow(
             () if packing_reference is None else packing_reference.packing_result.issues
         )
         result = finalize_workflow_result(
+            allow_retained_non_polymer_rdkit_fallback=active_transform_requests.allow_retained_non_polymer_rdkit_fallback,
             branches=runtime_result.branches,
             stop_reason=runtime_result.stop_reason,
             span_reconstruction_evidence=runtime_result.span_reconstruction_evidence,

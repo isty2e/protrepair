@@ -504,6 +504,7 @@ def evaluate_workflow_branch_quality_score(
     chemistry_observation: StructureChemistryObservation | None = None,
     repair_refinement: RepairRefinementSpec | None = None,
     retained_non_polymer_chemistry_evidence: tuple[SelectedRetainedChemistry, ...] = (),
+    allow_retained_non_polymer_rdkit_fallback: bool = True,
 ) -> WorkflowBranchQualityScore:
     """Return the canonical branch score projection for one workflow result.
 
@@ -525,6 +526,8 @@ def evaluate_workflow_branch_quality_score(
         Local request whose included region requires current H diagnostics.
     retained_non_polymer_chemistry_evidence : tuple
         Explicit chemistry shared by observation and generation.
+    allow_retained_non_polymer_rdkit_fallback : bool
+        Preparation policy used to report blocked H work.
 
     Returns
     -------
@@ -602,6 +605,7 @@ def evaluate_workflow_branch_quality_score(
     )
     issues = project_hydrogen_issues(
         result,
+        allow_retained_non_polymer_rdkit_fallback=allow_retained_non_polymer_rdkit_fallback,
         requested_goal_report=requested_goal_report,
         component_library=active_component_library,
         repair_refinement=repair_refinement,
