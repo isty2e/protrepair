@@ -517,6 +517,8 @@ SER/THR O-linked glycans remain unsupported by the glycosidic product model,
 which currently admits polymer ASN ND2 only. Their linked oxygen therefore
 receives no new hydroxyl H and remains unresolved. Supporting O-glycosylation
 requires a separate chemical interpretation, not a component-specific exception.
+The [proposed O-glycosidic link design](design/glycosidic-link-products.md)
+describes how that interpretation could be shared with sugar alcohols.
 
 ### Stereochemistry In RDKit Placement
 
