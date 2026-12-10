@@ -1,6 +1,6 @@
 # Hydrogen inventory at O-glycosidic links
 
-**Design proposal; not implemented.** A deposited bond from a sugar's anomeric carbon to a Ser or Thr oxygen occupies the same alcohol valence as a bond to another sugar's alcohol. Use one graph rule for both. Decide which atoms the bond connects and what that does to their H inventories **once for the pair**. Decide separately whether the coordinates permit preparing each residue.
+The [glycosidic preparation policy](../retained-ligand-policy.md#glycosidic-links) uses one graph rule for sugar and polymer alcohols. A deposited bond from a sugar's anomeric carbon to a Ser or Thr oxygen occupies the same alcohol valence as a bond to another sugar's alcohol. Decide which atoms the bond connects and what that does to their H inventories **once for the pair**. Decide separately whether the coordinates permit preparing each residue.
 
 ## Which graph did the caller select?
 
@@ -29,7 +29,7 @@ The pair has three answers: **no applicable attachment**, **supported substituti
 
 Stereo belongs to the residue that would be written. It matters even when it cannot change the neighboring O's H count. A missing atom needed to identify the endpoint role, unlike an unrelated missing substituent, leaves the *link* unresolved. Keep coordinates and charges of supplied atoms. On an occupied hydroxyl the H writer may remove only a neutral H established as non-source under the existing custody rule. With no original observation or equivalent removal authority, treat a current excess H as supplied. A topology-only request never prunes it.
 
-**Compatibility boundaries.** The rule also tightens existing sugar-sugar links: today an acceptor sugar can still be prepared from the library when its donor retains the leaving oxygen or has an incompatible explicit assignment. The proposal makes that O link unresolved at both ends. [N-linked ASN](../retained-ligand-policy.md#glycosidic-links) retains its existing local amide rule. ASN can have one amide H even when its donor fails stereo, retains a leaving oxygen, or is refused under an explicit isolated assignment. That count does not certify the donor, publish its bond order or mark the combined structure ready. Changing when ASN may assert that count is a separate decision.
+**Compatibility boundaries.** Sugar-sugar links use the same alcohol rule: a donor that retains its leaving oxygen or has an incompatible explicit assignment leaves the O link unresolved at both ends. [N-linked ASN](../retained-ligand-policy.md#glycosidic-links) retains its existing local amide rule. ASN can have one amide H even when its donor fails stereo, retains a leaving oxygen, or is refused under an explicit isolated assignment. That count does not certify the donor, publish its bond order or mark the combined structure ready.
 
 A filtered partner is not a represented pair. For an explicitly assigned retained molecule, a source-declared external partner still invalidates isolation. For a lone polymer endpoint, ingress may retain only an atom reference, without the identity or relationship type of the missing partner. Do not infer a glycan from that marker or change the existing polymer H policy for dropped ligands. Conversely, when judging exclusivity of a *represented* candidate, do not ignore a further applicable declaration merely because its partner is missing. On file re-entry a bond omitted by the writer cannot be recovered from nearby coordinates.
 
@@ -41,7 +41,7 @@ Pass the same selection through expectation, placement, fixed-H topology, rotata
 
 Writers keep their existing authority: a polymer-only operation cannot publish a cross-residue order or prepare its partner. The retained writer realizes the graph only under its existing inventory and topology checks. Readiness examines the realized graph for the requested context. Keep request errors for malformed inputs and bad addresses; for valid inputs, project a link conflict into the existing local diagnostics with the known endpoints, chosen model and cause.
 
-## Before implementation is accepted
+## Verification cases
 
 1. Compare the same alcohol rule on Ser, Thr and sugar acceptors. Use 4XLW (Ser-BGC), 5A2I/5A2K (Ser/Thr-A2G), and 5UN8 (Ser-NAG; four copies in one deposit). Rename component and atom identifiers, reverse traversal, and remove the declared bond at identical coordinates. Compare default and augmented precursor libraries separately. BGC and A2G are not bundled; adding data or a public precursor-assignment API is a separate choice.
 2. Exercise each row of the table on polymer and sugar acceptors. Contrast the same CCD selected as an isolated molecule and as a library precursor. Include a refused SMILES, a retained leaving O, missing immediate heavy neighbors, source isotopes and charges, generated versus supplied H, and independent good and bad links. Pin both C1 and remote-center inversions, as well as the existing 2Z62 ASN result. Compare a missing reference, a filtered polymer partner and a genuinely unlinked alcohol.

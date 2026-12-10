@@ -25,6 +25,7 @@ from protrepair.chemistry.microstate.polymer import PolymerMicrostateSite
 from protrepair.chemistry.retained_non_polymer.covalent_context import (
     RetainedCovalentContext,
 )
+from protrepair.chemistry.retained_non_polymer.glycosidic_links import GlycosidicLinks
 from protrepair.geometry.placement_vector import (
     PlacementVector,
     normalized_vector_or_none,
@@ -55,6 +56,8 @@ class GlycosidicTemplateBinding:
         Isolated component chemistry, never modified in place.
     component_library : ComponentLibrary
         Chemistry for both ends of this residue's incident links.
+    glycosidic_links : GlycosidicLinks or None
+        Shared alcohol decisions for the current snapshot and occurrence selections.
 
     Notes
     -----
@@ -63,8 +66,8 @@ class GlycosidicTemplateBinding:
     from source. Incident endpoint chemistry must agree; remote residue geometry
     and inventory failures do not invalidate this residue's product.
     Other component families and unlinked templates retain their semantics.
-    This binding supports graph-qualified pyranose alcohol acceptors and polymer
-    ASN ND2; other glycoconjugates require their own chemical interpretation.
+    The alcohol may belong to another supported pyranose or a polymer.
+    Polymer ASN ND2 retains its separate amide chemistry.
     An acceptor-only methyl glycoside retains its anomeric O--methyl group;
     only an anomeric donor requires a leaving hydroxyl in its isolated template.
     Sugar geometry must come from an idealized component; static heavy-atom
@@ -84,6 +87,7 @@ class GlycosidicTemplateBinding:
     _residue_id: ResidueId
     _pyranose: PyranoseScaffold | None = field(repr=False)
     _donor_partner: AtomRef | None
+    _removable_hydrogens: tuple[str, ...]
 
     def __init__(
         self,
@@ -91,6 +95,8 @@ class GlycosidicTemplateBinding:
         residue: ResidueSite,
         template: ResidueTemplate,
         component_library: ComponentLibrary,
+        *,
+        glycosidic_links: GlycosidicLinks | None = None,
     ) -> None:
         object.__setattr__(self, "template", template)
         object.__setattr__(self, "external_bonds", ())
@@ -99,6 +105,7 @@ class GlycosidicTemplateBinding:
         object.__setattr__(self, "_residue_id", residue.residue_id)
         object.__setattr__(self, "_pyranose", None)
         object.__setattr__(self, "_donor_partner", None)
+        object.__setattr__(self, "_removable_hydrogens", ())
         constitution = structure.constitution
         initial_links = RetainedCovalentContext(
             structure, residue.residue_id
@@ -109,67 +116,51 @@ class GlycosidicTemplateBinding:
             )
         if not initial_links:
             return
-        roles_by_residue: dict[ResidueId, PyranoseScaffold | None] = {}
-
-        def roles_for(
-            site: ResidueSite, isolated: ResidueTemplate
-        ) -> PyranoseScaffold | None:
-            if site.residue_id not in roles_by_residue:
-                semantics = isolated.hydrogen_semantics
-                roles = None
-                if isinstance(semantics, IdealGeometryHydrogenSemantics):
-                    try:
-                        roles = PyranoseScaffold(semantics.component)
-                    except ValueError:
-                        pass
-                    graph_views = tuple(
-                        frozenset(
-                            (
-                                frozenset((bond.atom_name_1, bond.atom_name_2)),
-                                bond.order,
-                                bond.aromatic,
-                            )
-                            for bond in bonds
-                        )
-                        for bonds in (
-                            isolated.definition.bonds,
-                            semantics.component.heavy_bonds(),
-                        )
-                    )
-                    if roles is not None and (
-                        graph_views[0] != graph_views[1]
-                        or set(isolated.expected_heavy_atom_names())
-                        != set(roles.component.heavy_atom_names())
-                        or any(
-                            isolated.definition.formal_charges.get(atom.atom_name, 0)
-                            != atom.formal_charge
-                            for atom in roles.component.heavy_atoms()
-                        )
-                    ):
-                        raise ValueError(
-                            "pyranose template and H chemistry disagree "
-                            "on the precursor graph"
-                        )
-                roles_by_residue[site.residue_id] = roles
-            return roles_by_residue[site.residue_id]
-
-        if residue.component_id != "ASN" and roles_for(residue, template) is None:
+        model = (
+            glycosidic_links
+            if glycosidic_links is not None
+            else GlycosidicLinks(structure, component_library)
+        )
+        model = model.for_precursor(residue, template)
+        roles = model.scaffold(template)
+        if residue.component_id != "ASN" and roles is None:
             return
 
         links = initial_links
         if len({inside.atom_name for _, inside, _ in links}) != len(links):
             raise ValueError("glycosidic anchor requires exactly one external bond")
-        roles = roles_for(residue, template)
+        removable = []
         for bond, inside, outside in links:
             partner = constitution.residue_or_ligand(outside.residue_id)
             assert partner is not None
-            partner_template = component_library.get(partner.component_id)
-            if partner_template is None:
-                raise ValueError("glycosidic partner has no supported template")
-            partner_roles = roles_for(partner, partner_template)
-            self._require_link(
-                inside, outside, bond, roles, partner_roles, template, partner_template
+            if residue.component_id == "ASN" or partner.component_id == "ASN":
+                partner_template = component_library.get(partner.component_id)
+                if partner_template is None:
+                    raise ValueError("glycosidic partner has no supported template")
+                self._require_amide_link(
+                    inside,
+                    outside,
+                    bond,
+                    roles,
+                    model.scaffold(partner_template),
+                    template,
+                    partner_template,
+                )
+                continue
+            acceptor, donor_ref = (
+                (outside, inside)
+                if (roles is not None and inside.atom_name == roles.anomeric_carbon)
+                else (inside, outside)
             )
+            substitution = model.for_alcohol(acceptor, donor_ref)
+            if substitution is None:
+                raise ValueError(
+                    "glycosidic attachment requires one donor and an eligible alcohol"
+                )
+            if acceptor == inside:
+                removable.extend(substitution.removable_hydrogens)
+
+        object.__setattr__(self, "_removable_hydrogens", tuple(removable))
 
         if roles is not None:
             require_compatible_component_reference(roles.component)
@@ -207,7 +198,7 @@ class GlycosidicTemplateBinding:
         if residue.component_id == "ASN":
             object.__setattr__(self, "amide_partner", links[0][2])
 
-    def _require_link(
+    def _require_amide_link(
         self,
         inside: AtomRef,
         outside: AtomRef,
@@ -227,44 +218,34 @@ class GlycosidicTemplateBinding:
         left = constitution.residue_or_ligand(inside.residue_id)
         right = constitution.residue_or_ligand(outside.residue_id)
         assert left is not None and right is not None
-        donors = tuple(
-            (endpoint, partner, partner_site, donor_roles, acceptor_roles)
-            for endpoint, partner, partner_site, donor_roles, acceptor_roles in (
-                (inside, outside, right, left_roles, right_roles),
-                (outside, inside, left, right_roles, left_roles),
+        if left.component_id == "ASN":
+            donor, acceptor, acceptor_site = outside, inside, left
+            donor_roles, donor_template, acceptor_template = (
+                right_roles,
+                right_template,
+                left_template,
             )
-            if donor_roles is not None
-            and endpoint.atom_name == donor_roles.anomeric_carbon
-        )
-        if len(donors) != 1:
+        else:
+            donor, acceptor, acceptor_site = inside, outside, right
+            donor_roles, donor_template, acceptor_template = (
+                left_roles,
+                left_template,
+                right_template,
+            )
+        if donor_roles is None:
             raise ValueError(
-                "glycosidic attachment requires one unambiguous anomeric donor"
+                "glycosidic attachment requires a supported anomeric donor"
             )
-        donor, acceptor, acceptor_site, donor_roles, acceptor_roles = donors[0]
-        donor_template, acceptor_template = (
-            (left_template, right_template)
-            if donor == inside
-            else (right_template, left_template)
-        )
-        assert donor_roles is not None
         donor_roles.require_donor(donor.atom_name)
 
-        if acceptor_site.component_id == "ASN":
-            if (
-                acceptor.atom_name != "ND2"
-                or constitution.role_at(constitution.residue_index(acceptor.residue_id))
-                is not ResidueRole.POLYMER
-            ):
-                raise ValueError("N-glycosylation requires polymer ASN ND2")
-            self._require_asparagine_amide(acceptor_site, acceptor_template)
-        elif acceptor_roles is not None:
-            acceptor_roles.require_acceptor(acceptor.atom_name)
-        else:
-            raise ValueError("unsupported glycosidic acceptor component")
-        for ref, element in (
-            (donor, "C"),
-            (acceptor, "N" if acceptor_site.component_id == "ASN" else "O"),
+        if (
+            acceptor.atom_name != "ND2"
+            or constitution.role_at(constitution.residue_index(acceptor.residue_id))
+            is not ResidueRole.POLYMER
         ):
+            raise ValueError("N-glycosylation requires polymer ASN ND2")
+        self._require_asparagine_amide(acceptor_site, acceptor_template)
+        for ref, element in ((donor, "C"), (acceptor, "N")):
             atom = constitution.resolve_atom_site(ref)
             if atom is None or atom.element != element:
                 raise ValueError(
@@ -288,15 +269,11 @@ class GlycosidicTemplateBinding:
                 self._structure, inside_ref.residue_id
             ).has_exclusive_attachment(inside_ref, outside_ref):
                 raise ValueError("glycosidic anchor requires exactly one external bond")
-        self._require_endpoint_source_hydrogens(donor, donor_template, maximum=1)
-        self._require_endpoint_source_hydrogens(
-            acceptor,
-            acceptor_template,
-            maximum=1 if acceptor_site.component_id == "ASN" else 0,
-        )
+        self._require_amide_endpoint_h(donor, donor_template)
+        self._require_amide_endpoint_h(acceptor, acceptor_template)
 
-    def _require_endpoint_source_hydrogens(
-        self, ref: AtomRef, template: ResidueTemplate, *, maximum: int
+    def _require_amide_endpoint_h(
+        self, ref: AtomRef, template: ResidueTemplate
     ) -> None:
         observation = self._structure.provenance.ingress.observation
         if observation is None:
@@ -318,7 +295,7 @@ class GlycosidicTemplateBinding:
             for atom in original.atom_sites
             if atom.is_hydrogen() and anchors.get(atom.name) == ref.atom_name
         )
-        if len(hydrogens) > maximum or any(
+        if len(hydrogens) > 1 or any(
             observation.topology.formal_charge(
                 observation.constitution.atom_index(AtomRef(ref.residue_id, atom.name))
             )
@@ -709,7 +686,9 @@ class GlycosidicTemplateBinding:
                     raise ValueError("degenerate pyranose stereo geometry")
                 units.append(unit)
             volume = float(np.dot(units[0], np.cross(units[1], units[2])))
-            if not isfinite(volume) or volume == 0:
+            # Roundoff in a scalar triple product of unit vectors can give
+            # exactly coplanar neighbors either sign.
+            if not isfinite(volume) or abs(volume) <= 16 * np.finfo(float).eps:
                 raise ValueError("degenerate pyranose stereo geometry")
             volumes.append(volume)
         if (volumes[0] > 0) != (volumes[1] > 0):
@@ -725,42 +704,7 @@ class GlycosidicTemplateBinding:
             identities and charged H are never discarded by this projection.
 
         """
-        observation = self._structure.provenance.ingress.observation
-        roles = self._pyranose
-        if observation is None or roles is None:
-            return ()
-        component = roles.component
-        isolated_anchors = IdealGeometryHydrogenSemantics(
-            component
-        ).template_hydrogen_anchor_by_name()
-        projected_anchors = self.template.template_hydrogen_anchor_by_name(
-            self.template.expected_hydrogen_atom_names()
-        )
-        excluded_parents = set(isolated_anchors.values()) - set(
-            projected_anchors.values()
-        )
-        original = observation.constitution.residue_or_ligand(self._residue_id)
-        original_names = set() if original is None else set(original.atom_site_names())
-        constitution = self._structure.constitution
-        residue = constitution.residue_or_ligand(self._residue_id)
-        assert residue is not None
-        anchors = dict(isolated_anchors)
-        anchors.update(
-            self._structure.topology.residue_hydrogen_anchor_by_name(
-                constitution=constitution,
-                residue_index=constitution.residue_index(self._residue_id),
-            )
-        )
-        removable = []
-        for atom in residue.atom_sites:
-            if (
-                not atom.is_hydrogen()
-                or atom.name in original_names
-                or anchors.get(atom.name) not in excluded_parents
-            ):
-                continue
-            removable.append(atom.name)
-        return tuple(removable)
+        return self._removable_hydrogens
 
     def require_hydrogen_stereochemistry(
         self, geometry: ResidueGeometry, hydrogen_anchor_by_name: Mapping[str, str]

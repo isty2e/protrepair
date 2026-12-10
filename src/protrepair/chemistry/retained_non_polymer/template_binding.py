@@ -19,6 +19,7 @@ from protrepair.chemistry.retained_non_polymer.covalent_context import (
 from protrepair.chemistry.retained_non_polymer.glycosidic import (
     GlycosidicTemplateBinding,
 )
+from protrepair.chemistry.retained_non_polymer.glycosidic_links import GlycosidicLinks
 from protrepair.chemistry.retained_non_polymer.michael_adduct import (
     CysteineMichaelAdductBinding,
 )
@@ -50,6 +51,8 @@ class RetainedTemplateBinding:
         Isolated chemistry selected before contextual application.
     component_library : ComponentLibrary
         Polymer partner chemistry used to check the linked backbone site.
+    glycosidic_links : GlycosidicLinks or None
+        O-link decisions for this snapshot and its selected retained chemistry.
 
     Notes
     -----
@@ -85,8 +88,12 @@ class RetainedTemplateBinding:
         residue: ResidueSite,
         template: ResidueTemplate,
         component_library: ComponentLibrary,
+        *,
+        glycosidic_links: GlycosidicLinks | None = None,
     ) -> None:
-        self._bind_context(structure, residue, template, component_library)
+        self._bind_context(
+            structure, residue, template, component_library, glycosidic_links
+        )
         semantics = self.template.hydrogen_semantics
         slots = ()
         if isinstance(
@@ -161,9 +168,14 @@ class RetainedTemplateBinding:
         residue: ResidueSite,
         template: ResidueTemplate,
         component_library: ComponentLibrary,
+        glycosidic_links: GlycosidicLinks | None,
     ) -> None:
         glycosidic = GlycosidicTemplateBinding(
-            structure, residue, template, component_library
+            structure,
+            residue,
+            template,
+            component_library,
+            glycosidic_links=glycosidic_links,
         )
         object.__setattr__(self, "glycosidic", glycosidic)
         template = glycosidic.template

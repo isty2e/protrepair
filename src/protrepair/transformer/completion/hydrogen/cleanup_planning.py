@@ -44,12 +44,17 @@ def cleanup_targets_from_report(
     *,
     component_library: ComponentLibrary,
     report: ClashReport,
+    preparation: AminoAcidPreparation | None = None,
 ) -> tuple[RotatableHydrogenCleanupTarget, ...]:
     """Return unique rotatable-hydrogen cleanup targets from one clash report."""
 
     targets_by_key: dict[tuple[str, int, str, str], RotatableHydrogenCleanupTarget] = {}
     context: PolymerMicrostateContext | None = None
-    preparation: AminoAcidPreparation | None = None
+    active_preparation: AminoAcidPreparation | None = (
+        None
+        if preparation is None
+        else preparation.for_inputs(structure, component_library)
+    )
     for clash in report.clashes:
         for residue_id, atom_name in (
             (clash.left_residue_id, clash.left_atom_name),
@@ -78,17 +83,26 @@ def cleanup_targets_from_report(
             ):
                 continue
 
-            if not residue_site.is_hetero:
+            if not residue_site.is_hetero or (
+                active_preparation is not None
+                and active_preparation.targets_for(residue_id)
+            ):
                 if context is None:
-                    context = PolymerMicrostateContext(structure)
+                    context = (
+                        active_preparation.context
+                        if active_preparation is not None
+                        else PolymerMicrostateContext(structure)
+                    )
                 parents = template.template_hydrogen_anchor_by_name((atom_name,))
                 parent = parents.get(atom_name)
                 if active_site_protonations() is not None and parent is not None:
-                    if preparation is None:
-                        preparation = AminoAcidPreparation(context, component_library)
+                    if active_preparation is None:
+                        active_preparation = AminoAcidPreparation(
+                            context, component_library
+                        )
                     if any(
                         t.is_requested() and parent in t.controlled_parent_names()
-                        for t in preparation.targets_for(residue_id)
+                        for t in active_preparation.targets_for(residue_id)
                     ):
                         continue
                 if (
@@ -96,10 +110,15 @@ def cleanup_targets_from_report(
                     and residue_site.has_atom_site(parent)
                     and context.external_heavy_bonds(AtomRef(residue_id, parent))
                 ):
-                    if preparation is None:
-                        preparation = AminoAcidPreparation(context, component_library)
-                    fixed = preparation.fixed_hydrogen_context(residue_id)
-                    if fixed is not None and parent in fixed.unresolved_parent_names:
+                    if active_preparation is None:
+                        active_preparation = AminoAcidPreparation(
+                            context, component_library
+                        )
+                    fixed = active_preparation.fixed_hydrogen_context(residue_id)
+                    if fixed is not None and (
+                        parent in fixed.unresolved_parent_names
+                        or parent in fixed.substituted_zero_h_parents
+                    ):
                         continue
 
             key = (

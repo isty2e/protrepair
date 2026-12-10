@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 
 from protrepair.chemistry import ComponentLibrary
+from protrepair.chemistry.microstate.preparation import AminoAcidPreparation
 from protrepair.diagnostics import ClashPolicy
 from protrepair.diagnostics.clashes import (
     AtomSite as DiagnosticAtomSite,
@@ -45,6 +46,7 @@ def cleanup_residual_hydrogen_clashes(
     component_library: ComponentLibrary,
     target_residue_ids: frozenset[ResidueId] | None = None,
     fixed_hydrogen_atom_refs: frozenset[AtomRef] = frozenset(),
+    preparation: AminoAcidPreparation | None = None,
 ) -> tuple[ProteinStructure, tuple[ValidationIssue, ...]]:
     """Reorient eligible rotatable H without moving explicitly fixed atoms.
 
@@ -82,6 +84,7 @@ def cleanup_residual_hydrogen_clashes(
         structure,
         component_library=component_library,
         report=initial_report,
+        preparation=preparation,
     )
     cleanup_targets = tuple(
         target

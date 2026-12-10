@@ -279,7 +279,11 @@ def project_hydrogen_issues(
     preparation = (
         observation.hydrogen_expectation_model.polymer_preparation
         if preparation is None
-        else preparation.for_inputs(structure, component_library)
+        else preparation.for_inputs(
+            structure,
+            component_library,
+            retained_selections=observation.retained_non_polymer_evidence_by_residue_id,
+        )
     )
     polymer_issues = tuple(
         issue

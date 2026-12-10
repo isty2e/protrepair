@@ -160,6 +160,7 @@ def add_hydrogens(
         component_library=library,
         target_residue_ids=target_residue_ids,
         fixed_hydrogen_atom_refs=fixed_ligand_hydrogens,
+        preparation=preparation,
     ).checked_against_stationary_waters(structure, library)
 
 
@@ -169,6 +170,7 @@ def _apply_hydrogen_cleanup_stage(
     component_library: ComponentLibrary,
     target_residue_ids: frozenset[ResidueId] | None,
     fixed_hydrogen_atom_refs: frozenset[AtomRef],
+    preparation: AminoAcidPreparation | None = None,
 ) -> TransformationResult:
     """Execute the ligand-aware post-hydrogen cleanup stage."""
 
@@ -180,6 +182,7 @@ def _apply_hydrogen_cleanup_stage(
         component_library=component_library,
         target_residue_ids=target_residue_ids,
         fixed_hydrogen_atom_refs=fixed_hydrogen_atom_refs,
+        preparation=preparation,
     )
     return replace(
         result,

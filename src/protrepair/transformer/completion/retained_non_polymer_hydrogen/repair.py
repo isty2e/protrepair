@@ -336,7 +336,7 @@ def _execute_retained_non_polymer_hydrogen_stage(
     preparation = AminoAcidPreparation(
         PolymerMicrostateContext(structure),
         component_library,
-        excluded_retained_residue_ids=frozenset(chemistry_evidence_by_residue_id),
+        retained_selections=chemistry_evidence_by_residue_id,
     )
     cap_ids = frozenset(
         ligand.residue_id
@@ -538,7 +538,11 @@ def _execute_retained_non_polymer_hydrogen_stage(
                     )
                 elif template is not None:
                     template_binding = RetainedTemplateBinding(
-                        structure, ligand, template, component_library
+                        structure,
+                        ligand,
+                        template,
+                        component_library,
+                        glycosidic_links=preparation.glycosidic_links,
                     )
                     replaceable_hydrogens = (
                         template_binding.glycosidic.excess_generated_hydrogen_names()
@@ -793,6 +797,7 @@ def _execute_retained_non_polymer_hydrogen_stage(
             target_residue_ids=frozenset(
                 payload.residue_id for payload in hydrogenated_payloads
             ),
+            preparation=preparation.for_inputs(updated_structure, component_library),
         )
         issues.extend(cleanup_issues)
 
@@ -1117,6 +1122,7 @@ def _prepare_retained_amino_acids(
                 if atom.is_hydrogen()
             ),
             target_residue_ids=target_residue_ids,
+            preparation=preparation.for_inputs(updated, preparation.component_library),
         )
         issues.extend(cleanup_issues)
     final_preparation = preparation.for_inputs(updated, preparation.component_library)

@@ -70,7 +70,7 @@ class StructureHydrogenExpectationModel:
         preparation = AminoAcidPreparation(
             PolymerMicrostateContext(structure),
             component_library,
-            excluded_retained_residue_ids=frozenset(evidence_map),
+            retained_selections=evidence_map,
         )
         names = _polymer_expected_hydrogen_atom_names(
             structure,

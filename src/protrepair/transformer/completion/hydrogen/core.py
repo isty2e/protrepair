@@ -606,12 +606,18 @@ def _fixed_hydrogens(
                     )
                 )
                 continue
+            removable_alcohol_names = tuple(
+                name
+                for name in fixed_context.removable_alcohol_hydrogen_names
+                if payload.has_atom_site(name)
+            )
             updated = payload.without_atom_sites(
                 {
                     name
                     for name, parent in named.items()
                     if parent in fixed_parents and name not in selected_names
                 }
+                | set(removable_alcohol_names)
             )
             added = []
             for atom, parent in fixed_identities:
@@ -670,6 +676,19 @@ def _fixed_hydrogens(
                         residue_id=payload.residue_id,
                         component_id=payload.component_id,
                         atom_names=tuple(added),
+                    )
+                )
+            if removable_alcohol_names:
+                repairs.append(
+                    RepairEvent.for_residue(
+                        kind=RepairEventKind.HYDROGENS_REMOVED,
+                        residue_id=payload.residue_id,
+                        component_id=payload.component_id,
+                        atom_names=removable_alcohol_names,
+                        details=(
+                            "removed non-source hydroxyl H incompatible with "
+                            "glycosidic alcohol substitution"
+                        ),
                     )
                 )
     result = (

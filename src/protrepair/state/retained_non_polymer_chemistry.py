@@ -1,7 +1,7 @@
 """Retained non-polymer chemistry resolution facts."""
 
 from collections import Counter
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, replace
 from enum import Enum
 from itertools import combinations
@@ -47,6 +47,7 @@ from protrepair.chemistry.retained_non_polymer.evidence import (
     RefusedSmiles,
     SelectedRetainedChemistry,
 )
+from protrepair.chemistry.retained_non_polymer.glycosidic_links import GlycosidicLinks
 from protrepair.chemistry.retained_non_polymer.orthophosphate import (
     DepositedOrthophosphate,
 )
@@ -687,8 +688,21 @@ def resolve_retained_non_polymer_chemistry(
     allow_rdkit_fallback: bool = True,
     disulfide_residue_ids: frozenset[ResidueId] | None = None,
     amino_acid_preparation: AminoAcidPreparation | None = None,
+    retained_selections: Mapping[ResidueId, SelectedRetainedChemistry] | None = None,
 ) -> RetainedNonPolymerChemistryResolution:
     """Resolve selected chemistry against source and current connected context."""
+
+    selections = retained_selections
+    if selections is None:
+        selections = (
+            {}
+            if amino_acid_preparation is None
+            else amino_acid_preparation.retained_selections
+        )
+    if evidence is None:
+        evidence = selections.get(residue.residue_id)
+    elif selections.get(residue.residue_id) is not evidence:
+        selections = {**selections, residue.residue_id: evidence}
 
     if (
         isinstance(evidence, NamedGraphAssignment)
@@ -710,9 +724,17 @@ def resolve_retained_non_polymer_chemistry(
             unresolved_hydrogen_requirement=evidence.requires_hydrogens,
         )
     prepared = (
-        AminoAcidPreparation(PolymerMicrostateContext(structure), component_library)
+        AminoAcidPreparation(
+            PolymerMicrostateContext(structure),
+            component_library,
+            retained_selections=selections,
+        )
         if amino_acid_preparation is None
-        else amino_acid_preparation
+        else amino_acid_preparation.for_inputs(
+            structure,
+            component_library,
+            retained_selections=selections,
+        )
     )
     if evidence is None and prepared.targets_for(residue.residue_id):
         return _amino_acid_chemistry_resolution(structure, residue, prepared)
@@ -722,6 +744,7 @@ def resolve_retained_non_polymer_chemistry(
         component_library=component_library,
         evidence=evidence,
         allow_rdkit_fallback=allow_rdkit_fallback,
+        glycosidic_links=prepared.glycosidic_links,
     )
     if not resolution.source.is_resolved() and not isinstance(
         evidence, NamedGraphAssignment
@@ -843,6 +866,7 @@ def _resolve_retained_non_polymer_chemistry_source(
     component_library: ComponentLibrary,
     evidence: BoundRetainedChemistry | None = None,
     allow_rdkit_fallback: bool = True,
+    glycosidic_links: GlycosidicLinks | None = None,
 ) -> RetainedNonPolymerChemistryResolution:
     """Resolve retained chemistry from its template, override, or fallback source."""
 
@@ -974,7 +998,11 @@ def _resolve_retained_non_polymer_chemistry_source(
     if template is not None and template.can_add_hydrogens():
         try:
             binding = RetainedTemplateBinding(
-                structure, residue, template, component_library
+                structure,
+                residue,
+                template,
+                component_library,
+                glycosidic_links=glycosidic_links,
             )
         except ValueError as error:
             return RetainedNonPolymerChemistryResolution(

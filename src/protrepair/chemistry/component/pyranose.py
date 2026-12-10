@@ -5,6 +5,106 @@ from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 
 from protrepair.chemistry.component.idealized import IdealizedComponent
+from protrepair.chemistry.component.semantics import IdealGeometryHydrogenSemantics
+from protrepair.chemistry.component.template import ResidueTemplate
+from protrepair.structure.constitution import ResidueSite
+
+
+@dataclass(frozen=True, slots=True)
+class AlcoholHydroxyl:
+    """The carbon and replaceable H of a neutral aliphatic hydroxyl."""
+
+    carbon: str
+    hydrogen: str
+
+    @classmethod
+    def in_graph(
+        cls,
+        oxygen: str,
+        elements: Mapping[str, str],
+        charges: Mapping[str, int],
+        neighbors: Mapping[str, Mapping[str, tuple[int, bool]]],
+    ) -> "AlcoholHydroxyl | None":
+        """Find the terminal H and saturated carbon in an explicit precursor graph."""
+        if elements.get(oxygen) != "O" or charges.get(oxygen, 0):
+            return None
+        adjacent = neighbors.get(oxygen, {})
+        if len(adjacent) != 2 or any(b != (1, False) for b in adjacent.values()):
+            return None
+        carbons = [name for name in adjacent if elements.get(name) == "C"]
+        hs = [name for name in adjacent if elements.get(name) in {"H", "D", "T"}]
+        if len(carbons) != 1 or len(hs) != 1:
+            return None
+        carbon, hydrogen = carbons[0], hs[0]
+        carbon_bonds = neighbors[carbon]
+        if (
+            charges.get(carbon, 0)
+            or charges.get(hydrogen, 0)
+            or neighbors[hydrogen] != {oxygen: (1, False)}
+            or len(carbon_bonds) != 4
+            or any(b != (1, False) for b in carbon_bonds.values())
+        ):
+            return None
+        return cls(carbon, hydrogen)
+
+    @classmethod
+    def in_polymer(
+        cls, template: ResidueTemplate, residue: ResidueSite, oxygen: str
+    ) -> "AlcoholHydroxyl | None":
+        """Match a template's heavy bonds and H attachments to the observed elements."""
+        if (
+            not residue.has_atom_site(oxygen)
+            or residue.atom_site(oxygen).element != "O"
+        ):
+            return None
+        neighbors: dict[str, dict[str, tuple[int, bool]]] = {}
+        semantics = template.hydrogen_semantics
+        if isinstance(semantics, IdealGeometryHydrogenSemantics):
+            elements = {
+                atom.atom_name: atom.element for atom in semantics.component.atoms
+            }
+            charges = {
+                atom.atom_name: atom.formal_charge for atom in semantics.component.atoms
+            }
+            bonds = semantics.component.bonds
+        else:
+            elements = {atom.name: atom.element for atom in residue.atom_sites}
+            charges = dict(template.definition.formal_charges)
+            bonds = template.definition.bonds
+            for h, parent in template.template_hydrogen_anchor_by_name(
+                template.expected_hydrogen_atom_names()
+            ).items():
+                elements.setdefault(h, "H")
+                neighbors.setdefault(h, {})[parent] = (1, False)
+                neighbors.setdefault(parent, {})[h] = (1, False)
+
+        for bond in bonds:
+            a, b = bond.atom_name_1, bond.atom_name_2
+            neighbors.setdefault(a, {})[b] = neighbors.setdefault(b, {})[a] = (
+                bond.order,
+                bond.aromatic,
+            )
+        group = cls.in_graph(oxygen, elements, charges, neighbors)
+        if group is not None and isinstance(semantics, IdealGeometryHydrogenSemantics):
+            # H-placement geometry and the selected heavy graph can be supplied separately.
+            centers = {oxygen, group.carbon}
+            definition = template.definition
+            for name in centers:
+                heavy = {
+                    n for n in neighbors[name] if elements[n] not in {"H", "D", "T"}
+                }
+                if (
+                    definition.formal_charges.get(name, 0)
+                    or definition.bonded_atom_names(name) != heavy
+                ):
+                    return None
+            if any(
+                (bond.order != 1 or bond.aromatic)
+                and (bond.atom_name_1 in centers or bond.atom_name_2 in centers)
+                for bond in definition.bonds
+            ):
+                return None
+        return group
 
 
 @dataclass(frozen=True, slots=True, init=False)
@@ -115,31 +215,14 @@ class PyranoseScaffold:
         if len(candidates) != 1:
             raise ValueError("pyranose chemistry requires a unique aldose-like anomer")
 
-        hydroxyls = {}
-        for oxygen, atom in atoms.items():
-            if (
-                atom.element != "O"
-                or atom.formal_charge != 0
-                or len(adjacency[oxygen]) != 2
-                or any(
-                    attributes != (1, False)
-                    for attributes in adjacency[oxygen].values()
-                )
-            ):
-                continue
-            carbons = tuple(
-                name for name in adjacency[oxygen] if name in saturated_carbons
-            )
-            hydrogens = tuple(
-                name for name in adjacency[oxygen] if atoms[name].is_hydrogen()
-            )
-            if (
-                len(carbons) == 1
-                and len(hydrogens) == 1
-                and atoms[hydrogens[0]].formal_charge == 0
-                and adjacency[hydrogens[0]] == {oxygen: (1, False)}
-            ):
-                hydroxyls[oxygen] = hydrogens[0]
+        elements = {name: atom.element for name, atom in atoms.items()}
+        charges = {name: atom.formal_charge for name, atom in atoms.items()}
+        hydroxyls = {
+            oxygen: group.hydrogen
+            for oxygen in atoms
+            if (group := AlcoholHydroxyl.in_graph(oxygen, elements, charges, adjacency))
+            is not None
+        }
         object.__setattr__(self, "component", component)
         object.__setattr__(self, "anomeric_carbon", candidates[0][0])
         object.__setattr__(self, "exocyclic_oxygen", candidates[0][1])

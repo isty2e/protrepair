@@ -21,6 +21,7 @@ from protrepair.chemistry import (
     ResidueTemplate,
 )
 from protrepair.chemistry.internal_coordinates import InternalCoordinateProgram
+from protrepair.chemistry.microstate.preparation import AminoAcidPreparation
 from protrepair.chemistry.restraint.library import RestraintLibrary
 from protrepair.diagnostics import (
     IssueSeverity,
@@ -790,9 +791,10 @@ def test_refine_local_region_revalidates_dependent_h_after_h_only_parser_failure
         target_residue_ids: frozenset[ResidueId] | None = None,
         protonate_histidines: bool = False,
         rebuild_existing: bool = False,
+        preparation: AminoAcidPreparation | None = None,
     ) -> ProcessResult:
         assert rebuild_existing
-        del component_library, protonate_histidines
+        del component_library, protonate_histidines, preparation
         hydrogenation_calls.append(target_residue_ids)
         return ProcessResult(
             structure=_structure_with_updated_atom_positions(
@@ -898,9 +900,11 @@ def test_refine_local_region_skips_dependent_h_with_heavy_parser_blockers(
         target_residue_ids: frozenset[ResidueId] | None = None,
         protonate_histidines: bool = False,
         rebuild_existing: bool = False,
+        preparation: AminoAcidPreparation | None = None,
     ) -> ProcessResult:
         assert rebuild_existing
-        del structure, component_library, target_residue_ids, protonate_histidines
+        del component_library, target_residue_ids, protonate_histidines
+        del structure, preparation
         raise AssertionError(
             "dependent-H materialization should not run while heavy parser "
             "blockers remain"
@@ -1001,9 +1005,10 @@ def test_refine_local_region_rejects_dependent_hydrogen_revalidation_regression(
         target_residue_ids: frozenset[ResidueId] | None = None,
         protonate_histidines: bool = False,
         rebuild_existing: bool = False,
+        preparation: AminoAcidPreparation | None = None,
     ) -> ProcessResult:
         assert rebuild_existing
-        del component_library, target_residue_ids, protonate_histidines
+        del component_library, target_residue_ids, protonate_histidines, preparation
         return ProcessResult(
             structure=_structure_with_updated_atom_positions(
                 structure,

@@ -106,12 +106,9 @@ def resolve_local_bond_planning_support(
             mode=LocalBondPlanningSupportMode.UNSUPPORTED,
             blocker_message="stationary retained water is outside the local force field",
         )
+    selections = evidence_by_residue_id(retained_non_polymer_chemistry_evidence)
     explicit_evidence = (
-        evidence_by_residue_id(retained_non_polymer_chemistry_evidence).get(
-            residue_site.residue_id
-        )
-        if role is ResidueRole.LIGAND
-        else None
+        selections.get(residue_site.residue_id) if role is ResidueRole.LIGAND else None
     )
     if isinstance(explicit_evidence, (NamedGraphAssignment, RefusedSmiles)):
         label = (
@@ -125,6 +122,7 @@ def resolve_local_bond_planning_support(
             component_library=component_library,
             evidence=explicit_evidence,
             allow_rdkit_fallback=False,
+            retained_selections=selections,
         )
         if not resolution.source.is_resolved():
             return LocalBondPlanningSupportResolution(
@@ -226,6 +224,7 @@ def resolve_local_bond_planning_support(
         resolution_by_residue_id=(
             retained_non_polymer_chemistry_resolution_by_residue_id
         ),
+        retained_selections=selections,
     )
     passive_bond_definitions = _passive_context_heavy_bond_definitions(
         residue_site,
@@ -315,6 +314,7 @@ def _retained_non_polymer_chemistry_resolution(
         RetainedNonPolymerChemistryResolution,
     ]
     | None,
+    retained_selections: Mapping[ResidueId, SelectedRetainedChemistry] | None = None,
 ) -> RetainedNonPolymerChemistryResolution:
     """Return a precomputed retained chemistry resolution when available."""
 
@@ -329,6 +329,7 @@ def _retained_non_polymer_chemistry_resolution(
         component_library=component_library,
         evidence=evidence,
         allow_rdkit_fallback=allow_rdkit_fallback,
+        retained_selections=retained_selections,
     )
 
 
