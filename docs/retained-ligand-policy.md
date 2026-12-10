@@ -456,9 +456,34 @@ This is not general carbohydrate reconstruction. Missing heavy atoms, absent
 or untyped links, furanose/ketose donors, ambiguous rings and other acceptor
 families remain unsupported. Proximity alone does not establish a glycosidic
 link. Covalent-adduct preparation also remains unsupported by this resolver.
-The actual-pose stereo checks described here apply to the linked path. Isolated
-fixed-template preparation does not yet certify every declared center against
-the deposited pose; that broader admission policy remains separate work.
+The link admission checks above remain stricter than isolated-template H
+placement. For the latter, see [Carbon with one missing H](#carbon-with-one-missing-h).
+
+### Carbon with one missing H
+
+For a neutral carbon with one template H and three single bonds to observed
+heavy atoms in the same residue, ProtRepair places H on the open side of all
+three bonds. The direction makes equal angles with the three bonds; the C-H
+length comes from the selected template. If the named heavy neighbors of a
+declared stereocenter have the opposite hand to the template coordinates,
+the H goal reports a `chemistry_contradiction` warning. It keeps the heavy
+coordinates and component name. For example, it does not rename MAN to BMA.
+
+ProtRepair compares the three unit bond vectors with the template, allowing
+either hand. It chooses a side only if the fit error is smaller than the
+smallest perturbation that would make the observed directions coplanar.
+When the frame does not distinguish the two sides, ProtRepair reports the
+missing C-H and places the other supported hydrogens on the same ligand.
+For example, the neutral CMP template calls for 12 hydrogens. In each of
+the three CMP molecules in 1HW5, the bonds at `C1'` do not determine a
+side for `H1'`, so ProtRepair places the other 11.
+H coverage stays incomplete and blocks force-field refinement of that
+ligand. Repeating completion on unchanged coordinates leaves the site alone.
+
+A compatible H/D/T already identified on the carbon keeps its coordinates
+and isotope. When no attachment is recorded, a matching template atom name
+can identify the H. A matching name cannot override contradictory bonds.
+H coverage measures inventory, not ligand identity or absolute stereochemistry.
 
 ### Unresolved Polymer H At External Links
 

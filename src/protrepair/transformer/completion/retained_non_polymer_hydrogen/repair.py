@@ -70,6 +70,7 @@ from protrepair.diagnostics.kinds import (
     ValidationIssueKind,
 )
 from protrepair.diagnostics.retained_hydrogen import (
+    RetainedTemplateHandednessIssue,
     retained_hydrogen_fallback_blocked_issue,
     unresolved_retained_hydrogen_issue,
 )
@@ -1476,6 +1477,24 @@ def _hydrogenate_retained_non_polymer_payload(
             residue_index=ResidueIndex(0),
             template=template,
         )
+        if template_binding is not None:
+            if centers := template_binding.opposite_reference_centers():
+                contradiction_issues += (
+                    RetainedTemplateHandednessIssue.at_centers(
+                        payload.residue_id, payload.component_id, centers
+                    ),
+                )
+            if reason := template_binding.missing_direction_reason():
+                contradiction_issues += (
+                    unresolved_retained_hydrogen_issue(
+                        payload.residue_id,
+                        payload.component_id,
+                        RetainedNonPolymerChemistryFailure(
+                            RetainedNonPolymerChemistryFailureKind.HYDROGEN_DIRECTION_UNRESOLVED,
+                            reason,
+                        ),
+                    ),
+                )
         if placement_directive is not None:
             hydrogenated_payload = _apply_retained_non_polymer_hydrogen_directive(
                 payload,
@@ -1570,7 +1589,10 @@ def _hydrogenate_retained_non_polymer_payload(
                 ) from error
             if (
                 template_binding is not None
-                and template_binding.external_bonds
+                and (
+                    template_binding.external_bonds
+                    or template_binding.tetrahedral_hydrogens
+                )
                 and source_payload is not None
             ):
                 unpreserved_names = reconciliation.unpreserved_source_hydrogen_names(
@@ -1578,9 +1600,20 @@ def _hydrogenate_retained_non_polymer_payload(
                 )
                 if unpreserved_names:
                     raise _SourceHydrogenReconciliationError(
-                        "linked template cannot preserve all source hydrogens",
+                        "template cannot preserve all source hydrogens",
                         atom_names=unpreserved_names,
                     )
+                projected_names = dict(reconciliation.atom_name_projection)
+                for slot in template_binding.tetrahedral_hydrogens:
+                    if (
+                        slot.supplied_name is not None
+                        and projected_names.get(slot.name, slot.name)
+                        != slot.supplied_name
+                    ):
+                        raise _SourceHydrogenReconciliationError(
+                            f"cannot preserve the supplied hydrogen on {slot.parent}",
+                            atom_names=(slot.supplied_name,),
+                        )
             if missing_heavy_atom_names and source_payload is not None:
                 unpreserved_names = reconciliation.unpreserved_source_hydrogen_names(
                     source_payload
@@ -2624,6 +2657,17 @@ def _apply_retained_non_polymer_hydrogen_directive(
     reaction_names = (
         frozenset() if michael is None else michael.reaction_hydrogen_names()
     )
+    selected = (
+        frozenset(template.expected_hydrogen_atom_names())
+        if selected_hydrogen_names is None
+        else selected_hydrogen_names
+    )
+    slots = () if template_binding is None else template_binding.tetrahedral_hydrogens
+    placed = {
+        slot.name: slot.position
+        for slot in slots
+        if slot.name in selected and slot.position is not None
+    }
     patch = generate_component_hydrogen_patch(
         residue=payload,
         patch=OrderedAtomPatch.from_residue_payload(
@@ -2632,16 +2676,14 @@ def _apply_retained_non_polymer_hydrogen_directive(
         ),
         semantics=semantics,
         skip_hydrogens_with_absent_anchors=True,
-        selected_hydrogen_names=(
-            selected_hydrogen_names
-            if michael is None
-            else frozenset(template.expected_hydrogen_atom_names()).difference(
-                reaction_names
-            )
+        selected_hydrogen_names=selected.difference(
+            reaction_names, (s.name for s in slots)
         ),
     )
     if patch is None:
         return None
+    if placed:
+        patch = patch.append_atoms(tuple(placed), tuple(placed.values()))
     if michael is not None:
         try:
             reaction_hydrogens = michael.reaction_hydrogen_positions(

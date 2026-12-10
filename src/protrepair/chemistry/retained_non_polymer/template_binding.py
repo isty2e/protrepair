@@ -22,6 +22,10 @@ from protrepair.chemistry.retained_non_polymer.glycosidic import (
 from protrepair.chemistry.retained_non_polymer.michael_adduct import (
     CysteineMichaelAdductBinding,
 )
+from protrepair.chemistry.retained_non_polymer.tetrahedral_hydrogen import (
+    TetrahedralHydrogen,
+    retained_tetrahedral_hydrogens,
+)
 from protrepair.errors import UnsupportedCoordinationChemistryError
 from protrepair.structure.aggregate import ProteinStructure
 from protrepair.structure.constitution import ResidueRole, ResidueSite
@@ -73,8 +77,85 @@ class RetainedTemplateBinding:
     coordination_bonds: tuple[tuple[AtomRef, AtomRef], ...]
     glycosidic: GlycosidicTemplateBinding
     michael: CysteineMichaelAdductBinding | None
+    tetrahedral_hydrogens: tuple[TetrahedralHydrogen, ...]
 
     def __init__(
+        self,
+        structure: ProteinStructure,
+        residue: ResidueSite,
+        template: ResidueTemplate,
+        component_library: ComponentLibrary,
+    ) -> None:
+        self._bind_context(structure, residue, template, component_library)
+        semantics = self.template.hydrogen_semantics
+        slots = ()
+        if isinstance(
+            semantics, IdealGeometryHydrogenSemantics
+        ) and self.template.has_compatible_heavy_scaffold(residue):
+            index = structure.constitution.residue_index(residue.residue_id)
+            geometry = structure.residue_geometry(index)
+            reaction_slots = (
+                self.michael.reaction_hydrogen_names()
+                if self.michael is not None
+                else ()
+            )
+            slots = tuple(
+                slot
+                for slot in retained_tetrahedral_hydrogens(
+                    semantics.component, geometry
+                )
+                if slot.name not in reaction_slots
+            )
+            if any(slot.position is None for slot in slots):
+                parents = dict(
+                    structure.topology.residue_hydrogen_anchor_by_name(
+                        constitution=structure.constitution, residue_index=index
+                    )
+                )
+                # A missing parent in the projection can also mean conflicting bonds.
+                incident = structure.topology.incident_bonds_by_atom()
+                for slot in slots:
+                    if slot.position is not None or slot.name in parents:
+                        continue
+                    h = structure.constitution.resolve_atom_index(
+                        AtomRef(residue.residue_id, slot.name)
+                    )
+                    if h is not None and not any(
+                        bond.relationship_type
+                        not in (
+                            BondRelationshipType.HYDROGEN_BOND,
+                            BondRelationshipType.METAL_COORDINATION,
+                        )
+                        for bond in incident.get(h, ())
+                    ):
+                        parents[slot.name] = slot.parent
+                slots = tuple(
+                    slot.with_supplied_hydrogen(residue, geometry, parents)
+                    for slot in slots
+                )
+        object.__setattr__(self, "tetrahedral_hydrogens", slots)
+
+    def unplaced_hydrogens(self) -> tuple[TetrahedralHydrogen, ...]:
+        """Return the template slots with neither a direction nor a supplied H."""
+        return tuple(s for s in self.tetrahedral_hydrogens if s.position is None)
+
+    def missing_direction_reason(self) -> str | None:
+        """Identify the C-H sites withheld on this occurrence."""
+        missing = [f"{s.parent}-{s.name}" for s in self.unplaced_hydrogens()]
+        if not missing:
+            return None
+        return (
+            "fixed heavy bonds do not establish a tetrahedral direction for "
+            + ", ".join(missing)
+        )
+
+    def opposite_reference_centers(self) -> tuple[str, ...]:
+        """Return named stereocenters opposite to the selected template geometry."""
+        return tuple(
+            s.parent for s in self.tetrahedral_hydrogens if s.opposite_reference
+        )
+
+    def _bind_context(
         self,
         structure: ProteinStructure,
         residue: ResidueSite,

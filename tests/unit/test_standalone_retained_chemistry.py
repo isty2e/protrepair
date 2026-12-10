@@ -17,11 +17,13 @@ from protrepair.chemistry import (
 from protrepair.chemistry.retained_non_polymer.registry import (
     build_bundled_retained_non_polymer_registry,
 )
+from protrepair.diagnostics.kinds import ValidationIssueKind
 from protrepair.io import read_structure_string, write_structure_string
 from protrepair.io.nonstandard_component_ingress import (
     read_nonstandard_component_registry,
 )
 from protrepair.sources.chemistry import RetainedNonPolymerChemistryOverride
+from protrepair.state import HydrogenCoverageState
 from protrepair.state.chemistry_observation import StructureChemistryObservation
 from protrepair.state.retained_non_polymer_chemistry import (
     RetainedNonPolymerChemistryEvidenceSource,
@@ -41,10 +43,10 @@ from protrepair.transformer.continuous.rdkit import (
 )
 from protrepair.transformer.continuous.settings import ContinuousRelaxationForceField
 from protrepair.transformer.local import LocalScopeSpec
+from protrepair.transformer.result import TransformationResult
 
 FIXTURES = Path(__file__).parents[1] / "fixtures"
 SOURCES = {"SAN": "1aj0", "CMP": "1hw5"}
-HYDROGEN_COUNTS = {"SAN": 8, "CMP": 12}
 
 
 def _source_text(component_id: str) -> str:
@@ -61,6 +63,47 @@ def _source_text(component_id: str) -> str:
 
 def _source(component_id: str) -> ProteinStructure:
     return read_structure_string(_source_text(component_id), FileFormat.PDB)
+
+
+def _cmp_with_supplied_h1(*, declare_bond: bool = True) -> ProteinStructure:
+    """Use the deposited heavy coordinates, supplying H1' explicitly on one face."""
+    source = _source("CMP")
+    lines = _source_text("CMP").splitlines()[:-1]
+    for serial, residue in enumerate(source.constitution.ligands, 9901):
+        rid = residue.residue_id
+        geometry = source.residue_geometry(source.constitution.residue_index(rid))
+        c, o, b = (geometry.position(n).to_array() for n in ("C1'", "O4'", "C2'"))
+        normal = np.cross(o - c, b - c)
+        x, y, z = c + 1.09 * normal / np.linalg.norm(normal)
+        parent = next(
+            line
+            for line in lines
+            if line[12:16].strip() == "C1'"
+            and line[21] == rid.chain_id
+            and int(line[22:26]) == rid.seq_num
+        )
+        lines.insert(
+            lines.index(parent) + 1,
+            f"HETATM{serial:5}  H1' {parent[17:30]}{x:8.3f}{y:8.3f}{z:8.3f}{parent[54:76]} H",
+        )
+        if declare_bond:
+            lines.append(f"CONECT{parent[6:11]}{serial:5}")
+    return read_structure_string("\n".join([*lines, "END", ""]), FileFormat.PDB)
+
+
+def _assert_deposited_site_issues(result: TransformationResult) -> None:
+    expected = {
+        r.residue_id
+        for r in result.structure.constitution.ligands
+        if r.component_id == "CMP"
+    }
+    assert len(result.issues) == len(expected)
+    assert {i.residue_id for i in result.issues} == expected
+    assert all(
+        i.kind is ValidationIssueKind.UNRESOLVED_RETAINED_HYDROGEN
+        and "C1'-H1'" in i.message
+        for i in result.issues
+    )
 
 
 def _assert_source_preserved(
@@ -106,14 +149,14 @@ def test_curated_records_match_frozen_primary_ccd(component_id):
 
 @pytest.mark.parametrize("component_id", ("SAN", "CMP"))
 @pytest.mark.parametrize("strict", (False, True))
-def test_actual_standalone_ligands_complete_graph_without_fallback(
+def test_actual_standalone_ligands_realize_supported_sites_without_fallback(
     component_id, strict
 ):
     source = _source(component_id)
     result = add_retained_non_polymer_hydrogens(
         source, allow_retained_non_polymer_rdkit_fallback=not strict
     )
-    assert not result.issues
+    _assert_deposited_site_issues(result)
     _assert_source_preserved(source, result.structure)
     facts = (
         StructureChemistryObservation(result.structure)
@@ -126,7 +169,18 @@ def test_actual_standalone_ligands_complete_graph_without_fallback(
         and fact.heavy_atom_topology_availability_state
         is TopologyAvailabilityState.PRESENT
         and fact.hydrogen_topology_availability_state
-        is TopologyAvailabilityState.PRESENT
+        is (
+            TopologyAvailabilityState.ABSENT
+            if component_id == "CMP"
+            else TopologyAvailabilityState.PRESENT
+        )
+        and fact.hydrogen_coverage_state
+        is (
+            HydrogenCoverageState.PARTIAL
+            if component_id == "CMP"
+            else HydrogenCoverageState.COMPLETE
+        )
+        and not fact.requires_hydrogen_completion(for_hydrogen_goal=True)
         for fact in facts
     )
     record = build_bundled_retained_non_polymer_registry().get(component_id)
@@ -134,11 +188,11 @@ def test_actual_standalone_ligands_complete_graph_without_fallback(
     expected = {
         frozenset((b.atom_name_1, b.atom_name_2)): (b.order, b.aromatic)
         for b in record.bonds
+        if component_id != "CMP" or "H1'" not in (b.atom_name_1, b.atom_name_2)
     }
     for residue in result.structure.constitution.ligands:
-        assert (
-            sum(a.is_hydrogen() for a in residue.atom_sites)
-            == HYDROGEN_COUNTS[component_id]
+        assert sum(a.is_hydrogen() for a in residue.atom_sites) == (
+            11 if component_id == "CMP" else 8
         )
         observed = {}
         for bond in result.structure.topology.bonds:
@@ -153,7 +207,8 @@ def test_actual_standalone_ligands_complete_graph_without_fallback(
                 )
         assert observed == expected
     repeated = add_retained_non_polymer_hydrogens(result.structure)
-    assert not repeated.issues and not repeated.repairs
+    _assert_deposited_site_issues(repeated)
+    assert not repeated.repairs
     assert repeated.structure.constitution == result.structure.constitution
     assert repeated.structure.geometry == result.structure.geometry
     assert repeated.structure.topology == result.structure.topology
@@ -163,10 +218,13 @@ def test_actual_standalone_ligands_complete_graph_without_fallback(
 @pytest.mark.parametrize(
     "family", (ContinuousRelaxationForceField.UFF, ContinuousRelaxationForceField.MMFF)
 )
-def test_actual_standalone_graph_binds_closed_shell_native_field(component_id, family):
-    source = _source(component_id)
+def test_complete_standalone_graph_binds_closed_shell_native_field(
+    component_id, family
+):
+    source = _cmp_with_supplied_h1() if component_id == "CMP" else _source(component_id)
     result = add_retained_non_polymer_hydrogens(source)
     assert not result.issues
+    _assert_source_preserved(source, result.structure)
     structure = result.structure
     refs = tuple(
         structure.constitution.atom_ref_at(i)
@@ -196,7 +254,7 @@ def test_actual_standalone_graph_binds_closed_shell_native_field(component_id, f
 
 def test_actual_cyclic_amp_stereo_uses_deposited_and_generated_coordinates():
     result = add_retained_non_polymer_hydrogens(_source("CMP"))
-    assert not result.issues
+    _assert_deposited_site_issues(result)
     record = build_bundled_retained_non_polymer_registry().get("CMP")
     assert record is not None
     ideal = {atom.atom_name: np.asarray(atom.ideal_position) for atom in record.atoms}
@@ -211,6 +269,9 @@ def test_actual_cyclic_amp_stereo_uses_deposited_and_generated_coordinates():
         }
         for atom in record.atoms:
             if atom.stereo_config is None:
+                continue
+            if atom.atom_name == "C1'":
+                assert "H1'" not in actual
                 continue
             neighbors = [
                 b.atom_name_2 if b.atom_name_1 == atom.atom_name else b.atom_name_1
@@ -227,13 +288,54 @@ def test_actual_cyclic_amp_stereo_uses_deposited_and_generated_coordinates():
             assert ideal_volume * actual_volume > 0
 
 
+def test_matching_name_supplies_an_unbonded_cyclic_amp_h():
+    source = _cmp_with_supplied_h1(declare_bond=False)
+    result = add_retained_non_polymer_hydrogens(source)
+    assert not result.issues
+    _assert_source_preserved(source, result.structure)
+    facts = (
+        StructureChemistryObservation(result.structure)
+        .whole_structure_facts()[1]
+        .retained_non_polymer_facts
+    )
+    assert all(
+        f.hydrogen_coverage_state is HydrogenCoverageState.COMPLETE
+        and f.hydrogen_topology_availability_state is TopologyAvailabilityState.PRESENT
+        for f in facts
+    )
+
+
+def test_named_cyclic_amp_h_cannot_override_two_declared_parents():
+    prepared = add_retained_non_polymer_hydrogens(_cmp_with_supplied_h1()).structure
+    lines = write_structure_string(prepared, FileFormat.PDB).splitlines()
+    serials = {
+        line[12:16].strip(): line[6:11]
+        for line in lines
+        if line.startswith("HETATM") and line[21:26] == "A 210"
+    }
+    lines.insert(-1, "CONECT" + serials["O4'"] + serials["H1'"])
+    source = read_structure_string("\n".join(lines) + "\n", FileFormat.PDB)
+    result = add_retained_non_polymer_hydrogens(source)
+    _assert_source_preserved(source, result.structure)
+    facts = (
+        StructureChemistryObservation(result.structure)
+        .whole_structure_facts()[1]
+        .retained_non_polymer_facts
+    )
+    for fact in facts:
+        if fact.residue_id == source.constitution.ligands[0].residue_id:
+            assert fact.hydrogen_coverage_state is HydrogenCoverageState.PARTIAL
+        else:
+            assert fact.hydrogen_coverage_state is HydrogenCoverageState.COMPLETE
+
+
 @pytest.mark.parametrize("component_id", ("SAN", "CMP"))
 @pytest.mark.parametrize("file_format", (FileFormat.PDB, FileFormat.MMCIF))
 def test_standalone_egress_preserves_realized_bonds_and_hydrogen_inventory(
     component_id, file_format
 ):
     result = add_retained_non_polymer_hydrogens(_source(component_id))
-    assert not result.issues
+    _assert_deposited_site_issues(result)
     text = write_structure_string(result.structure, file_format)
     recovered = read_structure_string(text, file_format)
     assert recovered.constitution == result.structure.constitution
@@ -250,7 +352,7 @@ def test_standalone_egress_preserves_realized_bonds_and_hydrogen_inventory(
     resolved = resolve_retained_non_polymer_topology(
         recovered, build_default_component_library()
     )
-    assert not resolved.issues
+    _assert_deposited_site_issues(resolved)
     _assert_source_preserved(recovered, resolved.structure)
     facts = (
         StructureChemistryObservation(resolved.structure)
@@ -259,18 +361,24 @@ def test_standalone_egress_preserves_realized_bonds_and_hydrogen_inventory(
     )
     assert all(
         f.heavy_atom_topology_availability_state is TopologyAvailabilityState.PRESENT
-        and f.hydrogen_topology_availability_state is TopologyAvailabilityState.PRESENT
+        and f.hydrogen_topology_availability_state
+        is (
+            TopologyAvailabilityState.ABSENT
+            if component_id == "CMP"
+            else TopologyAvailabilityState.PRESENT
+        )
         for f in facts
     )
     repeated = add_retained_non_polymer_hydrogens(resolved.structure)
-    assert not repeated.issues
+    _assert_deposited_site_issues(repeated)
+    assert not repeated.repairs
     _assert_source_preserved(recovered, repeated.structure)
 
 
 @pytest.mark.parametrize("component_id", ("SAN", "CMP"))
 def test_actual_standalone_no_conect_pdb_is_readable(component_id):
     result = add_retained_non_polymer_hydrogens(_source(component_id))
-    assert not result.issues
+    _assert_deposited_site_issues(result)
     text = write_structure_string(result.structure, FileFormat.PDB)
     block = (
         "\n".join(line for line in text.splitlines() if not line.startswith("CONECT"))
@@ -407,7 +515,7 @@ def test_standalone_conflict_is_local_in_mixed_batch():
     _assert_source_preserved(source, result.structure)
     for residue in result.structure.constitution.ligands:
         assert sum(a.is_hydrogen() for a in residue.atom_sites) == (
-            0 if residue.component_id == "SAN" else 12
+            0 if residue.component_id == "SAN" else 11
         )
 
 
@@ -516,7 +624,7 @@ def test_standalone_preparation_is_independent_of_source_atom_order(component_id
     source = read_structure_string(text, FileFormat.PDB)
     result = add_retained_non_polymer_hydrogens(source)
     reference = add_retained_non_polymer_hydrogens(_source(component_id))
-    assert not result.issues
+    _assert_deposited_site_issues(result)
     _assert_source_preserved(source, result.structure)
     assert result.structure.constitution == reference.structure.constitution
     for index, position in result.structure.geometry.iter_positions():

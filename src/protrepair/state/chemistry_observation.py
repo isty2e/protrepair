@@ -857,7 +857,10 @@ class StructureChemistryObservation:
             hydrogen_generation_supported=(
                 hydrogen_expectation_resolution.can_generate_hydrogens()
             ),
-            chemistry_failure=hydrogen_expectation_resolution.failure,
+            chemistry_failure=(
+                hydrogen_expectation_resolution.failure
+                or hydrogen_expectation_resolution.placement_failure
+            ),
             reference_hydrogens_verified=reference_inventory is not None,
             hydrogen_updates_pending=hydrogen_expectation_resolution.hydrogen_updates_pending,
         )

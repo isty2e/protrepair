@@ -97,6 +97,7 @@ class RetainedNonPolymerChemistryFailureKind(str, Enum):
 
     NO_ADMITTED_PREPARATION = "no_admitted_preparation"
     CONTEXT_UNRESOLVED = "context_unresolved"
+    HYDROGEN_DIRECTION_UNRESOLVED = "hydrogen_direction_unresolved"
     EVIDENCE_REJECTED = "evidence_rejected"
     AMBIGUOUS_CORRESPONDENCE = "ambiguous_correspondence"
     INCOMPATIBLE_CORRESPONDENCE = "incompatible_correspondence"
@@ -152,6 +153,8 @@ class RetainedNonPolymerChemistryResolution:
     rdkit_backend_version: str | None = None
     hydrogen_name_projection_candidate_count: int = 0
     hydrogen_name_projection_candidate_limit: int = 0
+    opposite_reference_centers: tuple[str, ...] = ()
+    placement_failure: RetainedNonPolymerChemistryFailure | None = None
 
     @property
     def failure_reason(self) -> str:
@@ -183,7 +186,9 @@ class RetainedNonPolymerChemistryResolution:
                 )
             if not present:
                 coverage = HydrogenCoverageState.NONE
-            elif present.issuperset(self.expected_hydrogen_atom_names):
+            elif self.placement_failure is None and present.issuperset(
+                self.expected_hydrogen_atom_names
+            ):
                 coverage = HydrogenCoverageState.COMPLETE
             else:
                 coverage = HydrogenCoverageState.PARTIAL
@@ -301,16 +306,16 @@ class RetainedNonPolymerChemistryResolution:
         )
 
     def can_generate_hydrogens(self) -> bool:
-        """Return whether the selected chemistry admits H generation.
+        """Return whether the selected chemistry admits whole-inventory generation.
 
         Returns
         -------
         bool
-            A resolved generation source exists. This does not promise that
-            native coordinate placement will succeed.
+            The generation source is resolved and no required direction is
+            withheld. Independent sites may still have pending updates.
         """
 
-        return self.source.is_resolved()
+        return self.source.is_resolved() and self.placement_failure is None
 
     def has_expected_heavy_scaffold(self, residue: ResidueSite) -> bool:
         """Check the selected product inventory instead of its isolated precursor.
@@ -990,18 +995,27 @@ def _resolve_retained_non_polymer_chemistry_source(
             heavy_elements = tuple(
                 elements_by_name[name] for name in expected_heavy_names
             )
-        expected_hydrogen_atom_names = _preferred_expected_hydrogen_atom_names(
-            expected_hydrogen_atom_names=(
-                _materializable_retained_non_polymer_template_hydrogen_atom_names(
-                    residue,
-                    template=template,
-                )
-            ),
-            present_hydrogen_atom_names=present_hydrogen_atom_names,
+        required_names = (
+            _materializable_retained_non_polymer_template_hydrogen_atom_names(
+                residue, template=template
+            )
         )
+        unplaced = binding.unplaced_hydrogens()
         return RetainedNonPolymerChemistryResolution(
             source=RetainedNonPolymerChemistryEvidenceSource.TEMPLATE,
-            expected_hydrogen_atom_names=expected_hydrogen_atom_names,
+            opposite_reference_centers=binding.opposite_reference_centers(),
+            placement_failure=RetainedNonPolymerChemistryFailure(
+                RetainedNonPolymerChemistryFailureKind.HYDROGEN_DIRECTION_UNRESOLVED,
+                reason,
+            )
+            if (reason := binding.missing_direction_reason())
+            else None,
+            hydrogen_updates_pending=bool(unplaced)
+            and len(present_hydrogen_atom_names) < len(required_names) - len(unplaced),
+            expected_hydrogen_atom_names=_preferred_expected_hydrogen_atom_names(
+                expected_hydrogen_atom_names=required_names,
+                present_hydrogen_atom_names=present_hydrogen_atom_names,
+            ),
             expected_heavy_atom_names=expected_heavy_names,
             heavy_atom_elements=heavy_elements,
             heavy_bond_definitions=template_heavy_bond_definitions_for_present_atoms(
@@ -1010,9 +1024,7 @@ def _resolve_retained_non_polymer_chemistry_source(
             ),
             hydrogen_bond_definitions=template_hydrogen_bond_definitions_for_names(
                 template,
-                hydrogen_atom_names=_materializable_retained_non_polymer_template_hydrogen_atom_names(
-                    residue, template=template
-                ),
+                hydrogen_atom_names=required_names,
             ),
             formal_charge_requirements=template.heavy_atom_charge_requirements(),
             external_bonds=binding.external_bonds,

@@ -248,7 +248,7 @@ REPRESENTATIVE_CASES: dict[str, RepresentativeCase] = {
             ),
             first_residue="ATOM:THR:A:6",
             last_residue="ATOM:HIS:A:460",
-            semantic_digest="45111353ff81e81441ecf85b3d5220a6cf92060c60467e1b3e4479143e1b0224",
+            semantic_digest="081fcdff10d3cc9996152dfda5343d1a0a30ff33c627f64030ea630edaa1366f",
         ),
         hydrogen_direct_summary=StructureSummary(
             chain_ids=("A",),
