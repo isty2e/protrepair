@@ -17,6 +17,7 @@ from protrepair.diagnostics.polymer_hydrogen import (
     unresolved_fixed_hydrogen_issue,
 )
 from protrepair.diagnostics.retained_hydrogen import (
+    RetainedTemplateHandednessIssue,
     retained_hydrogen_fallback_blocked_issue,
     unresolved_retained_hydrogen_issue,
 )
@@ -165,6 +166,9 @@ def project_hydrogen_issues(
         isinstance(outcome.requested_goal.scope, WholeStructureScope)
         for outcome in hydrogen_goals
     )
+    check_template_hands = retained_goal_requested and bool(
+        structure.constitution.ligands
+    )
     check_when_complete = set(assigned)
     if retained_goal_requested and not allow_retained_non_polymer_rdkit_fallback:
         # A complete H inventory can still need separately requested graph work.
@@ -235,7 +239,7 @@ def project_hydrogen_issues(
             refinement_residues.update(scope_spec.referenced_residue_ids())
         selected.update(refinement_residues)
     check_thiolates.update(thiolates.intersection(selected))
-    if not selected and not check_thiolates:
+    if not selected and not check_thiolates and not check_template_hands:
         return retained
 
     observation = (
@@ -253,6 +257,25 @@ def project_hydrogen_issues(
             observation.allow_retained_non_polymer_rdkit_fallback
         ),
     )
+    if check_template_hands:
+        resolutions = observation.hydrogen_expectation_model.retained_non_polymer_resolution_by_residue_id
+        retained = tuple(
+            issue
+            for issue in retained
+            if not isinstance(issue, RetainedTemplateHandednessIssue)
+        ) + tuple(
+            RetainedTemplateHandednessIssue.at_centers(
+                residue.residue_id,
+                residue.component_id,
+                resolution.opposite_reference_centers,
+            )
+            for residue in structure.constitution.ligands
+            if (resolution := resolutions.get(residue.residue_id)) is not None
+            and resolution.opposite_reference_centers
+        )
+        if not selected and not check_thiolates:
+            return retained
+
     preparation = (
         observation.hydrogen_expectation_model.polymer_preparation
         if preparation is None
