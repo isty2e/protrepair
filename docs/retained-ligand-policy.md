@@ -459,11 +459,12 @@ the acceptor oxygen still has zero hydroxyl H: either hand occupies the same
 oxygen valence. This alone cannot make the donor ready for refinement.
 
 Original leaving atoms, excess source H/D/T, incompatible charges or
-contradictory geometry are not removed or moved to make a link fit. Only neutral,
-non-source H on a newly occupied hydroxyl can be removed. If an ASN link cannot
-be interpreted, its ND2 H inventory stays unresolved; independently known CA/CB
-hydrogens can still be added. Readiness remains partial rather than treating
-that known subset as complete.
+contradictory geometry are not removed or moved to make a link fit.
+On a newly occupied hydroxyl, only neutral, non-source protium can be removed.
+D and T are preserved even if the caller added them after reading the structure.
+If an ASN link cannot be interpreted, its ND2 H inventory stays unresolved;
+independently known CA/CB hydrogens can still be added. Readiness remains
+partial rather than treating that known subset as complete.
 
 This is not general carbohydrate reconstruction. Missing heavy atoms, absent
 or untyped links, furanose/ketose donors, ambiguous rings and other acceptor

@@ -27,8 +27,8 @@ from protrepair.chemistry.retained_non_polymer.covalent_context import (
 )
 from protrepair.chemistry.retained_non_polymer.glycosidic_links import GlycosidicLinks
 from protrepair.geometry.placement_vector import (
+    PLACEMENT_VECTOR_NORM_EPSILON,
     PlacementVector,
-    normalized_vector_or_none,
 )
 from protrepair.structure.aggregate import ProteinStructure
 from protrepair.structure.constitution import ResidueRole, ResidueSite
@@ -83,6 +83,7 @@ class GlycosidicTemplateBinding:
     template: ResidueTemplate
     external_bonds: tuple[tuple[AtomRef, AtomRef], ...]
     amide_partner: AtomRef | None
+    hydrogen_inventory_complete: bool | None
     _structure: ProteinStructure = field(repr=False)
     _residue_id: ResidueId
     _pyranose: PyranoseScaffold | None = field(repr=False)
@@ -101,6 +102,7 @@ class GlycosidicTemplateBinding:
         object.__setattr__(self, "template", template)
         object.__setattr__(self, "external_bonds", ())
         object.__setattr__(self, "amide_partner", None)
+        object.__setattr__(self, "hydrogen_inventory_complete", None)
         object.__setattr__(self, "_structure", structure)
         object.__setattr__(self, "_residue_id", residue.residue_id)
         object.__setattr__(self, "_pyranose", None)
@@ -515,28 +517,46 @@ class GlycosidicTemplateBinding:
         isolated: ResidueTemplate,
         projected: ResidueTemplate,
     ) -> None:
-        current_anchors = PolymerMicrostateSite(
+        residue_index = self._structure.constitution.residue_index(residue.residue_id)
+        named_anchors = PolymerMicrostateSite(
             isolated, PolymerChemicalSite.SIDECHAIN
         ).named_hydrogen_parents(residue)
-        current_anchors.update(
-            self._structure.topology.residue_hydrogen_anchor_by_name(
-                constitution=self._structure.constitution,
-                residue_index=self._structure.constitution.residue_index(
-                    residue.residue_id
-                ),
-            )
+        bonded_anchors = self._structure.topology.residue_hydrogen_anchor_by_name(
+            constitution=self._structure.constitution,
+            residue_index=residue_index,
         )
+        incident = self._structure.topology.incident_bonds_by_atom()
+        current_parents: Counter[str | None] = Counter()
         for atom in residue.atom_sites:
-            if not atom.is_hydrogen() or (
-                residue.component_id == "ASN"
-                and current_anchors.get(atom.name) != "ND2"
-            ):
+            if not atom.is_hydrogen():
                 continue
-            index = self._structure.constitution.atom_index(
-                AtomRef(residue.residue_id, atom.name)
+            parent = bonded_anchors.get(atom.name, named_anchors.get(atom.name))
+            if residue.component_id == "ASN" and parent != "ND2":
+                continue
+            index = self._structure.constitution.atom_index_in_residue(
+                residue_index, atom.name
             )
             if self._structure.topology.formal_charge(index) not in (None, 0):
                 raise ValueError("current glycosidic H carries a formal charge")
+            # A name can supply a missing parent, but cannot override conflicting bonds.
+            if atom.name not in bonded_anchors and any(
+                bond.relationship_type not in _NONCOVALENT
+                for bond in incident.get(index, ())
+            ):
+                parent = None
+            current_parents[parent] += 1
+
+        expected = Counter(
+            projected.template_hydrogen_anchor_by_name(
+                projected.expected_hydrogen_atom_names()
+            ).values()
+        )
+        if residue.component_id != "ASN":
+            object.__setattr__(
+                self,
+                "hydrogen_inventory_complete",
+                not self._removable_hydrogens and current_parents == expected,
+            )
 
         observation = self._structure.provenance.ingress.observation
         if observation is None:
@@ -544,11 +564,10 @@ class GlycosidicTemplateBinding:
         original = observation.constitution.residue_or_ligand(residue.residue_id)
         if original is None:
             return
-        anchors = dict(
-            isolated.template_hydrogen_anchor_by_name(
-                isolated.expected_hydrogen_atom_names()
-            )
+        isolated_parents = isolated.template_hydrogen_anchor_by_name(
+            isolated.expected_hydrogen_atom_names()
         )
+        anchors = dict(isolated_parents)
         if residue.component_id == "ASN":
             anchors.update(
                 PolymerMicrostateSite(
@@ -563,16 +582,15 @@ class GlycosidicTemplateBinding:
                 ),
             )
         )
-        expected = Counter(
-            projected.template_hydrogen_anchor_by_name(
-                projected.expected_hydrogen_atom_names()
-            ).values()
-        )
         observed: Counter[str] = Counter()
         for atom in original.atom_sites:
             if not atom.is_hydrogen():
                 continue
             parent = anchors.get(atom.name)
+            if parent is None:
+                parent = isolated_parents.get(
+                    PolymerMicrostateSite.hydrogen_slot_name(atom)
+                )
             if parent is None:
                 raise ValueError(
                     "original glycosidic H has no supported parent identity"
@@ -629,7 +647,7 @@ class GlycosidicTemplateBinding:
                     raise ValueError(
                         "pyranose stereo neighbor has no ideal coordinates"
                     )
-                ideal.append(np.asarray(neighbor.ideal_position) - atom.ideal_position)
+                ideal.append(np.asarray(neighbor.ideal_position))
                 ref = (
                     donor
                     if atom.atom_name == roles.anomeric_carbon
@@ -640,10 +658,10 @@ class GlycosidicTemplateBinding:
                 position = structure.geometry.position(
                     structure.constitution.atom_index(ref)
                 ).to_array()
-                actual.append(position - center)
-            if len(heavy_names) == 4:
-                ideal = [vector - ideal[-1] for vector in ideal[:3]]
-                actual = [vector - actual[-1] for vector in actual[:3]]
+                actual.append(position)
+            if len(heavy_names) == 3:
+                ideal.append(np.asarray(atom.ideal_position))
+                actual.append(center)
             self._require_matching_orientation(ideal, actual, atom.atom_name)
             if geometry is None or hydrogen_anchor_by_name is None:
                 continue
@@ -665,11 +683,9 @@ class GlycosidicTemplateBinding:
                 or ideal_h_atoms[0].ideal_position is None
             ):
                 raise ValueError("unsupported pyranose stereocenter H inventory")
-            h = geometry.position(h_names[0]).to_array() - center
-            ideal_h = np.asarray(ideal_h_atoms[0].ideal_position) - atom.ideal_position
             self._require_matching_orientation(
-                [vector - ideal_h for vector in ideal],
-                [vector - h for vector in actual],
+                [*ideal[:3], np.asarray(ideal_h_atoms[0].ideal_position)],
+                [*actual[:3], geometry.position(h_names[0]).to_array()],
                 atom.atom_name,
             )
 
@@ -678,17 +694,22 @@ class GlycosidicTemplateBinding:
         ideal: list[PlacementVector], actual: list[PlacementVector], center_name: str
     ) -> None:
         volumes = []
-        for vectors in (ideal, actual):
-            units = []
-            for vector in vectors:
-                unit = normalized_vector_or_none(vector)
-                if unit is None:
-                    raise ValueError("degenerate pyranose stereo geometry")
-                units.append(unit)
+        for points in (ideal, actual):
+            vertices = np.asarray(points)
+            vectors = vertices[:3] - vertices[3]
+            lengths = np.linalg.norm(vectors, axis=1)
+            shortest = float(lengths.min())
+            if (
+                not np.isfinite(lengths).all()
+                or shortest <= PLACEMENT_VECTOR_NORM_EPSILON
+            ):
+                raise ValueError("degenerate pyranose stereo geometry")
+            units = vectors / lengths[:, None]
             volume = float(np.dot(units[0], np.cross(units[1], units[2])))
-            # Roundoff in a scalar triple product of unit vectors can give
-            # exactly coplanar neighbors either sign.
-            if not isfinite(volume) or abs(volume) <= 16 * np.finfo(float).eps:
+            # Subtraction inherits the precision of the stored coordinates; normalizing
+            # short bonds amplifies that uncertainty in the dimensionless volume.
+            scale = max(1.0, float(np.abs(vertices).max()) / shortest)
+            if not isfinite(volume) or abs(volume) <= 16 * np.finfo(float).eps * scale:
                 raise ValueError("degenerate pyranose stereo geometry")
             volumes.append(volume)
         if (volumes[0] > 0) != (volumes[1] > 0):

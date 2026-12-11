@@ -156,6 +156,7 @@ class RetainedNonPolymerChemistryResolution:
     hydrogen_name_projection_candidate_limit: int = 0
     opposite_reference_centers: tuple[str, ...] = ()
     placement_failure: RetainedNonPolymerChemistryFailure | None = None
+    hydrogen_inventory_complete: bool | None = None
 
     @property
     def failure_reason(self) -> str:
@@ -181,14 +182,21 @@ class RetainedNonPolymerChemistryResolution:
         present = {atom.name for atom in residue.atom_sites if atom.is_hydrogen()}
         if self.source.is_resolved():
             if not self.expected_hydrogen_atom_names:
+                if self.hydrogen_inventory_complete is False:
+                    return (
+                        HydrogenApplicabilityState.APPLICABLE,
+                        HydrogenCoverageState.PARTIAL,
+                    )
                 return (
                     HydrogenApplicabilityState.NOT_APPLICABLE,
                     HydrogenCoverageState.COMPLETE,
                 )
             if not present:
                 coverage = HydrogenCoverageState.NONE
-            elif self.placement_failure is None and present.issuperset(
-                self.expected_hydrogen_atom_names
+            elif (
+                self.placement_failure is None
+                and self.hydrogen_inventory_complete is not False
+                and present.issuperset(self.expected_hydrogen_atom_names)
             ):
                 coverage = HydrogenCoverageState.COMPLETE
             else:
@@ -558,6 +566,7 @@ class RetainedNonPolymerChemistryResolution:
                 or self.formal_charge_requirements
                 or self.external_bonds
                 or self.context_bonds
+                or self.hydrogen_inventory_complete is not None
             )
         ):
             raise ValueError(
@@ -580,6 +589,7 @@ class RetainedNonPolymerChemistryResolution:
             or self.external_bonds
             or self.context_bonds
             or self.coordination_bonds
+            or self.hydrogen_inventory_complete is not None
         ):
             raise ValueError(
                 "unresolved retained non-polymer chemistry must not carry "
@@ -1028,6 +1038,7 @@ def _resolve_retained_non_polymer_chemistry_source(
                 residue, template=template
             )
         )
+        inventory_complete = binding.glycosidic.hydrogen_inventory_complete
         unplaced = binding.unplaced_hydrogens()
         return RetainedNonPolymerChemistryResolution(
             source=RetainedNonPolymerChemistryEvidenceSource.TEMPLATE,
@@ -1038,12 +1049,23 @@ def _resolve_retained_non_polymer_chemistry_source(
             )
             if (reason := binding.missing_direction_reason())
             else None,
-            hydrogen_updates_pending=bool(unplaced)
-            and len(present_hydrogen_atom_names) < len(required_names) - len(unplaced),
+            hydrogen_updates_pending=bool(
+                binding.glycosidic.excess_generated_hydrogen_names()
+            )
+            or (
+                bool(unplaced)
+                and len(present_hydrogen_atom_names)
+                < len(required_names) - len(unplaced)
+            ),
             expected_hydrogen_atom_names=_preferred_expected_hydrogen_atom_names(
                 expected_hydrogen_atom_names=required_names,
-                present_hydrogen_atom_names=present_hydrogen_atom_names,
+                present_hydrogen_atom_names=(
+                    present_hydrogen_atom_names
+                    if inventory_complete is not False
+                    else ()
+                ),
             ),
+            hydrogen_inventory_complete=inventory_complete,
             expected_heavy_atom_names=expected_heavy_names,
             heavy_atom_elements=heavy_elements,
             heavy_bond_definitions=template_heavy_bond_definitions_for_present_atoms(

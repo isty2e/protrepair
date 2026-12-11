@@ -267,17 +267,7 @@ class GlycosidicLinks:
         observation = self._structure.provenance.ingress.observation
         if observation is None:
             return frozenset()
-        return observation.unresolved_polymer_endpoints | frozenset(
-            kept.atom_ref
-            for link in observation.unresolved_non_polymer_links
-            if link.source_metadata.reported_relationship_type not in _NONCOVALENT
-            and (
-                kept := link.lone_retained_endpoint(
-                    observation.constitution, observation.geometry
-                )
-            )
-            is not None
-        )
+        return observation.unrepresented_attachment_endpoints()
 
     def _endpoint(
         self,
@@ -291,16 +281,20 @@ class GlycosidicLinks:
     ) -> tuple[str, ...]:
         s = self._structure
         observation = s.provenance.local_chemistry_observation(ref.residue_id)
+        site = s.constitution.residue_site_at(
+            s.constitution.residue_index(ref.residue_id)
+        )
+        original_site = (
+            None
+            if observation is None
+            else observation.constitution.residue_or_ligand(ref.residue_id)
+        )
         if observation is not None:
             if ref in self._unrepresented:
                 raise ValueError("another source partner is unrepresented")
-            original_site = observation.constitution.residue_or_ligand(ref.residue_id)
             if (
                 original_site is not None
-                and original_site.component_id
-                != s.constitution.residue_site_at(
-                    s.constitution.residue_index(ref.residue_id)
-                ).component_id
+                and original_site.component_id != site.component_id
             ):
                 raise ValueError(
                     "original glycosidic endpoint has a different component"
@@ -336,11 +330,10 @@ class GlycosidicLinks:
             return ()
         if (
             max_h
-            or observation is None
-            or observation.constitution.resolve_atom_index(ref) is None
+            or original_site is None
+            or not original_site.has_atom_site(ref.atom_name)
             or any(
-                observation.constitution.resolve_atom_index(AtomRef(ref.residue_id, h))
-                is not None
+                original_site.has_atom_site(h) or site.atom_site(h).element != "H"
                 for h in current_h
             )
         ):
@@ -425,13 +418,28 @@ def _endpoint_hydrogens(
             not in (BondRelationshipType.COVALENT, BondRelationshipType.UNKNOWN)
         ):
             raise ValueError("incompatible local glycosidic bond")
-    for h in hydrogens:
+    bonded_parents: Mapping[str, str] | None = None
+    attached = []
+    for h in sorted(hydrogens):
         h_index = constitution.atom_index(AtomRef(ref.residue_id, h))
-        if topology.formal_charge(h_index) not in (None, 0) or any(
+        other_attachment = any(
             b.relationship_type not in _NONCOVALENT and not b.involves(index)
             for b in incident.get(h_index, ())
-        ):
+        )
+        if other_attachment:
+            # A name can suggest this endpoint even when a unique bond selects another.
+            if bonded_parents is None:
+                bonded_parents = topology.residue_hydrogen_anchor_by_name(
+                    constitution=constitution,
+                    residue_index=constitution.residue_index(ref.residue_id),
+                )
+            if (
+                parent := bonded_parents.get(h)
+            ) is not None and parent != ref.atom_name:
+                continue
+        if other_attachment or topology.formal_charge(h_index) not in (None, 0):
             raise ValueError(
                 "glycosidic endpoint H has a conflicting charge or attachment"
             )
-    return tuple(sorted(hydrogens))
+        attached.append(h)
+    return tuple(attached)

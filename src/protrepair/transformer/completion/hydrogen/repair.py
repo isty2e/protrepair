@@ -154,6 +154,11 @@ def add_hydrogens(
         staged_result,
         local_refinement=local_refinement,
         component_library=library,
+        retained_non_polymer_chemistry_evidence=(
+            tuple(preparation.retained_selections.values())
+            if preparation is not None
+            else ()
+        ),
     )
     return _apply_hydrogen_cleanup_stage(
         refinement_result,

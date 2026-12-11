@@ -3,12 +3,40 @@
 import re
 from collections import Counter
 from collections.abc import Callable
-from dataclasses import dataclass, replace
-from pathlib import Path
+from dataclasses import replace
 
 import numpy as np
 import pytest
-from numpy.typing import NDArray
+from tests.support.glycosidic_links import (
+    ASN,
+    COMPLETE_HYDROGENS,
+    FIXTURES,
+    ROOT,
+    ROOT_HYDROGENS,
+    SER,
+    THR,
+    TIP,
+    TIP_HYDROGENS,
+    TYR,
+    UNRESOLVED_HYDROGEN,
+    Deposit,
+    Site,
+)
+from tests.support.glycosidic_links import (
+    bond as _bond,
+)
+from tests.support.glycosidic_links import (
+    deposited_glycan as _deposit,
+)
+from tests.support.glycosidic_links import (
+    hydrogens_by_parent as _hydrogens,
+)
+from tests.support.glycosidic_links import (
+    prepare_glycan as _prepare,
+)
+from tests.support.glycosidic_links import (
+    with_bonds as _with_bonds,
+)
 from tests.support.request_builders import (
     c_terminal_oxt_requested_goals,
     whole_structure_requested_goals,
@@ -22,6 +50,12 @@ from protrepair.chemistry import (
     build_default_component_library,
 )
 from protrepair.chemistry.component.idealized import IdealizedComponent
+from protrepair.chemistry.microstate.context import PolymerMicrostateContext
+from protrepair.chemistry.microstate.preparation import AminoAcidPreparation
+from protrepair.chemistry.retained_non_polymer.evidence import (
+    CorrespondenceFailure,
+    RefusedSmiles,
+)
 from protrepair.diagnostics.kinds import ValidationIssueKind
 from protrepair.io import (
     read_retained_component_definitions,
@@ -29,6 +63,7 @@ from protrepair.io import (
     write_structure_string,
 )
 from protrepair.io.rdkit import to_rdkit_molecule
+from protrepair.scope import ResidueSetScope
 from protrepair.sources.chemistry import RetainedChemistryOverride, SmilesAssignment
 from protrepair.state import HydrogenCoverageState
 from protrepair.structure import AtomRef, ProteinStructure, ResidueId
@@ -36,13 +71,14 @@ from protrepair.structure.provenance import FileFormat
 from protrepair.structure.topology import (
     BondProvenance,
     BondRelationshipType,
-    StructureTopology,
     TopologyBond,
 )
+from protrepair.transformer.base import ProjectedDomainState
 from protrepair.transformer.completion.hydrogen import (
     cleanup_residual_hydrogen_clashes,
 )
 from protrepair.transformer.completion.hydrogen.core import materialize_hydrogens_core
+from protrepair.transformer.completion.hydrogen.repair import add_hydrogens
 from protrepair.transformer.completion.hydrogen.topology import (
     resolve_fixed_hydrogen_topology,
 )
@@ -54,238 +90,28 @@ from protrepair.transformer.continuous.binding import (
     RecommendedContinuousRelaxationBinding,
 )
 from protrepair.transformer.local import LocalScopeSpec
+from protrepair.transformer.refinement.directive import RepairLocalRefinementDirective
 from protrepair.transformer.refinement.spec import RepairRefinementSpec
 from protrepair.transformer.result import TransformationResult
 from protrepair.workflow.actions.context import TransformerExecutionContext
+from protrepair.workflow.actions.hydrogen_completion import (
+    HydrogenCompletionTransformer,
+)
+from protrepair.workflow.actions.hydrogen_topology import (
+    PolymerHydrogenTopologyResolutionTransformer,
+)
 from protrepair.workflow.contracts import LigandPolicy, StructureIngressOptions
 from protrepair.workflow.contracts.request import WorkflowTransformRequests
 from protrepair.workflow.contracts.result import ProcessResult
 
-FIXTURES = Path(__file__).resolve().parents[1] / "fixtures"
-DEPOSIT_2Z62 = FIXTURES / "corpus/pdb2z62.ent"
 DEPOSIT_4XLW = FIXTURES / "pdb/linked_o_glycan_4xlw.pdb"
 NAG_DICTIONARY = FIXTURES / "chemistry/retained/NAG.cif"
-COMPLETE_HYDROGENS = whole_structure_requested_goals(
-    HydrogenCoverageState.COMPLETE, include_default_heavy_completion=False
-)
-UNRESOLVED_HYDROGEN = frozenset(
-    (
-        ValidationIssueKind.UNRESOLVED_POLYMER_HYDROGEN,
-        ValidationIssueKind.UNRESOLVED_RETAINED_HYDROGEN,
-    )
-)
-
-# The deposit joins chain D through Asn 205: ND2 - NAG 1 C1, then O4 - NAG 2 C1.
-ROOT = ResidueId("D", 1)
-TIP = ResidueId("D", 2)
-TIP_HYDROGENS = Counter(
-    C1=1, C2=1, C3=1, C4=1, C5=1, C6=2, C8=3, N2=1, O3=1, O4=1, O6=1
-)
-ROOT_HYDROGENS = TIP_HYDROGENS - Counter(O4=1)
-
-Vector = NDArray[np.float64]
-
-
-@dataclass(frozen=True)
-class Site:
-    """A deposited attachment residue and where its glycan copy is placed."""
-
-    residue_id: ResidueId
-    reference: str
-    carbon: str
-    anchor: str
-    dihedral: float
-    hydrogens: Counter[str]
-
-    @property
-    def ref(self) -> AtomRef:
-        """Return the atom bonded to the first sugar."""
-        return AtomRef(self.residue_id, self.anchor)
-
-
-SER = Site(
-    ResidueId("A", 207), "CA", "CB", "OG", 180.0, Counter({"N": 1, "CA": 1, "CB": 2})
-)
-THR = Site(
-    ResidueId("A", 110),
-    "CA",
-    "CB",
-    "OG1",
-    120.0,
-    Counter({"N": 1, "CA": 1, "CB": 1, "CG2": 3}),
-)
-TYR = Site(
-    ResidueId("A", 170),
-    "CE1",
-    "CZ",
-    "OH",
-    90.0,
-    Counter({"N": 1, "CA": 1, "CB": 2, "CD1": 1, "CD2": 1, "CE1": 1, "CE2": 1}),
-)
-ASN = Site(
-    ResidueId("A", 205), "OD1", "CG", "ND2", 0.0, Counter(N=1, CA=1, CB=2, ND2=1)
-)
-
-
-@dataclass
-class Deposit:
-    """Editable ATOM, HETATM and LINK records for one small input."""
-
-    atoms: dict[AtomRef, str]
-    links: list[str]
-
-    def position(self, ref: AtomRef) -> Vector:
-        """Return deposited coordinates."""
-        line = self.atoms[ref]
-        return np.array([float(line[i : i + 8]) for i in (30, 38, 46)])
-
-    def move(self, ref: AtomRef, position: Vector) -> None:
-        """Replace only the coordinates of an atom."""
-        line = self.atoms[ref]
-        xyz = "".join(f"{value:8.3f}" for value in position)
-        self.atoms[ref] = line[:30] + xyz + line[54:]
-
-    def add(self, ref: AtomRef, element: str, *, beside: str) -> None:
-        """Add an atom one bond length above an existing atom of its residue."""
-        parent = AtomRef(ref.residue_id, beside)
-        line = self.atoms[parent]
-        self.atoms[ref] = (
-            f"{line[:12]} {ref.atom_name:<3}{line[16:76]}{element:>2}{line[78:]}"
-        )
-        length = 0.96 if element in {"H", "D", "T"} else 1.4
-        self.move(ref, self.position(parent) + np.array([0.0, 0.0, length]))
-
-    def link(self, first: AtomRef, second: AtomRef) -> None:
-        """Declare a connection, including to an atom absent from the input."""
-        ends = []
-        for ref in (first, second):
-            component = self.atoms[ref][17:20] if ref in self.atoms else "NAG"
-            rid = ref.residue_id
-            ends.append(
-                f" {ref.atom_name:<3} {component} {rid.chain_id}{rid.seq_num:4d}"
-            )
-        self.links.append(
-            f"LINK        {ends[0]}{'':16}{ends[1]}     1555   1555  1.45"
-        )
-
-    def text(self) -> str:
-        """Return the records with every residue's atoms kept together."""
-        residues = sorted(
-            {ref.residue_id for ref in self.atoms},
-            key=lambda residue_id: (residue_id.chain_id, residue_id.seq_num),
-        )
-        lines = [
-            line
-            for residue_id in residues
-            for ref, line in self.atoms.items()
-            if ref.residue_id == residue_id
-        ]
-        return "\n".join([*self.links, *lines, "END"]) + "\n"
-
-    def read(self) -> ProteinStructure:
-        """Read the records through ordinary file ingress."""
-        return read_structure_string(self.text(), FileFormat.PDB)
-
-
-def _basis(axis: Vector, toward: Vector) -> Vector:
-    x = axis / np.linalg.norm(axis)
-    y = toward - np.dot(toward, x) * x
-    y /= np.linalg.norm(y)
-    return np.stack([x, y, np.cross(x, y)])
-
-
-def _deposit(site: Site) -> Deposit:
-    """Move the deposited Asn 205 glycan, unchanged, onto another residue."""
-    deposit = Deposit({}, [])
-    window = range(site.residue_id.seq_num - 1, site.residue_id.seq_num + 2)
-    asn: dict[str, Vector] = {}
-    for line in DEPOSIT_2Z62.read_text().splitlines():
-        if line[:6] not in {"ATOM  ", "HETATM"}:
-            continue
-        residue_id = ResidueId(line[21], int(line[22:26]))
-        ref = AtomRef(residue_id, line[12:16].strip())
-        if residue_id == ASN.residue_id:
-            asn[ref.atom_name] = np.array(
-                [float(line[i : i + 8]) for i in (30, 38, 46)]
-            )
-        if residue_id in (ROOT, TIP) or (
-            residue_id.chain_id == "A" and residue_id.seq_num in window
-        ):
-            deposit.atoms[ref] = line
-
-    if site is not ASN:
-        carbon = deposit.position(AtomRef(site.residue_id, site.carbon))
-        oxygen = deposit.position(site.ref)
-        reference = deposit.position(AtomRef(site.residue_id, site.reference))
-        anomer = deposit.position(AtomRef(ROOT, "C1"))
-        before = _basis(asn["ND2"] - asn["CG"], anomer - asn["ND2"])
-        after = _basis(oxygen - carbon, reference - carbon)
-        angle = np.deg2rad(site.dihedral)
-        turned = np.cos(angle) * after[1] + np.sin(angle) * after[2]
-        rotation = _basis(after[0], turned).T @ before
-        for ref in deposit.atoms:
-            if ref.residue_id in (ROOT, TIP):
-                deposit.move(
-                    ref, rotation @ (deposit.position(ref) - asn["ND2"]) + oxygen
-                )
-
-    deposit.link(site.ref, AtomRef(ROOT, "C1"))
-    deposit.link(AtomRef(ROOT, "O4"), AtomRef(TIP, "C1"))
-    return deposit
-
-
-def _prepare(
-    source: ProteinStructure, *overrides: RetainedChemistryOverride
-) -> ProcessResult:
-    return process_structure(
-        source,
-        ingress=StructureIngressOptions(
-            ligand_policy=LigandPolicy.KEEP,
-            retained_non_polymer_chemistry_overrides=overrides,
-        ),
-        requested_goals=COMPLETE_HYDROGENS,
-    )
-
-
-def _hydrogens(structure: ProteinStructure, residue_id: ResidueId) -> Counter[str]:
-    """Count written hydrogens by their bonded parent."""
-    return Counter(
-        structure.topology.residue_hydrogen_anchor_by_name(
-            constitution=structure.constitution,
-            residue_index=structure.constitution.residue_index(residue_id),
-        ).values()
-    )
 
 
 def _unresolved(result: TransformationResult) -> set[ResidueId | None]:
     return {
         issue.residue_id for issue in result.issues if issue.kind in UNRESOLVED_HYDROGEN
     }
-
-
-def _bond(
-    structure: ProteinStructure, first: AtomRef, second: AtomRef
-) -> TopologyBond | None:
-    return structure.topology.bond_between(
-        structure.constitution.atom_index(first),
-        structure.constitution.atom_index(second),
-    )
-
-
-def _with_bonds(
-    source: ProteinStructure, bonds: tuple[TopologyBond, ...]
-) -> ProteinStructure:
-    return ProteinStructure.from_payload(
-        constitution=source.constitution,
-        geometry=source.geometry,
-        topology=StructureTopology(
-            constitution=source.constitution,
-            atom_topologies=source.topology.atom_topologies,
-            bonds=bonds,
-        ),
-        polymer_blueprint=source.polymer_blueprint,
-        provenance=source.provenance,
-    )
 
 
 def _edit_link(
@@ -419,6 +245,43 @@ def test_unresolved_link_is_not_passed_to_local_refinement() -> None:
     assert SER.residue_id in _unresolved(result)
 
 
+@pytest.mark.parametrize("site", (ASN, SER), ids=("asn", "ser"))
+@pytest.mark.parametrize("refused", (False, True), ids=("isolated", "refused"))
+def test_direct_refinement_keeps_the_current_sugar_selection(
+    site: Site, refused: bool
+) -> None:
+    source = _deposit(site).read()
+    library = build_default_component_library()
+    selection = (
+        RefusedSmiles(ROOT, CorrespondenceFailure.INCOMPATIBLE, "not NAG", None)
+        if refused
+        else read_retained_component_definitions(NAG_DICTIONARY)["NAG"].for_residue(
+            ROOT
+        )
+    )
+    preparation = AminoAcidPreparation(
+        PolymerMicrostateContext(source), library, retained_selections={ROOT: selection}
+    )
+    directive = RepairLocalRefinementDirective.from_residue_ids(
+        (site.residue_id,), binding=RecommendedContinuousRelaxationBinding()
+    )
+    result = add_hydrogens(
+        source,
+        library,
+        prepare_heavy_atoms=False,
+        target_residue_ids=frozenset((site.residue_id,)),
+        local_refinement=directive,
+        preparation=preparation,
+    )
+
+    assert not _hydrogens(result.structure, ROOT)
+    bond = _bond(result.structure, site.ref, AtomRef(ROOT, "C1"))
+    assert bond is not None and bond.order is None
+    assert any(
+        issue.kind is ValidationIssueKind.REFINEMENT_REJECTED for issue in result.issues
+    )
+
+
 def test_either_residue_can_be_prepared_first() -> None:
     source = _deposit(SER).read()
     library = build_default_component_library()
@@ -476,6 +339,29 @@ def test_wrong_hand_withholds_only_its_own_sugar(
     )
 
 
+@pytest.mark.parametrize("offset", (0, 24, 500))
+def test_translating_a_planar_anomer_cannot_establish_its_hand(offset: int) -> None:
+    deposit = _deposit(SER)
+    center, carbon, oxygen = (
+        deposit.position(AtomRef(ROOT, name)) for name in ("C1", "C2", "O5")
+    )
+    # In the deposited millangstrom coordinates the four points are exactly coplanar.
+    displacement = 3 * center - carbon - oxygen - deposit.position(SER.ref)
+    for ref in deposit.atoms:
+        position = deposit.position(ref) + offset
+        if ref.residue_id.chain_id == SER.residue_id.chain_id:
+            position += displacement
+        deposit.move(ref, position)
+
+    source = deposit.read()
+    result = _prepare(source)
+    _assert_outcome(source, result, SER, {ROOT})
+    assert any(
+        issue.residue_id == ROOT and "degenerate" in issue.message
+        for issue in result.issues
+    )
+
+
 @pytest.mark.parametrize("site", (SER, THR, ASN), ids=("ser", "thr", "asn"))
 @pytest.mark.parametrize("donor", (ROOT, TIP), ids=("root", "tip"))
 @pytest.mark.parametrize("selection", ("leaving oxygen", "dictionary", "refused"))
@@ -515,36 +401,43 @@ def test_changing_the_selection_revokes_and_restores_the_link() -> None:
     assert restored.requested_goals_fully_satisfied() and not restored.repairs
 
 
-def test_a_borrowed_preparation_does_not_keep_a_withdrawn_selection() -> None:
-    source = _deposit(SER).read()
+@pytest.mark.parametrize("seed_refused", (True, False), ids=("stale", "missing"))
+@pytest.mark.parametrize(
+    "action_type",
+    (HydrogenCompletionTransformer, PolymerHydrogenTopologyResolutionTransformer),
+)
+def test_hydrogen_actions_follow_the_current_selection_not_a_borrowed_one(
+    action_type: type[HydrogenCompletionTransformer]
+    | type[PolymerHydrogenTopologyResolutionTransformer],
+    seed_refused: bool,
+) -> None:
+    source = _with_generated_hydroxyl_hydrogen(_deposit(SER))
     library = build_default_component_library()
-    isolated = read_retained_component_definitions(NAG_DICTIONARY)["NAG"].for_residue(
-        ROOT
+    refused = RefusedSmiles(ROOT, CorrespondenceFailure.INCOMPATIBLE, "not NAG", None)
+    seed = AminoAcidPreparation(
+        PolymerMicrostateContext(source),
+        library,
+        retained_selections={ROOT: refused} if seed_refused else {},
     )
     context = TransformerExecutionContext(
         library,
         source,
         OrphanFragmentPolicy.PRESERVE,
-        retained_non_polymer_chemistry_evidence=(isolated,),
+        retained_non_polymer_chemistry_evidence=() if seed_refused else (refused,),
+        polymer_preparation=seed,
     )
-    seed = context.hydrogen_preparation_for(source)
-    targets = frozenset({SER.residue_id})
-    conflicted = materialize_hydrogens_core(
-        source, library, preparation=seed, target_residue_ids=targets
+    scope = ResidueSetScope((SER.residue_id,))
+    outcome = action_type(scope=scope).transform_projected_domain(
+        ProjectedDomainState(scope=scope, state=source),
+        carrier=TransformationResult(source, (), ()),
+        context=context,
     )
-    assert SER.residue_id in _unresolved(conflicted)
-
-    current = replace(
-        context, polymer_preparation=seed, retained_non_polymer_chemistry_evidence=()
-    )
-    restored = materialize_hydrogens_core(
-        source,
-        library,
-        preparation=current.hydrogen_preparation_for(source),
-        target_residue_ids=targets,
-    )
-    assert SER.residue_id not in _unresolved(restored)
-    assert _hydrogens(restored.structure, SER.residue_id) == SER.hydrogens
+    unresolved = {
+        issue.residue_id
+        for issue in outcome.issues
+        if issue.kind in UNRESOLVED_HYDROGEN
+    }
+    assert (SER.residue_id in unresolved) is not seed_refused
 
 
 @pytest.mark.parametrize("missing", ("CB", "C2", "O5", "O6"))
@@ -696,6 +589,34 @@ def test_discarding_contradictory_input_does_not_establish_the_link(
     deposit.add(added, element, beside=beside)
     source = deposit.read().without_atom_refs((added,))
     _assert_outcome(source, _prepare(source), SER, {SER.residue_id, ROOT})
+
+
+@pytest.mark.parametrize("element", ("D", "T"))
+@pytest.mark.parametrize(
+    ("oxygen", "donor", "h_suffix"),
+    ((SER.ref, ROOT, "G"), (AtomRef(ROOT, "O4"), TIP, "O4")),
+    ids=("polymer", "sugar"),
+)
+def test_an_isotope_supplied_after_ingress_is_not_a_removable_hydrogen(
+    element: str, oxygen: AtomRef, donor: ResidueId, h_suffix: str
+) -> None:
+    deposit = _deposit(SER)
+    original = deposit.read()
+    ref = AtomRef(oxygen.residue_id, element + h_suffix)
+    deposit.add(ref, element, beside=oxygen.atom_name)
+    supplied = deposit.read()
+    residue = supplied.constitution.residue_or_ligand(oxygen.residue_id)
+    assert residue is not None
+    source = original.with_updated_residue_facets(
+        residue,
+        residue_geometry=supplied.residue_geometry(
+            supplied.constitution.residue_index(oxygen.residue_id)
+        ),
+    )
+    result = _prepare(source)
+    _assert_input_preserved(source, result.structure)
+    assert _unresolved(result) == {oxygen.residue_id, donor}
+    assert not _hydrogens(result.structure, donor)
 
 
 def test_charged_oxygen_contradicts_the_link() -> None:
