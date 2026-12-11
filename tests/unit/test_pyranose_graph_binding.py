@@ -23,7 +23,7 @@ from protrepair.chemistry.component.idealized import (
     IdealizedComponentAtom,
 )
 from protrepair.chemistry.component.library import ComponentLibrary
-from protrepair.chemistry.component.pyranose import PyranoseScaffold
+from protrepair.chemistry.component.pyranose import AlcoholHydroxyl, PyranoseScaffold
 from protrepair.chemistry.component.semantics import IdealGeometryHydrogenSemantics
 from protrepair.chemistry.component.template import ResidueTemplate
 from protrepair.chemistry.inference.idealized_stereochemistry import (
@@ -955,6 +955,28 @@ def test_multiple_occupied_hydroxyls_are_admitted_as_one_connected_product(
     assert rdForceFieldHelpers.MMFFHasAllMoleculeParams(molecule)
 
 
+@pytest.mark.parametrize("scale", (0.5, 0.75))
+def test_coplanar_bonded_partner_does_not_establish_anomeric_hand(scale):
+    source, library, carbon, oxygen = _source()
+    semantics = library.require("DGR").hydrogen_semantics
+    assert isinstance(semantics, IdealGeometryHydrogenSemantics)
+    scaffold = PyranoseScaffold(semantics.component)
+    ring = sorted(
+        atom.atom_name
+        for atom in semantics.component.heavy_atoms()
+        if atom.atom_name in semantics.component.bonded_atom_names(carbon)
+        and atom.atom_name != scaffold.exocyclic_oxygen
+    )
+    geometry = source.residue_geometry(source.constitution.residue_index(DONOR))
+    center, left, right = (
+        geometry.position(name).to_array() for name in (carbon, *ring)
+    )
+    in_plane = center - scale * ((left - center) + (right - center))
+    flat = _with_atom(source, ACCEPTOR, oxygen, "O", Vec3.from_iterable(in_plane))
+    with pytest.raises(ValueError, match="degenerate"):
+        _binding(flat, library)
+
+
 def test_active_acceptor_template_does_not_require_a_duplicate_library_registration():
     source, library, _, _ = _source()
     site = source.constitution.residue_or_ligand(ACCEPTOR)
@@ -964,6 +986,32 @@ def test_active_acceptor_template_does_not_require_a_duplicate_library_registrat
         source, site, library.require("AGR"), partner_only
     )
     assert len(binding.external_bonds) == 1
+
+
+@pytest.mark.parametrize("contradiction", ("charge", "bond order"))
+def test_alcohol_role_requires_agreement_with_its_heavy_definition(contradiction):
+    source, library, _, oxygen = _source()
+    site = source.constitution.residue_or_ligand(ACCEPTOR)
+    assert site is not None
+    template = library.require(site.component_id)
+    assert AlcoholHydroxyl.in_polymer(template, site, oxygen) is not None
+    definition = template.definition
+    if contradiction == "charge":
+        definition = replace(definition, formal_charges={oxygen: -1})
+    else:
+        definition = replace(
+            definition,
+            bonds=tuple(
+                replace(b, order=2) if oxygen in (b.atom_name_1, b.atom_name_2) else b
+                for b in definition.bonds
+            ),
+        )
+    assert (
+        AlcoholHydroxyl.in_polymer(
+            replace(template, definition=definition), site, oxygen
+        )
+        is None
+    )
 
 
 @pytest.mark.parametrize(

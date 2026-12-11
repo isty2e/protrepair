@@ -327,4 +327,7 @@ def materialize_selected_refinement_candidate(
         current_metrics=candidate.evaluation.after_metrics,
         clash_basis=request.clash_basis,
         pdb_block_projector=request.pdb_block_projector,
+        retained_non_polymer_chemistry_evidence=(
+            request.retained_non_polymer_chemistry_evidence
+        ),
     )

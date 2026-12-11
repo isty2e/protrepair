@@ -419,17 +419,25 @@ An explicit single covalent link can select a pyranose product inventory.
 The selected component graph must contain one saturated six-membered sugar
 ring and an aldose-like anomeric carbon with declared stereochemistry.
 The donor's leaving hydroxyl is replaced by the deposited partner: a neutral
-alcohol oxygen on another supported pyranose, or polymer ASN ND2. An occupied
+aliphatic alcohol oxygen on another supported pyranose or on a polymer residue
+(for example Ser OG or Thr OG1), or polymer ASN ND2. An occupied
 acceptor oxygen receives no hydroxyl H; linked ASN receives one amide H rather
 than two. Methyl glycosides can act as acceptors, but not as donors through
 their anomeric O--methyl group.
 
 Sugar roles come from the selected graph, not the component ID or atom names.
-The protein acceptor is specifically the standard ASN ND2 carboxamide.
+An alcohol acceptor must have its carbon neighbor in the structure, and the
+donor must retain the two ring neighbors of its anomeric carbon. Neither
+proximity nor an untyped connection establishes substitution. N-linked
+preparation uses the standard ASN ND2 carboxamide.
 The bundle includes NAG, MAN, BMA, FUC, FUL, GAL, GNX and IDY; a compatible
 user template uses the same path. FUC and GAL use their
 [CCD](https://www.wwpdb.org/data/ccd) graphs and ideal coordinates, without
 component-specific placement rules. Isolated templates retain their original inventories.
+The active library supplies the precursor graphs. A CCD explicitly assigned to
+one occurrence selects an isolated molecule: if it conflicts with an O-link,
+neither end uses the library to bypass that choice. BGC and A2G precursors are
+not included in the bundle.
 Both preparation and readiness use the linked product's heavy atoms, H,
 charges and bonds. Local FF context retains covalently connected partners as
 fixed atoms even when they lie outside the spatial shell; it does not enlarge
@@ -445,12 +453,18 @@ another residue does not veto an otherwise supported product. An ambiguous
 link, incompatible endpoint or unknown partner role still blocks preparation
 at that link.
 
+If the donor's anomeric hand is inverted or indeterminate, preparation of the
+donor is refused. When the bond and both endpoint inventories are established,
+the acceptor oxygen still has zero hydroxyl H: either hand occupies the same
+oxygen valence. This alone cannot make the donor ready for refinement.
+
 Original leaving atoms, excess source H/D/T, incompatible charges or
-contradictory geometry are not removed or moved to make a link fit. Only neutral,
-non-source H on a newly occupied hydroxyl can be removed. If an ASN link cannot
-be interpreted, its ND2 H inventory stays unresolved; independently known CA/CB
-hydrogens can still be added. Readiness remains partial rather than treating
-that known subset as complete.
+contradictory geometry are not removed or moved to make a link fit.
+On a newly occupied hydroxyl, only neutral, non-source protium can be removed.
+D and T are preserved even if the caller added them after reading the structure.
+If an ASN link cannot be interpreted, its ND2 H inventory stays unresolved;
+independently known CA/CB hydrogens can still be added. Readiness remains
+partial rather than treating that known subset as complete.
 
 This is not general carbohydrate reconstruction. Missing heavy atoms, absent
 or untyped links, furanose/ketose donors, ambiguous rings and other acceptor
@@ -513,10 +527,9 @@ resolve that relationship ambiguity. Typed metal coordination follows its
 existing preparation policy; typing a bond does not by itself add support for
 an otherwise unsupported product.
 
-SER/THR O-linked glycans remain unsupported by the glycosidic product model,
-which currently admits polymer ASN ND2 only. Their linked oxygen therefore
-receives no new hydroxyl H and remains unresolved. Supporting O-glycosylation
-requires a separate chemical interpretation, not a component-specific exception.
+At an O-linked Ser or Thr, a missing sugar precursor leaves the alcohol's H
+inventory unknown. With a supported precursor and compatible endpoints the
+same oxygen has a known zero inventory. See [Glycosidic links](#glycosidic-links).
 
 ### Stereochemistry In RDKit Placement
 

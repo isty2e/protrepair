@@ -36,8 +36,13 @@ from protrepair.chemistry.peptide_caps import LinkedPeptideCap
 from protrepair.chemistry.retained_non_polymer.covalent_context import (
     RetainedCovalentContext,
 )
+from protrepair.chemistry.retained_non_polymer.evidence import SelectedRetainedChemistry
 from protrepair.chemistry.retained_non_polymer.glycosidic import (
     GlycosidicTemplateBinding,
+)
+from protrepair.chemistry.retained_non_polymer.glycosidic_links import (
+    AlcoholSubstitution,
+    GlycosidicLinks,
 )
 from protrepair.chemistry.retained_non_polymer.michael_adduct import (
     CysteineMichaelAdductBinding,
@@ -260,6 +265,7 @@ class FixedPolymerHydrogenContext:
     glycosidic: GlycosidicTemplateBinding | None
     failure_reason: str
     _unresolved_parent_names: frozenset[str]
+    _alcohol_substitutions: tuple[AlcoholSubstitution, ...]
 
     def __init__(
         self,
@@ -270,6 +276,7 @@ class FixedPolymerHydrogenContext:
         *,
         controlled_parent_names: frozenset[str],
         cysteine_adduct: CysteineMichaelAdductBinding | None = None,
+        glycosidic_links: GlycosidicLinks | None = None,
     ) -> None:
         if cysteine_adduct is not None:
             template = cysteine_adduct.cysteine_template
@@ -277,6 +284,7 @@ class FixedPolymerHydrogenContext:
         object.__setattr__(self, "glycosidic", None)
         object.__setattr__(self, "failure_reason", "")
         object.__setattr__(self, "_unresolved_parent_names", frozenset())
+        object.__setattr__(self, "_alcohol_substitutions", ())
         residue = context.source.constitution.residue_or_ligand(residue_id)
         if residue is None:
             raise ValueError("fixed H preparation requires a present residue")
@@ -337,7 +345,9 @@ class FixedPolymerHydrogenContext:
         if self.glycosidic is not None and self.glycosidic.amide_partner is not None:
             parents.discard("ND2")
         unresolved = set(self.unresolved_parent_names)
+        alcohol_substitutions: list[AlcoholSubstitution] = []
         reasons = [self.failure_reason] if self.failure_reason else []
+        active_links = glycosidic_links
         for parent in sorted(parents):
             if not residue.has_atom_site(parent):
                 continue
@@ -349,18 +359,37 @@ class FixedPolymerHydrogenContext:
             )
             if not external:
                 continue
-            unresolved.add(parent)
-            partners = sorted(
-                context.source.constitution.atom_ref_at(index).display_token()
+            partners = tuple(
+                context.source.constitution.atom_ref_at(index)
                 for bond in external
                 for index in bond.endpoint_pair()
                 if context.source.constitution.atom_ref_at(index) != ref
             )
-            reasons.append(
-                f"isolated fixed H inventory at {ref.display_token()} cannot "
-                f"interpret external covalent-like relationship with {', '.join(partners)}"
-            )
+            if active_links is None:
+                active_links = GlycosidicLinks(context.source, component_library)
+            substitution: AlcoholSubstitution | None = None
+            alcohol_error: str | None = None
+            if partners:
+                try:
+                    candidate = active_links.for_alcohol(ref, partners[0])
+                    if len(external) == 1 and len(partners) == 1:
+                        substitution = candidate
+                except ValueError as error:
+                    alcohol_error = str(error)
+            if substitution is not None:
+                alcohol_substitutions.append(substitution)
+                continue
+            unresolved.add(parent)
+            if alcohol_error is not None:
+                reasons.append(alcohol_error)
+            else:
+                partner_tokens = sorted(partner.display_token() for partner in partners)
+                reasons.append(
+                    f"isolated fixed H inventory at {ref.display_token()} cannot "
+                    f"interpret external covalent-like relationship with {', '.join(partner_tokens)}"
+                )
         object.__setattr__(self, "_unresolved_parent_names", frozenset(unresolved))
+        object.__setattr__(self, "_alcohol_substitutions", tuple(alcohol_substitutions))
         object.__setattr__(self, "failure_reason", "; ".join(reasons))
 
     @property
@@ -389,22 +418,61 @@ class FixedPolymerHydrogenContext:
         """
         return self._unresolved_parent_names
 
+    @property
+    def substituted_zero_h_parents(self) -> frozenset[str]:
+        """Identify fixed parents whose contextual H inventory is known zero.
+
+        Returns
+        -------
+        frozenset[str]
+            Admitted substituted alcohol parents requiring zero hydroxyl H.
+        """
+        return frozenset(
+            substitution.acceptor.atom_name
+            for substitution in self._alcohol_substitutions
+        )
+
+    @property
+    def removable_alcohol_hydrogen_names(self) -> tuple[str, ...]:
+        """Identify non-source hydroxyl H removable on admitted alcohol parents.
+
+        Returns
+        -------
+        tuple[str, ...]
+            Generated H names on admitted alcohol acceptors that may be pruned.
+        """
+        return tuple(
+            dict.fromkeys(
+                name
+                for substitution in self._alcohol_substitutions
+                for name in substitution.removable_hydrogens
+            )
+        )
+
+    @property
+    def alcohol_substitutions(self) -> tuple[AlcoholSubstitution, ...]:
+        """Return admitted alcohol substitutions attached to this residue.
+
+        Returns
+        -------
+        tuple[AlcoholSubstitution, ...]
+            Validated acceptor-side alcohol substitution projections.
+        """
+        return self._alcohol_substitutions
+
     def hydrogen_atom_names(self) -> tuple[str, ...]:
         """Return only H identities with a resolved parent inventory.
 
         Returns
         -------
         tuple[str, ...]
-            Selected template names outside unresolved fixed parents.
+            Selected template names outside unresolved or zero-H fixed parents.
         """
         template = self.template
         names = template.expected_polymer_hydrogen_atom_names()
         anchors = template.template_hydrogen_anchor_by_name(names)
-        return tuple(
-            name
-            for name in names
-            if anchors.get(name) not in self.unresolved_parent_names
-        )
+        excluded = self.unresolved_parent_names | self.substituted_zero_h_parents
+        return tuple(name for name in names if anchors.get(name) not in excluded)
 
 
 @dataclass(frozen=True, slots=True, init=False)
@@ -424,6 +492,8 @@ class AminoAcidPreparation:
         to source-compatible preferences; constraints request an explicit override.
     excluded_retained_residue_ids : frozenset[ResidueId]
         Retained occurrences owned by explicit chemistry rather than this policy.
+    retained_selections : Mapping or None
+        Per-occurrence chemistry overrides, including refused assignments.
 
     Notes
     -----
@@ -449,8 +519,11 @@ class AminoAcidPreparation:
     _requests: Mapping[
         tuple[ResidueId, PolymerChemicalSite], MicrostateConstraints | None
     ]
+    _retained_selections: Mapping[ResidueId, SelectedRetainedChemistry]
     _excluded_retained_residue_ids: frozenset[ResidueId]
     _retained_context: RetainedAminoAcidContext
+    _glycosidic_links: GlycosidicLinks | None
+    _fixed_context_by_residue: dict[ResidueId, FixedPolymerHydrogenContext | None]
     _cap_preparation_by_residue: dict[ResidueId, LinkedPeptideCap | None]
 
     def __init__(
@@ -463,8 +536,12 @@ class AminoAcidPreparation:
         ]
         | None = None,
         excluded_retained_residue_ids: frozenset[ResidueId] = frozenset(),
+        retained_selections: Mapping[ResidueId, SelectedRetainedChemistry]
+        | None = None,
     ) -> None:
         requested = {} if requests is None else dict(requests)
+        selections = MappingProxyType(dict(retained_selections or {}))
+        excluded = frozenset(excluded_retained_residue_ids)
         binding = active_site_protonations()
         object.__setattr__(self, "_site_binding", binding)
         object.__setattr__(self, "_peptide_ports", active_peptide_ports())
@@ -544,7 +621,7 @@ class AminoAcidPreparation:
         object.__setattr__(self, "_retained_context", retained_context)
         coordinate_dependent_retained = False
         for residue in context.source.constitution.ligands:
-            if residue.residue_id in excluded_retained_residue_ids:
+            if residue.residue_id in excluded or residue.residue_id in selections:
                 continue
             template = component_library.get(residue.component_id)
             if template is None:
@@ -634,17 +711,36 @@ class AminoAcidPreparation:
         object.__setattr__(self, "_cysteine_adducts", MappingProxyType(adducts))
         object.__setattr__(self, "_targets", MappingProxyType(targets))
         object.__setattr__(self, "context", context)
+        object.__setattr__(self, "_glycosidic_links", None)
+        object.__setattr__(self, "_fixed_context_by_residue", {})
         object.__setattr__(self, "_cap_preparation_by_residue", {})
         object.__setattr__(self, "component_library", component_library)
         object.__setattr__(self, "_requests", MappingProxyType(requested))
-        object.__setattr__(
-            self,
-            "_excluded_retained_residue_ids",
-            frozenset(excluded_retained_residue_ids),
-        )
+        object.__setattr__(self, "_retained_selections", selections)
+        object.__setattr__(self, "_excluded_retained_residue_ids", excluded)
         object.__setattr__(
             self, "_disulfides", disulfide_bonded_cysteine_residue_ids(context.source)
         )
+
+    @property
+    def retained_selections(self) -> Mapping[ResidueId, SelectedRetainedChemistry]:
+        """Return explicit retained chemistry selections keyed by residue."""
+
+        return self._retained_selections
+
+    @property
+    def glycosidic_links(self) -> GlycosidicLinks:
+        """Return the shared snapshot-scoped O-glycosidic link evaluator."""
+
+        links = self._glycosidic_links
+        if links is None:
+            links = GlycosidicLinks(
+                self.context.source,
+                self.component_library,
+                self._retained_selections,
+            )
+            object.__setattr__(self, "_glycosidic_links", links)
+        return links
 
     def for_inputs(
         self,
@@ -654,6 +750,8 @@ class AminoAcidPreparation:
         requests: Mapping[
             tuple[ResidueId, PolymerChemicalSite], MicrostateConstraints | None
         ]
+        | None = None,
+        retained_selections: Mapping[ResidueId, SelectedRetainedChemistry]
         | None = None,
     ) -> "AminoAcidPreparation":
         """Bind placement targets to the exact snapshot and complete requests.
@@ -668,6 +766,9 @@ class AminoAcidPreparation:
             Complete new request map, not a patch over this preparation's map.
             None and an empty map retain saved choices. A present None resets
             that site and is distinct from an absent key.
+        retained_selections : Mapping or None
+            Explicit retained chemistry selections to bind; None preserves the
+            current selections on this preparation.
 
         Returns
         -------
@@ -680,10 +781,16 @@ class AminoAcidPreparation:
             A request targets an absent polymer site.
         """
         requested = {} if requests is None else requests
+        selections = (
+            self._retained_selections
+            if retained_selections is None
+            else retained_selections
+        )
         if (
             self.context.source is structure
             and self.component_library is component_library
             and self._requests == requested
+            and self._retained_selections == selections
             and self._site_binding is active_site_protonations()
             and self._peptide_ports is active_peptide_ports()
         ):
@@ -693,6 +800,7 @@ class AminoAcidPreparation:
             component_library,
             requests=requested,
             excluded_retained_residue_ids=self._excluded_retained_residue_ids,
+            retained_selections=selections,
         )
 
     def matches_chemistry(self, structure: ProteinStructure) -> bool:
@@ -722,7 +830,10 @@ class AminoAcidPreparation:
 
     def linked_peptide_cap(self, residue_id: ResidueId) -> LinkedPeptideCap | None:
         """Return stock linked-cap preparation, subordinate to explicit chemistry."""
-        if residue_id in self._excluded_retained_residue_ids:
+        if (
+            residue_id in self._excluded_retained_residue_ids
+            or residue_id in self._retained_selections
+        ):
             return None
         structure = self.context.source
         residue = structure.constitution.residue_or_ligand(residue_id)
@@ -856,10 +967,13 @@ class AminoAcidPreparation:
         residue = self.context.source.constitution.residue_or_ligand(residue_id)
         if residue is None:
             raise ValueError("fixed H preparation requires a present residue")
+        if residue_id in self._fixed_context_by_residue:
+            return self._fixed_context_by_residue[residue_id]
         template = self.component_library.get(residue.component_id)
         if template is None:
+            self._fixed_context_by_residue[residue_id] = None
             return None
-        return FixedPolymerHydrogenContext(
+        fixed_context = FixedPolymerHydrogenContext(
             self.context,
             residue_id,
             template,
@@ -870,7 +984,10 @@ class AminoAcidPreparation:
                 for name in target.controlled_parent_names()
             ),
             cysteine_adduct=self._cysteine_adducts.get(residue_id),
+            glycosidic_links=self.glycosidic_links,
         )
+        self._fixed_context_by_residue[residue_id] = fixed_context
+        return fixed_context
 
     def fixed_hydrogen_atom_sites(
         self, residue_id: ResidueId
@@ -1184,15 +1301,24 @@ class AminoAcidPreparation:
         template = self.component_library.get(residue.component_id)
         if template is None:
             return False
+        fixed_context = self.fixed_hydrogen_context(residue_id)
         try:
             selected = self.fixed_hydrogen_atom_sites(residue_id)
             constitution = self.context.source.constitution
             if constitution.residue_index(residue_id).value < len(
                 constitution.residue_slots
             ) - len(constitution.ligands):
-                return any(
-                    not residue.has_atom_site(atom.name) for atom, _ in selected
-                ) or bool(self.fixed_hydrogen_topology_updates(residue_id))
+                return (
+                    any(not residue.has_atom_site(atom.name) for atom, _ in selected)
+                    or bool(self.fixed_hydrogen_topology_updates(residue_id))
+                    or (
+                        fixed_context is not None
+                        and any(
+                            residue.has_atom_site(name)
+                            for name in fixed_context.removable_alcohol_hydrogen_names
+                        )
+                    )
+                )
             if residue_id in self._disulfides:
                 first, second = RetainedCovalentContext(
                     self.context.source, residue_id

@@ -4,6 +4,12 @@ from dataclasses import replace
 from typing import TypeVar
 
 from protrepair.chemistry import ComponentLibrary, RestraintLibrary
+from protrepair.chemistry.microstate.context import PolymerMicrostateContext
+from protrepair.chemistry.microstate.preparation import AminoAcidPreparation
+from protrepair.chemistry.retained_non_polymer.evidence import (
+    SelectedRetainedChemistry,
+    evidence_by_residue_id,
+)
 from protrepair.diagnostics.clashes import ClashDetectionBasis
 from protrepair.diagnostics.events import ValidationIssue
 from protrepair.diagnostics.kinds import IssueSeverity
@@ -38,6 +44,10 @@ def revalidate_dependent_hydrogens_after_refinement(
     current_metrics: RefinementAcceptanceMetrics | None = None,
     clash_basis: ClashDetectionBasis | None = None,
     pdb_block_projector: RDKitNoConectPDBBlockProjector | None = None,
+    retained_non_polymer_chemistry_evidence: tuple[
+        SelectedRetainedChemistry,
+        ...,
+    ] = (),
 ) -> ResultT:
     """Re-materialize stale dependent hydrogens only behind validation gates."""
 
@@ -72,11 +82,23 @@ def revalidate_dependent_hydrogens_after_refinement(
         materialize_hydrogens_core,
     )
 
+    preparation = (
+        AminoAcidPreparation(
+            PolymerMicrostateContext(result.refined_structure),
+            component_library,
+            retained_selections=evidence_by_residue_id(
+                retained_non_polymer_chemistry_evidence
+            ),
+        )
+        if retained_non_polymer_chemistry_evidence
+        else None
+    )
     hydrogen_result = materialize_hydrogens_core(
         result.refined_structure,
         component_library=component_library,
         target_residue_ids=frozenset(target_residue_ids),
         rebuild_existing=True,
+        preparation=preparation,
     )
     if any(issue.severity is IssueSeverity.ERROR for issue in hydrogen_result.issues):
         return result

@@ -556,7 +556,13 @@ class StructureChemistryObservation:
                 residue.residue_id
             )
         )
-        if fixed_context is not None and fixed_context.unresolved_parent_names:
+        if fixed_context is not None and (
+            fixed_context.unresolved_parent_names
+            or any(
+                residue.has_atom_site(name)
+                for name in fixed_context.removable_alcohol_hydrogen_names
+            )
+        ):
             h_applicability_state = HydrogenApplicabilityState.APPLICABLE
             h_coverage_state = (
                 HydrogenCoverageState.PARTIAL

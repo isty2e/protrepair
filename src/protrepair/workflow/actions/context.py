@@ -3,9 +3,11 @@
 from dataclasses import dataclass, field
 
 from protrepair.chemistry import ComponentLibrary
+from protrepair.chemistry.microstate.context import PolymerMicrostateContext
 from protrepair.chemistry.microstate.preparation import AminoAcidPreparation
 from protrepair.chemistry.retained_non_polymer.evidence import (
     SelectedRetainedChemistry,
+    evidence_by_residue_id,
 )
 from protrepair.structure.aggregate import ProteinStructure
 from protrepair.transformer.completion.hydrogen.protonation import (
@@ -55,3 +57,22 @@ class TransformerExecutionContext:
     polymer_preparation: AminoAcidPreparation | None = field(
         default=None, compare=False, repr=False
     )
+
+    def hydrogen_preparation_for(
+        self, structure: ProteinStructure
+    ) -> AminoAcidPreparation | None:
+        """Bind H writers to the current selection, including a return to library defaults."""
+        selections = evidence_by_residue_id(
+            self.retained_non_polymer_chemistry_evidence
+        )
+        if self.polymer_preparation is not None:
+            return self.polymer_preparation.for_inputs(
+                structure, self.component_library, retained_selections=selections
+            )
+        if not selections:
+            return None
+        return AminoAcidPreparation(
+            PolymerMicrostateContext(structure),
+            self.component_library,
+            retained_selections=selections,
+        )

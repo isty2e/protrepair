@@ -580,6 +580,7 @@ def project_zero_occupancy_omissions(
             excluded_coordination_connections=observation.excluded_coordination_connections,
             source_connections=observation.unresolved_non_polymer_links,
             unresolved_polymer_endpoints=observation.unresolved_polymer_endpoints,
+            unresolved_polymer_links=observation.unresolved_polymer_links,
             unverified_polymer_ports=observation.unverified_polymer_ports,
             deposited_peptide_boundaries=observation.deposited_peptide_boundaries,
             unresolved_conect_ports=observation.unresolved_conect_ports,

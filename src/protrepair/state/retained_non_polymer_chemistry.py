@@ -1,7 +1,7 @@
 """Retained non-polymer chemistry resolution facts."""
 
 from collections import Counter
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, replace
 from enum import Enum
 from itertools import combinations
@@ -47,6 +47,7 @@ from protrepair.chemistry.retained_non_polymer.evidence import (
     RefusedSmiles,
     SelectedRetainedChemistry,
 )
+from protrepair.chemistry.retained_non_polymer.glycosidic_links import GlycosidicLinks
 from protrepair.chemistry.retained_non_polymer.orthophosphate import (
     DepositedOrthophosphate,
 )
@@ -155,6 +156,7 @@ class RetainedNonPolymerChemistryResolution:
     hydrogen_name_projection_candidate_limit: int = 0
     opposite_reference_centers: tuple[str, ...] = ()
     placement_failure: RetainedNonPolymerChemistryFailure | None = None
+    hydrogen_inventory_complete: bool | None = None
 
     @property
     def failure_reason(self) -> str:
@@ -180,14 +182,21 @@ class RetainedNonPolymerChemistryResolution:
         present = {atom.name for atom in residue.atom_sites if atom.is_hydrogen()}
         if self.source.is_resolved():
             if not self.expected_hydrogen_atom_names:
+                if self.hydrogen_inventory_complete is False:
+                    return (
+                        HydrogenApplicabilityState.APPLICABLE,
+                        HydrogenCoverageState.PARTIAL,
+                    )
                 return (
                     HydrogenApplicabilityState.NOT_APPLICABLE,
                     HydrogenCoverageState.COMPLETE,
                 )
             if not present:
                 coverage = HydrogenCoverageState.NONE
-            elif self.placement_failure is None and present.issuperset(
-                self.expected_hydrogen_atom_names
+            elif (
+                self.placement_failure is None
+                and self.hydrogen_inventory_complete is not False
+                and present.issuperset(self.expected_hydrogen_atom_names)
             ):
                 coverage = HydrogenCoverageState.COMPLETE
             else:
@@ -557,6 +566,7 @@ class RetainedNonPolymerChemistryResolution:
                 or self.formal_charge_requirements
                 or self.external_bonds
                 or self.context_bonds
+                or self.hydrogen_inventory_complete is not None
             )
         ):
             raise ValueError(
@@ -579,6 +589,7 @@ class RetainedNonPolymerChemistryResolution:
             or self.external_bonds
             or self.context_bonds
             or self.coordination_bonds
+            or self.hydrogen_inventory_complete is not None
         ):
             raise ValueError(
                 "unresolved retained non-polymer chemistry must not carry "
@@ -687,8 +698,21 @@ def resolve_retained_non_polymer_chemistry(
     allow_rdkit_fallback: bool = True,
     disulfide_residue_ids: frozenset[ResidueId] | None = None,
     amino_acid_preparation: AminoAcidPreparation | None = None,
+    retained_selections: Mapping[ResidueId, SelectedRetainedChemistry] | None = None,
 ) -> RetainedNonPolymerChemistryResolution:
     """Resolve selected chemistry against source and current connected context."""
+
+    selections = retained_selections
+    if selections is None:
+        selections = (
+            {}
+            if amino_acid_preparation is None
+            else amino_acid_preparation.retained_selections
+        )
+    if evidence is None:
+        evidence = selections.get(residue.residue_id)
+    elif selections.get(residue.residue_id) is not evidence:
+        selections = {**selections, residue.residue_id: evidence}
 
     if (
         isinstance(evidence, NamedGraphAssignment)
@@ -710,9 +734,17 @@ def resolve_retained_non_polymer_chemistry(
             unresolved_hydrogen_requirement=evidence.requires_hydrogens,
         )
     prepared = (
-        AminoAcidPreparation(PolymerMicrostateContext(structure), component_library)
+        AminoAcidPreparation(
+            PolymerMicrostateContext(structure),
+            component_library,
+            retained_selections=selections,
+        )
         if amino_acid_preparation is None
-        else amino_acid_preparation
+        else amino_acid_preparation.for_inputs(
+            structure,
+            component_library,
+            retained_selections=selections,
+        )
     )
     if evidence is None and prepared.targets_for(residue.residue_id):
         return _amino_acid_chemistry_resolution(structure, residue, prepared)
@@ -722,6 +754,7 @@ def resolve_retained_non_polymer_chemistry(
         component_library=component_library,
         evidence=evidence,
         allow_rdkit_fallback=allow_rdkit_fallback,
+        glycosidic_links=prepared.glycosidic_links,
     )
     if not resolution.source.is_resolved() and not isinstance(
         evidence, NamedGraphAssignment
@@ -843,6 +876,7 @@ def _resolve_retained_non_polymer_chemistry_source(
     component_library: ComponentLibrary,
     evidence: BoundRetainedChemistry | None = None,
     allow_rdkit_fallback: bool = True,
+    glycosidic_links: GlycosidicLinks | None = None,
 ) -> RetainedNonPolymerChemistryResolution:
     """Resolve retained chemistry from its template, override, or fallback source."""
 
@@ -974,7 +1008,11 @@ def _resolve_retained_non_polymer_chemistry_source(
     if template is not None and template.can_add_hydrogens():
         try:
             binding = RetainedTemplateBinding(
-                structure, residue, template, component_library
+                structure,
+                residue,
+                template,
+                component_library,
+                glycosidic_links=glycosidic_links,
             )
         except ValueError as error:
             return RetainedNonPolymerChemistryResolution(
@@ -1000,6 +1038,7 @@ def _resolve_retained_non_polymer_chemistry_source(
                 residue, template=template
             )
         )
+        inventory_complete = binding.glycosidic.hydrogen_inventory_complete
         unplaced = binding.unplaced_hydrogens()
         return RetainedNonPolymerChemistryResolution(
             source=RetainedNonPolymerChemistryEvidenceSource.TEMPLATE,
@@ -1010,12 +1049,23 @@ def _resolve_retained_non_polymer_chemistry_source(
             )
             if (reason := binding.missing_direction_reason())
             else None,
-            hydrogen_updates_pending=bool(unplaced)
-            and len(present_hydrogen_atom_names) < len(required_names) - len(unplaced),
+            hydrogen_updates_pending=bool(
+                binding.glycosidic.excess_generated_hydrogen_names()
+            )
+            or (
+                bool(unplaced)
+                and len(present_hydrogen_atom_names)
+                < len(required_names) - len(unplaced)
+            ),
             expected_hydrogen_atom_names=_preferred_expected_hydrogen_atom_names(
                 expected_hydrogen_atom_names=required_names,
-                present_hydrogen_atom_names=present_hydrogen_atom_names,
+                present_hydrogen_atom_names=(
+                    present_hydrogen_atom_names
+                    if inventory_complete is not False
+                    else ()
+                ),
             ),
+            hydrogen_inventory_complete=inventory_complete,
             expected_heavy_atom_names=expected_heavy_names,
             heavy_atom_elements=heavy_elements,
             heavy_bond_definitions=template_heavy_bond_definitions_for_present_atoms(

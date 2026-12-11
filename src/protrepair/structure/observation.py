@@ -49,6 +49,9 @@ class StructureObservation:
         certify that the retained site is chemically isolated.
     unresolved_polymer_endpoints : frozenset[AtomRef]
         Selected polymer endpoints whose declared external partner was excluded.
+    unresolved_polymer_links : tuple[SourceConnection, ...]
+        Every declaration at some of those endpoints. An endpoint without an
+        entry has declarations of unknown type and partner.
     unverified_polymer_ports : frozenset[AtomRef]
         Outer backbone ports whose position in a declared sequence is unverified.
     deposited_peptide_boundaries : tuple[DepositedPeptideBoundary, ...]
@@ -74,6 +77,9 @@ class StructureObservation:
     )
     unresolved_polymer_endpoints: frozenset[AtomRef] = field(
         default=frozenset(), kw_only=True
+    )
+    unresolved_polymer_links: tuple[SourceConnection, ...] = field(
+        default=(), kw_only=True
     )
     unverified_polymer_ports: frozenset[AtomRef] = field(
         default=frozenset(), kw_only=True
@@ -165,6 +171,17 @@ class StructureObservation:
             )
         object.__setattr__(self, "unresolved_non_polymer_links", unresolved)
 
+        polymer_links = tuple(dict.fromkeys(self.unresolved_polymer_links))
+        for link in polymer_links:
+            kept = link.lone_retained_endpoint(
+                self.constitution, self.geometry, role=ResidueRole.POLYMER
+            )
+            if kept is None or kept.atom_ref not in self.unresolved_polymer_endpoints:
+                raise ModelInvariantError(
+                    "unresolved polymer links must explain an unresolved endpoint"
+                )
+        object.__setattr__(self, "unresolved_polymer_links", polymer_links)
+
         by_residue: dict[ResidueId, list[TopologyBond]] = {}
         for bond in self.topology.bonds:
             first = self.constitution.atom_ref_at(bond.atom_index_1).residue_id
@@ -191,6 +208,7 @@ class StructureObservation:
         source_connections: tuple[SourceConnection, ...] = (),
         unverified_polymer_ports: frozenset[AtomRef] = frozenset(),
         unresolved_polymer_endpoints: frozenset[AtomRef] = frozenset(),
+        unresolved_polymer_links: tuple[SourceConnection, ...] = (),
         deposited_peptide_boundaries: tuple[DepositedPeptideBoundary, ...] = (),
         unresolved_conect_ports: frozenset[AtomRef] = frozenset(),
     ) -> "StructureObservation":
@@ -213,6 +231,9 @@ class StructureObservation:
             Terminal ports that a declared sequence does not confirm.
         unresolved_polymer_endpoints : frozenset[AtomRef]
             Off-graph polymer endpoint evidence carried through a projection.
+        unresolved_polymer_links : tuple[SourceConnection, ...]
+            Declarations carried with that evidence. A carried endpoint that
+            they do not explain stays unexplained by ``source_connections``.
         deposited_peptide_boundaries : tuple[DepositedPeptideBoundary, ...]
             Original sequence facts; only surviving polymer identities are kept.
         unresolved_conect_ports : frozenset[AtomRef]
@@ -255,6 +276,21 @@ class StructureObservation:
             ),
         )
         excluded = frozenset(excluded_coordination_connections)
+        polymer_links = {
+            link: endpoint.atom_ref
+            for link in (*unresolved_polymer_links, *source_connections)
+            if (
+                endpoint := link.lone_retained_endpoint(
+                    constitution, geometry, role=ResidueRole.POLYMER
+                )
+            )
+            is not None
+        }
+        unexplained = unresolved_polymer_endpoints.difference(
+            polymer_links[link]
+            for link in unresolved_polymer_links
+            if link in polymer_links
+        )
         boundaries = tuple(
             fact
             for fact in deposited_peptide_boundaries
@@ -270,16 +306,11 @@ class StructureObservation:
             unresolved_conect_ports=unresolved_conect_ports.intersection(
                 f.port for f in boundaries
             ),
-            unresolved_polymer_endpoints=unresolved_polymer_endpoints
-            | frozenset(
-                endpoint.atom_ref
-                for link in source_connections
-                if (
-                    endpoint := link.lone_retained_endpoint(
-                        constitution, geometry, role=ResidueRole.POLYMER
-                    )
-                )
-                is not None
+            unresolved_polymer_endpoints=unresolved_polymer_endpoints.union(
+                polymer_links.values()
+            ),
+            unresolved_polymer_links=tuple(
+                link for link, ref in polymer_links.items() if ref not in unexplained
             ),
             unresolved_non_polymer_links=tuple(
                 link
@@ -350,6 +381,54 @@ class StructureObservation:
                 for endpoint in connection.endpoint_pair()
             )
             == 1
+        )
+
+    def unrepresented_attachment_endpoints(self) -> frozenset[AtomRef]:
+        """Find selected atoms that may be bonded to a partner outside the selection.
+
+        Typed metal coordination does not count. Neither does a discarded conformer
+        of an attachment whose two atoms are both represented and bonded.
+
+        Returns
+        -------
+        frozenset[AtomRef]
+            Polymer and retained non-polymer endpoints, including any polymer
+            endpoint whose declarations are unknown.
+        """
+        explained: set[AtomRef] = set()
+        attached: set[AtomRef] = set()
+        for role, links in (
+            (ResidueRole.POLYMER, self.unresolved_polymer_links),
+            (ResidueRole.LIGAND, self.unresolved_non_polymer_links),
+        ):
+            for link in links:
+                kept = link.lone_retained_endpoint(
+                    self.constitution, self.geometry, role=role
+                )
+                assert kept is not None
+                if role is ResidueRole.POLYMER:
+                    explained.add(kept.atom_ref)
+                if (
+                    link.source_metadata.reported_relationship_type
+                    is not BondRelationshipType.METAL_COORDINATION
+                    and not self._represents_attachment(link)
+                ):
+                    attached.add(kept.atom_ref)
+
+        return (self.unresolved_polymer_endpoints - explained) | attached
+
+    def _represents_attachment(self, link: SourceConnection) -> bool:
+        """Check for a bond between the same atoms, in whichever conformer was selected."""
+        first, second = (
+            self.constitution.resolve_atom_index(endpoint.atom_ref)
+            for endpoint in link.endpoint_pair()
+        )
+        if first is None or second is None:
+            return False
+        bond = self.topology.bond_between(first, second)
+        return bond is not None and bond.relationship_type not in (
+            BondRelationshipType.HYDROGEN_BOND,
+            BondRelationshipType.METAL_COORDINATION,
         )
 
     def has_unresolved_polymer_boundary(

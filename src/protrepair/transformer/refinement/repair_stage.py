@@ -404,6 +404,7 @@ def _apply_local_refinement_prerequisites(
                 staged_result.structure,
                 component_library=component_library,
                 target_residue_ids=frozenset(prerequisite_targets.hydrogen_residue_ids),
+                preparation=observation.hydrogen_expectation_model.polymer_preparation,
             )
             staged_result = _merge_completion_stage_result(
                 staged_result,
