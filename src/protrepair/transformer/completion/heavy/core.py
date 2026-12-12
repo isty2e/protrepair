@@ -5,7 +5,6 @@ from dataclasses import dataclass
 from protrepair.chemistry import (
     ComponentLibrary,
     IdealGeometryHeavyAtomSemantics,
-    ResidueTemplate,
     build_default_component_library,
 )
 from protrepair.chemistry.component.topology import (
@@ -34,6 +33,7 @@ from protrepair.transformer.completion.atom.graft import ReferenceAtomGraftTrans
 from protrepair.transformer.completion.atom.internal_coordinates import (
     InternalCoordinatePlacementTransformer,
 )
+from protrepair.transformer.completion.atom.outcome import GeometryPlacementOutcome
 from protrepair.transformer.completion.atom.rigid_frame import (
     RigidFramePlacementTransformer,
 )
@@ -43,10 +43,7 @@ from protrepair.transformer.completion.atom.terminal import (
 from protrepair.transformer.completion.diagnostics import (
     skipped_geometry_placement_issue,
 )
-from protrepair.transformer.completion.fragment_matching import (
-    ResidueFragmentMatch,
-    match_residue_fragment,
-)
+from protrepair.transformer.completion.fragment_matching import match_residue_fragment
 from protrepair.transformer.completion.heavy.orphan_fragments import (
     apply_orphan_fragment_policy,
     prepare_residue_for_fragment_repair,
@@ -76,15 +73,6 @@ from protrepair.transformer.completion.targets import (
 from protrepair.transformer.context import ProteinTransformationContext
 from protrepair.transformer.refinement.directive import RepairLocalRefinementDirective
 from protrepair.transformer.result import TransformationResult
-
-
-@dataclass(frozen=True, slots=True)
-class _ResidueRepairStageResult:
-    """One residue-local heavy-completion stage result."""
-
-    residue: CompletionResiduePayload
-    added_atom_names: tuple[str, ...]
-    issues: tuple[ValidationIssue, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -405,7 +393,7 @@ def _repair_heavy_atom_chain(
         source_structure=source_structure,
     )
 
-    for residue_index_value, original_residue in enumerate(normalized_residues):
+    for residue_index_value in range(len(normalized_residues)):
         residue_index = ResidueIndex(residue_index_value)
         current_residue = resolve_completion_residue_payload(
             working_snapshot,
@@ -443,19 +431,13 @@ def _repair_heavy_atom_chain(
             fragment_match=fragment_match,
             orphan_fragment_policy=orphan_fragment_policy,
         )
-        if prepared_residue != current_residue:
-            working_snapshot = _snapshot_with_residue_payload(
-                working_snapshot,
-                prepared_residue,
-            )
-
         missing_atom_names = missing_atoms_for_completion(
             prepared_residue.residue_site,
             template,
         )
-        if missing_atom_names and any(
-            atom_name in BACKBONE_ATOM_NAMES for atom_name in missing_atom_names
-        ):
+        if not missing_atom_names:
+            continue
+        if any(name in BACKBONE_ATOM_NAMES for name in missing_atom_names):
             issues.append(
                 ValidationIssue.for_residue(
                     kind=ValidationIssueKind.INVALID_BACKBONE,
@@ -469,77 +451,90 @@ def _repair_heavy_atom_chain(
             )
             continue
 
-        heavy_atom_semantics = template.heavy_atom_semantics
-        if missing_atom_names and heavy_atom_semantics is None:
+        site = ResidueCompletionSite(
+            residue_index=residue_index,
+            template=template,
+            original_payload=current_residue,
+            reference_payload=reference_residue_by_id.get(current_residue.residue_id),
+            neighborhood=ResidueBackboneNeighborhood.from_linear_residue_slots(
+                residue_index, residue_count=len(normalized_residues)
+            ),
+        )
+        # Pruning and reference grafts belong to the trial, not the next residue's input.
+        pruned = prepared_residue != current_residue
+        trial = (
+            site.replace_residue(working_snapshot, prepared_residue)
+            if pruned
+            else working_snapshot
+        )
+        outcome = _place_heavy_atoms(
+            site,
+            trial,
+            prepared_residue=prepared_residue,
+            component_library=component_library,
+            orphan_fragment_policy=orphan_fragment_policy,
+            local_refinement=local_refinement,
+        )
+        if outcome is None:
             issues.append(
                 unsupported_template_repair_issue(
-                    prepared_residue.residue_site,
+                    current_residue.residue_site,
                     diagnosis=diagnose_component_support(
-                        prepared_residue.component_id,
-                        component_library,
+                        current_residue.component_id, component_library
                     ),
                 )
             )
             continue
 
-        if missing_atom_names and isinstance(
-            heavy_atom_semantics,
-            IdealGeometryHeavyAtomSemantics,
+        placed = site.payload(outcome.snapshot)
+        assert placed is not None
+        if pruned and (
+            outcome.has_skipped_atoms()
+            or not frozenset(current_residue.atom_sites).issubset(placed.atom_sites)
         ):
-            lineage_parent_component_id = template.lineage_parent_component_id
-            residue_result, working_snapshot = _repair_supported_component_residue(
-                snapshot=working_snapshot,
-                residue_index=residue_index,
-                original_residue=original_residue,
-                residue=prepared_residue,
-                template=template,
-                reference_payload=reference_residue_by_id.get(
-                    prepared_residue.residue_id
-                ),
-                fragment_match=fragment_match,
-                orphan_fragment_policy=orphan_fragment_policy,
-                heavy_atom_semantics=heavy_atom_semantics,
-                parent_template=(
-                    None
-                    if lineage_parent_component_id is None
-                    else component_library.get(lineage_parent_component_id)
-                ),
-                local_refinement=local_refinement,
-            )
-            if residue_result is None:
-                issues.append(
-                    unsupported_template_repair_issue(
-                        prepared_residue.residue_site,
-                        diagnosis=diagnose_component_support(
-                            prepared_residue.component_id,
-                            component_library,
-                        ),
-                    )
+            issues.append(
+                skipped_geometry_placement_issue(
+                    current_residue,
+                    atom_names=fragment_match.missing_atom_names,
+                    reason=outcome.failure_reason
+                    or "fragment rebuild would discard a source atom",
                 )
-                continue
-        else:
-            residue_result, working_snapshot = _repair_standard_residue(
-                snapshot=working_snapshot,
-                residue_index=residue_index,
-                original_residue=original_residue,
-                template=template,
-                reference_payload=reference_residue_by_id.get(
-                    prepared_residue.residue_id
-                ),
-                fragment_match=fragment_match,
-                orphan_fragment_policy=orphan_fragment_policy,
             )
+            continue
 
-        if residue_result.added_atom_names:
+        repaired = apply_orphan_fragment_policy(
+            original_residue=current_residue,
+            repaired_residue=placed,
+            fragment_match=fragment_match,
+            orphan_fragment_policy=orphan_fragment_policy,
+        )
+        working_snapshot = (
+            outcome.snapshot
+            if repaired == placed
+            else site.replace_residue(outcome.snapshot, repaired)
+        )
+
+        added_atom_names = _added_atom_names(
+            repaired, original_atom_name_set=frozenset(current_residue.atom_names())
+        )
+        if added_atom_names:
             repairs.append(
                 RepairEvent.for_residue(
                     kind=RepairEventKind.HEAVY_ATOMS_ADDED,
-                    residue_id=residue_result.residue.residue_id,
-                    component_id=residue_result.residue.component_id,
-                    atom_names=residue_result.added_atom_names,
+                    residue_id=repaired.residue_id,
+                    component_id=repaired.component_id,
+                    atom_names=added_atom_names,
                 )
             )
-        issues.extend(residue_result.issues)
+        if outcome.has_skipped_atoms():
+            assert outcome.failure_reason is not None
+            issues.append(
+                skipped_geometry_placement_issue(
+                    repaired,
+                    atom_names=outcome.skipped_atom_names,
+                    reason=outcome.failure_reason,
+                )
+            )
 
     repaired_residues = _chain_residue_payloads_from_snapshot(
         working_snapshot,
@@ -603,19 +598,6 @@ def _repair_heavy_atom_chain(
     )
 
 
-def _snapshot_with_residue_payload(
-    snapshot: ProteinStructureSnapshot,
-    residue: CompletionResiduePayload,
-) -> ProteinStructureSnapshot:
-    """Return a snapshot updated with one residue payload."""
-
-    return snapshot.with_updated_residue_facets(
-        residue.residue_site,
-        residue_geometry=residue.residue_geometry,
-        formal_charge_by_atom_name=residue.formal_charge_by_atom_name,
-    )
-
-
 def _chain_residue_payloads_from_snapshot(
     snapshot: ProteinStructureSnapshot,
     *,
@@ -635,290 +617,75 @@ def _chain_residue_payloads_from_snapshot(
     return tuple(payloads)
 
 
-def _repair_standard_residue(
-    *,
+def _place_heavy_atoms(
+    site: ResidueCompletionSite,
     snapshot: ProteinStructureSnapshot,
-    residue_index: ResidueIndex,
-    original_residue: CompletionResiduePayload,
-    template: ResidueTemplate,
-    reference_payload: CompletionResiduePayload | None,
-    fragment_match: ResidueFragmentMatch,
-    orphan_fragment_policy: OrphanFragmentPolicy,
-) -> tuple[_ResidueRepairStageResult, ProteinStructureSnapshot]:
-    """Return one standard heavy-atom completion result and updated snapshot."""
-
-    original_atom_name_set = frozenset(original_residue.atom_names())
-    chain_length = len(snapshot.structure.constitution.residue_slots)
-    site = ResidueCompletionSite(
-        residue_index=residue_index,
-        template=template,
-        original_payload=original_residue,
-        reference_payload=reference_payload,
-        neighborhood=ResidueBackboneNeighborhood.from_linear_residue_slots(
-            residue_index,
-            residue_count=chain_length,
-        ),
-    )
-    current_residue = site.payload(snapshot)
-    assert current_residue is not None
-    if not site.missing_atom_names(snapshot):
-        return (
-            _ResidueRepairStageResult(
-                residue=current_residue,
-                added_atom_names=(),
-            ),
-            snapshot,
-        )
-
-    atom_input = site.atom_input(snapshot)
-    source_context = ProteinTransformationContext.from_snapshot_atom_input(
-        snapshot,
-        atom_input,
-    )
-
-    guided_transformer = ReferenceAtomGraftTransformer(site)
-    guided_snapshot = (
-        guided_transformer.transform(source_context)
-        if guided_transformer.is_applicable(source_context)
-        else snapshot
-    )
-    guided_residue = site.payload(guided_snapshot)
-    assert guided_residue is not None
-
-    if not site.missing_atom_names(guided_snapshot):
-        finalized_residue = _finalize_guided_residue(
-            original_residue=original_residue,
-            repaired_residue=guided_residue,
-            template=template,
-            fragment_match=fragment_match,
-            orphan_fragment_policy=orphan_fragment_policy,
-        )
-        finalized_snapshot = (
-            guided_snapshot
-            if finalized_residue == guided_residue
-            else _snapshot_with_residue_payload(guided_snapshot, finalized_residue)
-        )
-        return (
-            _ResidueRepairStageResult(
-                residue=finalized_residue,
-                added_atom_names=_added_atom_names(
-                    finalized_residue,
-                    original_atom_name_set=original_atom_name_set,
-                ),
-            ),
-            finalized_snapshot,
-        )
-
-    placement_outcome = InternalCoordinatePlacementTransformer(site).placement_outcome(
-        ProteinTransformationContext.from_snapshot_atom_input(
-            guided_snapshot,
-            atom_input,
-        )
-    )
-    repaired_snapshot = placement_outcome.snapshot
-    repaired_residue = site.payload(repaired_snapshot)
-    assert repaired_residue is not None
-    finalized_residue = _apply_fragment_policy(
-        original_residue=original_residue,
-        repaired_residue=repaired_residue,
-        fragment_match=fragment_match,
-        orphan_fragment_policy=orphan_fragment_policy,
-    )
-    finalized_snapshot = (
-        repaired_snapshot
-        if finalized_residue == repaired_residue
-        else _snapshot_with_residue_payload(repaired_snapshot, finalized_residue)
-    )
-    placement_issues: tuple[ValidationIssue, ...] = ()
-    if placement_outcome.has_skipped_atoms():
-        assert placement_outcome.failure_reason is not None
-        placement_issues = (
-            skipped_geometry_placement_issue(
-                finalized_residue,
-                atom_names=placement_outcome.skipped_atom_names,
-                reason=placement_outcome.failure_reason,
-            ),
-        )
-    return (
-        _ResidueRepairStageResult(
-            residue=finalized_residue,
-            added_atom_names=_added_atom_names(
-                finalized_residue,
-                original_atom_name_set=original_atom_name_set,
-            ),
-            issues=placement_issues,
-        ),
-        finalized_snapshot,
-    )
-
-
-def _repair_supported_component_residue(
     *,
-    snapshot: ProteinStructureSnapshot,
-    residue_index: ResidueIndex,
-    original_residue: CompletionResiduePayload,
-    residue: CompletionResiduePayload,
-    template: ResidueTemplate,
-    reference_payload: CompletionResiduePayload | None,
-    fragment_match: ResidueFragmentMatch,
+    prepared_residue: CompletionResiduePayload,
+    component_library: ComponentLibrary,
     orphan_fragment_policy: OrphanFragmentPolicy,
-    heavy_atom_semantics: IdealGeometryHeavyAtomSemantics,
-    parent_template: ResidueTemplate | None,
     local_refinement: RepairLocalRefinementDirective | None,
-) -> tuple[_ResidueRepairStageResult | None, ProteinStructureSnapshot]:
-    """Return one supported component result and updated snapshot."""
+) -> GeometryPlacementOutcome | None:
+    """Return a placement proposal, or no snapshot if repair is unsupported."""
 
-    original_atom_name_set = frozenset(original_residue.atom_names())
-    site = ResidueCompletionSite(
-        residue_index=residue_index,
-        template=template,
-        original_payload=original_residue,
-        reference_payload=reference_payload,
+    template = site.template
+    semantics = template.heavy_atom_semantics
+    if semantics is None:
+        return None
+
+    context = ProteinTransformationContext.from_snapshot_atom_input(
+        snapshot, site.atom_input(snapshot)
     )
-    current_residue = site.payload(snapshot)
-    assert current_residue is not None
-    if not site.missing_atom_names(snapshot):
-        return (
-            _ResidueRepairStageResult(
-                residue=current_residue,
-                added_atom_names=(),
-            ),
-            snapshot,
+    graft = ReferenceAtomGraftTransformer(site)
+    if graft.is_applicable(context):
+        snapshot = graft.transform(context)
+        if not site.missing_atom_names(snapshot):
+            guided = site.payload(snapshot)
+            assert guided is not None
+            ordered = guided.reordered(template.ordered_atom_names())
+            return GeometryPlacementOutcome(
+                snapshot
+                if ordered == guided
+                else site.replace_residue(snapshot, ordered)
+            )
+        context = ProteinTransformationContext.from_snapshot_atom_input(
+            snapshot, site.atom_input(snapshot)
         )
 
-    atom_input = site.atom_input(snapshot)
-    source_context = ProteinTransformationContext.from_snapshot_atom_input(
-        snapshot,
-        atom_input,
-    )
-
-    guided_transformer = ReferenceAtomGraftTransformer(site)
-    guided_snapshot = (
-        guided_transformer.transform(source_context)
-        if guided_transformer.is_applicable(source_context)
-        else snapshot
-    )
-    guided_residue = site.payload(guided_snapshot)
-    assert guided_residue is not None
-
-    if not site.missing_atom_names(guided_snapshot):
-        finalized_residue = _finalize_guided_residue(
-            original_residue=original_residue,
-            repaired_residue=guided_residue,
-            template=template,
-            fragment_match=fragment_match,
-            orphan_fragment_policy=orphan_fragment_policy,
-        )
-        finalized_snapshot = (
-            guided_snapshot
-            if finalized_residue == guided_residue
-            else _snapshot_with_residue_payload(guided_snapshot, finalized_residue)
-        )
-        return (
-            _ResidueRepairStageResult(
-                residue=finalized_residue,
-                added_atom_names=_added_atom_names(
-                    finalized_residue,
-                    original_atom_name_set=original_atom_name_set,
-                ),
-            ),
-            finalized_snapshot,
-        )
+    if not isinstance(semantics, IdealGeometryHeavyAtomSemantics):
+        return InternalCoordinatePlacementTransformer(site).placement_outcome(context)
 
     if not allows_refinement_gated_component_repair(
         template,
         local_refinement=local_refinement,
-        residue_id=guided_residue.residue_id,
+        residue_id=prepared_residue.residue_id,
     ):
-        return None, guided_snapshot
+        return None
 
-    reconstruction_plan = build_component_reconstruction_plan(
-        guided_residue,
-        heavy_atom_semantics.component,
+    guided = site.payload(snapshot)
+    assert guided is not None
+    parent_id = template.lineage_parent_component_id
+    plan = build_component_reconstruction_plan(
+        guided,
+        semantics.component,
         template=template,
-        parent_template=parent_template,
+        parent_template=None if parent_id is None else component_library.get(parent_id),
         orphan_fragment_policy=orphan_fragment_policy,
     )
-    placement_directive = reconstruction_plan.rigid_component_placement_directive(
-        original_residue=original_residue,
-        residue=residue,
-        semantics=heavy_atom_semantics,
-        target_atom_names=site.missing_atom_names(guided_snapshot),
+    directive = plan.rigid_component_placement_directive(
+        original_residue=site.original_payload,
+        residue=prepared_residue,
+        semantics=semantics,
+        target_atom_names=site.missing_atom_names(snapshot),
         orphan_fragment_policy=orphan_fragment_policy,
     )
-    if placement_directive is None:
-        return None, guided_snapshot
+    if directive is None:
+        return None
 
-    placement_transformer = RigidFramePlacementTransformer(
-        site,
-        placement_directive,
-    )
-    guided_context = ProteinTransformationContext.from_snapshot_atom_input(
-        guided_snapshot,
-        atom_input,
-    )
-    if not placement_transformer.is_applicable(guided_context):
-        return None, guided_snapshot
-
-    repaired_snapshot = placement_transformer.transform(guided_context)
-    repaired_residue = site.payload(repaired_snapshot)
-    assert repaired_residue is not None
-    finalized_residue = _apply_fragment_policy(
-        original_residue=original_residue,
-        repaired_residue=repaired_residue,
-        fragment_match=fragment_match,
-        orphan_fragment_policy=orphan_fragment_policy,
-    )
-    finalized_snapshot = (
-        repaired_snapshot
-        if finalized_residue == repaired_residue
-        else _snapshot_with_residue_payload(repaired_snapshot, finalized_residue)
-    )
-    return (
-        _ResidueRepairStageResult(
-            residue=finalized_residue,
-            added_atom_names=_added_atom_names(
-                finalized_residue,
-                original_atom_name_set=original_atom_name_set,
-            ),
-        ),
-        finalized_snapshot,
-    )
-
-
-def _finalize_guided_residue(
-    *,
-    original_residue: CompletionResiduePayload,
-    repaired_residue: CompletionResiduePayload,
-    template: ResidueTemplate,
-    fragment_match: ResidueFragmentMatch,
-    orphan_fragment_policy: OrphanFragmentPolicy,
-) -> CompletionResiduePayload:
-    """Finalize a guidance-only residue using template heavy-atom order."""
-
-    return _apply_fragment_policy(
-        original_residue=original_residue,
-        repaired_residue=repaired_residue.reordered(template.ordered_atom_names()),
-        fragment_match=fragment_match,
-        orphan_fragment_policy=orphan_fragment_policy,
-    )
-
-
-def _apply_fragment_policy(
-    *,
-    original_residue: CompletionResiduePayload,
-    repaired_residue: CompletionResiduePayload,
-    fragment_match: ResidueFragmentMatch,
-    orphan_fragment_policy: OrphanFragmentPolicy,
-) -> CompletionResiduePayload:
-    """Apply orphan-fragment policy without altering transform materialization order."""
-
-    return apply_orphan_fragment_policy(
-        original_residue=original_residue,
-        repaired_residue=repaired_residue,
-        fragment_match=fragment_match,
-        orphan_fragment_policy=orphan_fragment_policy,
-    )
+    placement = RigidFramePlacementTransformer(site, directive)
+    if not placement.is_applicable(context):
+        return None
+    return GeometryPlacementOutcome(placement.transform(context))
 
 
 def _added_atom_names(

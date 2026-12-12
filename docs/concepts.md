@@ -77,8 +77,17 @@ no state-independent closure target. If the observed anchors cannot accommodate
 a closure, completion leaves those atoms absent and reports a placement warning
 rather than moving the anchors. The workflow may keep the unchanged source
 instead; a complete-atom goal then remains unmet, with no automatic packing rescue.
-Explicit orphan-fragment rebuilding and later packing or refinement are separate
-operations that may change existing coordinates.
+
+When a missing atom disconnects part of a residue, heavy-atom completion may
+temporarily remove that fragment to rebuild it. If the rebuild fails, the
+residue keeps its original heavy atoms and the workflow discards any additions
+from that attempt, including atoms copied from a reference. For example, a
+missing carbonyl C can prevent repair, but the original O stays in place.
+The failed attempt does not undo earlier repairs to other residues.
+
+If no fragment was removed, completion can keep atoms it placed before a later
+placement failed. A successful fragment rebuild, packing or refinement can
+change existing coordinates.
 
 The workflow may evaluate more than one candidate result. Candidate preference
 considers requested-goal satisfaction together with hard errors, parser
