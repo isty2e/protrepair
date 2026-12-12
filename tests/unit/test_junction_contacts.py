@@ -4,16 +4,22 @@ from dataclasses import replace
 
 import pytest
 from tests.support.glycosidic_links import (
+    ASN,
     ROOT,
     SER,
     TIP,
     bond,
     deposited_glycan,
+    prepare_glycan,
     with_bonds,
 )
 
 from protrepair import process_structure
-from protrepair.chemistry import ComponentLibrary, build_default_component_library
+from protrepair.chemistry import (
+    ComponentLibrary,
+    build_default_component_library,
+    build_default_restraint_library,
+)
 from protrepair.diagnostics import clashes, junction_geometry
 from protrepair.diagnostics.clash_pair_generation import PreparedAtomSitePairIndex
 from protrepair.diagnostics.clashes import (
@@ -26,14 +32,25 @@ from protrepair.diagnostics.junction_geometry import (
     AngleGap,
     BondAngle,
     BondLength,
+    BondRole,
     ContactDisposition,
     Direct,
     Via,
+    assess_focused_contacts,
     assess_junction_contacts,
 )
+from protrepair.diagnostics.near_covalent import NearCovalentContactPolicy
+from protrepair.diagnostics.parser_readability import RDKitProximityBondCluster
 from protrepair.state.chemistry_observation import StructureChemistryObservation
 from protrepair.structure import AtomRef, ProteinStructure, ResidueId
 from protrepair.structure.topology import BondRelationshipType
+from protrepair.transformer.discrete import axis_rotation
+from protrepair.transformer.discrete.parser_witness_pre_untangle_scoring import (
+    ParserWitnessContactAssessmentBasis,
+)
+from protrepair.transformer.refinement.acceptance import (
+    measure_refinement_acceptance_metrics,
+)
 from protrepair.workflow.contracts import StructureIngressOptions
 from protrepair.workflow.contracts.planning import (
     WorkflowLigandContextMode,
@@ -145,6 +162,9 @@ def test_a_view_retains_the_availability_of_its_binding(
 ) -> None:
     deposit = deposited_glycan(SER)
     source = deposit.read()
+    basis = clashes.prepare_clash_detection_basis(
+        source, component_library=_LIBRARY, policy=ClashPolicy(include_ligands=True)
+    )
     names = (
         frozenset(ref.atom_name for ref in deposit.atoms if ref.residue_id == ROOT)
         if all_sugar
@@ -159,6 +179,15 @@ def test_a_view_retains_the_availability_of_its_binding(
         geometry, contact_report = assess_junction_contacts(
             source, component_library=_LIBRARY
         )
+        snapshot = assess_focused_contacts(
+            source,
+            component_library=_LIBRARY,
+            clash_basis=basis,
+            focus_residue_ids=_FOCUS,
+        )
+        assert snapshot.junctions == geometry.touching(_FOCUS)
+        assert snapshot.steric == contact_report.touching(_FOCUS)
+        assert snapshot.near_covalent is None
         observed = StructureChemistryObservation(
             source
         ).interaction_facts.ligand_contacts
@@ -170,6 +199,9 @@ def test_a_view_retains_the_availability_of_its_binding(
         )
 
     _, rebound = assess_junction_contacts(source, component_library=_LIBRARY)
+    assert assess_focused_contacts(
+        source, component_library=_LIBRARY, clash_basis=basis, focus_residue_ids=_FOCUS
+    ).steric == rebound.touching(_FOCUS)
     assert rebound.touching(_FOCUS).disposition_counts() == {
         ContactDisposition.BONDED_NEIGHBOR: 4
     }
@@ -292,7 +324,8 @@ def test_new_pose_does_not_borrow_an_explanation_for_an_unlinked_collision() -> 
     source = deposit.read()
     _, before = assess_junction_contacts(source, component_library=_LIBRARY)
     deposit.move(neighbor, deposit.position(_C1) + (0.5, 0.0, 0.0))
-    _, after = assess_junction_contacts(deposit.read(), component_library=_LIBRARY)
+    candidate = deposit.read()
+    _, after = assess_junction_contacts(candidate, component_library=_LIBRARY)
     key = (neighbor.residue_id, neighbor.atom_name, ROOT, "C1")
 
     def matches(hit: StericClash) -> bool:
@@ -309,6 +342,153 @@ def test_new_pose_does_not_borrow_an_explanation_for_an_unlinked_collision() -> 
     assert not collision.paths
     assert collision.disposition is ContactDisposition.UNEXPLAINED
 
+    focus = frozenset({neighbor.residue_id})
+    for include_ligands in (True, False):
+        basis = clashes.prepare_clash_detection_basis(
+            source,
+            component_library=_LIBRARY,
+            policy=ClashPolicy(include_ligands=include_ligands),
+        )
+        view = assess_focused_contacts(
+            candidate,
+            component_library=_LIBRARY,
+            clash_basis=basis,
+            focus_residue_ids=focus,
+        )
+        assert (collision in view.steric.contacts) is include_ligands
+        assert not view.junctions.lengths
+
+
+@pytest.mark.parametrize("with_hydrogens", [False, True])
+def test_asn_flip_rebinds_junctions_and_contacts_for_each_score(
+    with_hydrogens: bool,
+) -> None:
+    """A flipped side chain changes the explanation even at equal raw counts."""
+    source = deposited_glycan(ASN).read()
+    if with_hydrogens:
+        source = prepare_glycan(source).structure
+
+    focus = frozenset({ASN.residue_id})
+    policy = ClashPolicy(include_ligands=True)
+    basis = clashes.prepare_clash_detection_basis(
+        source, component_library=_LIBRARY, policy=policy
+    )
+    parser = ParserWitnessContactAssessmentBasis.prepare(
+        source,
+        RDKitProximityBondCluster((ASN.residue_id,), ()),
+        component_library=_LIBRARY,
+        clash_basis=basis,
+    )
+    index = source.constitution.residue_index(ASN.residue_id)
+    flipped = axis_rotation.build_rotated_axis_correction_candidate(
+        structure=source,
+        residue_site=source.constitution.residue_site_at(index),
+        residue_geometry=source.residue_geometry(index),
+        formal_charge_by_atom_name=source.residue_formal_charge_by_atom_name(index),
+        definition=axis_rotation.AXIS_ROTATION_CORRECTION_DEFINITIONS["ASN"],
+        component_library=_LIBRARY,
+        clash_basis=basis,
+    )
+
+    for pose, distance, missing_path, near in (
+        (source, 1.453, 0, 0),
+        (flipped.structure, 3.588, 3, 1),
+    ):
+        indexed = parser.assess(pose, component_library=_LIBRARY)
+        streamed = assess_focused_contacts(
+            pose,
+            component_library=_LIBRARY,
+            focus_residue_ids=focus,
+            clash_basis=clashes.prepare_clash_detection_basis(
+                pose, component_library=_LIBRARY, policy=policy
+            ),
+            proximity=NearCovalentContactPolicy(),
+        )
+        geometry, whole = assess_junction_contacts(pose, component_library=_LIBRARY)
+        assert indexed == streamed
+        assert indexed.steric == whole.touching(focus)
+        assert indexed.junctions == geometry.touching(focus)
+        (junction,) = (
+            row for row in indexed.junctions.lengths if row.role is BondRole.JUNCTION
+        )
+        assert junction.ends == (ASN.ref, _C1)
+        assert junction.distance == pytest.approx(distance, abs=0.001)
+        assert (
+            indexed.steric.disposition_counts().get(ContactDisposition.UNEXPLAINED, 0)
+            == missing_path
+        )
+        assert indexed.near_covalent is not None
+        assert len(indexed.near_covalent.contacts) == near
+
+        metrics = measure_refinement_acceptance_metrics(
+            pose,
+            component_library=_LIBRARY,
+            restraint_library=build_default_restraint_library(),
+            focus_residue_ids=focus,
+            clash_basis=basis,
+        ).focus_quality
+        assert metrics.near_covalent_contact_count == near
+        assert metrics.clash_count == len(indexed.steric.contacts) == 4
+        assert metrics.clash_overlap_sum_angstrom == sum(
+            row.hit.overlap_angstrom for row in indexed.steric.contacts
+        )
+
+        if pose is flipped.structure:
+            assert flipped.score.focus_clash_count == metrics.clash_count
+            assert (
+                flipped.score.focus_clash_overlap_sum_angstrom
+                == metrics.clash_overlap_sum_angstrom
+            )
+
+
+def test_prepared_contacts_refuse_a_different_chemical_interpretation() -> None:
+    source = deposited_glycan(SER).read()
+    basis = clashes.prepare_clash_detection_basis(source, component_library=_LIBRARY)
+    with pytest.raises(ValueError, match="component library"):
+        assess_focused_contacts(
+            source,
+            component_library=ComponentLibrary(),
+            clash_basis=basis,
+            focus_residue_ids=_FOCUS,
+        )
+
+
+def test_an_excluded_hydrogen_is_not_a_missing_junction_arm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = prepare_glycan(deposited_glycan(ASN).read()).structure
+    focus = frozenset({ASN.residue_id})
+    index = source.constitution.residue_index(ASN.residue_id)
+    parents = source.topology.residue_hydrogen_anchor_by_name(
+        constitution=source.constitution, residue_index=index
+    )
+    (name,) = (h for h, parent in parents.items() if parent == ASN.anchor)
+    hydrogen = AtomRef(ASN.residue_id, name)
+    monkeypatch.setattr(
+        clashes,
+        "unresolved_atom_names",
+        lambda _, rid: frozenset({name}) if rid in focus else frozenset(),
+    )
+    for include_h in (True, False):
+        basis = clashes.prepare_clash_detection_basis(
+            source,
+            component_library=_LIBRARY,
+            policy=ClashPolicy(include_ligands=True, include_hydrogens=include_h),
+        )
+        view = assess_focused_contacts(
+            source,
+            component_library=_LIBRARY,
+            clash_basis=basis,
+            focus_residue_ids=focus,
+        )
+        expected = frozenset({hydrogen}) if include_h else frozenset()
+        assert view.steric.unavailable == view.junctions.unavailable == expected
+        assert any(hydrogen in row.ends for row in view.junctions.lengths) is include_h
+        assert (
+            any(row.angle is AngleGap.BLOCKED_BY_ARMS for row in view.junctions.angles)
+            is include_h
+        )
+
 
 def test_hit_identity_order_and_multiplicity_survive_attribution(
     monkeypatch: pytest.MonkeyPatch,
@@ -321,7 +501,7 @@ def test_hit_identity_order_and_multiplicity_survive_attribution(
     monkeypatch.setattr(
         ClashDetectionContext,
         "detect_clashes",
-        lambda self, *, focus_residue_ids: supplied,
+        lambda self, *, focus_residue_ids, prepared_pair_index: supplied,
     )
     _, view = assess_junction_contacts(source, component_library=_LIBRARY)
     assert tuple(map(id, view.raw_report().clashes)) == tuple(map(id, supplied.clashes))
@@ -334,7 +514,10 @@ def test_search_error_does_not_return_an_empty_assessment(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     def search_error(
-        self: ClashDetectionContext, *, focus_residue_ids: frozenset[ResidueId] | None
+        self: ClashDetectionContext,
+        *,
+        focus_residue_ids: frozenset[ResidueId] | None,
+        prepared_pair_index: PreparedAtomSitePairIndex | None,
     ) -> ClashReport:
         raise RuntimeError("contact index unavailable")
 

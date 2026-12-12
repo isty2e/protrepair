@@ -7,10 +7,10 @@ from protrepair.chemistry.component.library import ComponentLibrary
 from protrepair.diagnostics.clashes import (
     ClashDetectionBasis,
     StericClash,
-    detect_clashes_from_context,
-    prepare_clash_detection_context,
+    prepare_clash_detection_basis,
 )
 from protrepair.diagnostics.geometry import detect_heavy_geometry
+from protrepair.diagnostics.junction_geometry import assess_focused_contacts
 from protrepair.scope import AtomSetScope
 from protrepair.structure.aggregate import ProteinStructure
 from protrepair.structure.constitution import ResidueSite
@@ -84,6 +84,11 @@ def select_best_discrete_correction_candidate(
 
     if not definition.supports_residue(residue_site):
         return None
+
+    if clash_basis is None:
+        clash_basis = prepare_clash_detection_basis(
+            structure, component_library=component_library
+        )
 
     original_candidate = score_discrete_correction_candidate(
         structure=structure,
@@ -237,23 +242,25 @@ def score_discrete_correction_candidate(
 ) -> DiscreteCorrectionCandidate:
     """Return one scored residue-local discrete correction candidate."""
 
-    clash_context = prepare_clash_detection_context(
+    focus = frozenset((residue_id,))
+    if clash_basis is None:
+        clash_basis = prepare_clash_detection_basis(
+            structure, component_library=component_library
+        )
+    observed = assess_focused_contacts(
         structure,
+        focus_residue_ids=focus,
         component_library=component_library,
-        basis=clash_basis,
+        clash_basis=clash_basis,
     )
-    focus_clashes = detect_clashes_from_context(
-        clash_context,
-        focus_residue_ids=frozenset((residue_id,)),
-    ).clashes
-    focus_heavy_clashes = _heavy_heavy_clashes(
-        structure,
-        focus_clashes,
+    focus_clashes = observed.steric.raw_report().clashes
+    focus_heavy_clashes = tuple(
+        hit for hit in focus_clashes if hit.is_heavy_pair(structure.constitution)
     )
     geometry_report = detect_heavy_geometry(
         structure,
         component_library=component_library,
-        residue_ids=frozenset((residue_id,)),
+        residue_ids=focus,
     )
     return DiscreteCorrectionCandidate(
         structure=structure,
@@ -298,41 +305,3 @@ def focus_fractional_clash_overlap_sum(
         clash.overlap_angstrom / (clash.distance_angstrom + clash.overlap_angstrom)
         for clash in clashes
     )
-
-
-def _heavy_heavy_clashes(
-    structure: ProteinStructure,
-    clashes: Iterable[StericClash],
-) -> tuple[StericClash, ...]:
-    """Return only heavy-atom clashes for heavy-atom orientation scoring."""
-
-    return tuple(
-        clash
-        for clash in clashes
-        if not _clash_endpoint_is_hydrogen(
-            structure,
-            residue_id=clash.left_residue_id,
-            atom_name=clash.left_atom_name,
-        )
-        and not _clash_endpoint_is_hydrogen(
-            structure,
-            residue_id=clash.right_residue_id,
-            atom_name=clash.right_atom_name,
-        )
-    )
-
-
-def _clash_endpoint_is_hydrogen(
-    structure: ProteinStructure,
-    *,
-    residue_id: ResidueId,
-    atom_name: str,
-) -> bool:
-    """Return whether one clash endpoint has hydrogen chemical behavior."""
-
-    return structure.constitution.atom_site_at(
-        structure.constitution.atom_index_in_residue(
-            structure.constitution.residue_index(residue_id),
-            atom_name,
-        )
-    ).is_hydrogen()

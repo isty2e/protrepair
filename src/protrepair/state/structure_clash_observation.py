@@ -116,37 +116,9 @@ def heavy_heavy_clashes(
 ) -> tuple[StericClash, ...]:
     """Return clashes whose endpoints are both non-hydrogen atoms."""
 
-    return tuple(clash for clash in clashes if is_heavy_heavy_clash(structure, clash))
-
-
-def is_heavy_heavy_clash(structure: ProteinStructure, clash: StericClash) -> bool:
-    """Classify both endpoints by chemical element, including H isotopes."""
-
-    return not _clash_endpoint_is_hydrogen(
-        structure,
-        residue_id=clash.left_residue_id,
-        atom_name=clash.left_atom_name,
-    ) and not _clash_endpoint_is_hydrogen(
-        structure,
-        residue_id=clash.right_residue_id,
-        atom_name=clash.right_atom_name,
+    return tuple(
+        clash for clash in clashes if clash.is_heavy_pair(structure.constitution)
     )
-
-
-def _clash_endpoint_is_hydrogen(
-    structure: ProteinStructure,
-    *,
-    residue_id: ResidueId,
-    atom_name: str,
-) -> bool:
-    """Return whether one clash endpoint has hydrogen chemical behavior."""
-
-    return structure.constitution.atom_site_at(
-        structure.constitution.atom_index_in_residue(
-            structure.constitution.residue_index(residue_id),
-            atom_name,
-        )
-    ).is_hydrogen()
 
 
 def polymer_ligand_clashes(
@@ -170,7 +142,6 @@ __all__ = [
     "active_chemistry_readiness_facts",
     "clash_state_from_count",
     "heavy_heavy_clashes",
-    "is_heavy_heavy_clash",
     "is_polymer_ligand_clash",
     "polymer_ligand_clashes",
     "protein_self_clashes",

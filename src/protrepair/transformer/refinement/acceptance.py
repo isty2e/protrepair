@@ -11,18 +11,18 @@ from protrepair.diagnostics.clashes import (
     ClashPolicy,
     ClashReport,
     StericClash,
-    detect_clashes_from_context,
-    prepare_clash_detection_context,
+    prepare_clash_detection_basis,
 )
 from protrepair.diagnostics.events import ValidationIssue
 from protrepair.diagnostics.geometry import BondLengthOutlier, detect_heavy_geometry
+from protrepair.diagnostics.junction_geometry import assess_focused_contacts
 from protrepair.diagnostics.kinds import (
     IssueSeverity,
     ValidationIssueKind,
 )
 from protrepair.diagnostics.near_covalent import (
     NearCovalentContact,
-    detect_near_covalent_contacts_from_context,
+    NearCovalentContactPolicy,
 )
 from protrepair.diagnostics.parser_readability import (
     measure_rdkit_no_conect_sanitize_readability_metrics,
@@ -301,26 +301,28 @@ def measure_refinement_acceptance_metrics(
 ) -> RefinementAcceptanceMetrics:
     """Return clash and geometry metrics over one selected residue region."""
 
-    clash_context = prepare_clash_detection_context(
+    if clash_basis is None:
+        clash_basis = prepare_clash_detection_basis(
+            structure,
+            component_library=component_library,
+            policy=DEFAULT_REFINEMENT_CLASH_POLICY,
+        )
+    observed = assess_focused_contacts(
         structure,
         component_library=component_library,
-        basis=clash_basis,
-        policy=DEFAULT_REFINEMENT_CLASH_POLICY if clash_basis is None else None,
-    )
-    focus_clashes = detect_clashes_from_context(
-        clash_context,
         focus_residue_ids=focus_residue_ids,
-    ).clashes
+        clash_basis=clash_basis,
+        proximity=NearCovalentContactPolicy(),
+    )
+    focus_clashes = observed.steric.raw_report().clashes
+    assert observed.near_covalent is not None
+    near_covalent_contacts = observed.near_covalent.contacts
+
     geometry_report = detect_heavy_geometry(
         structure,
         component_library=component_library,
         restraint_library=restraint_library,
         residue_ids=focus_residue_ids,
-    )
-    near_covalent_contacts = detect_near_covalent_contacts_from_context(
-        structure,
-        clash_context,
-        focus_residue_ids=focus_residue_ids,
     )
     stereochemistry_report = detect_sidechain_stereochemistry(
         structure,

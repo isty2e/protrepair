@@ -7,16 +7,26 @@ from enum import Enum, auto
 from math import acos, degrees, dist, isfinite
 
 from protrepair.chemistry import ComponentLibrary
+from protrepair.diagnostics.clash_pair_generation import PreparedAtomSitePairIndex
 from protrepair.diagnostics.clashes import (
+    ClashDetectionBasis,
+    ClashDetectionContext,
     ClashPolicy,
     ClashReport,
     StericClash,
     prepare_clash_detection_context,
 )
 from protrepair.diagnostics.geometry import GEOMETRY_DEGENERATE_NORM_EPSILON
+from protrepair.diagnostics.near_covalent import (
+    NearCovalentContact,
+    NearCovalentContactBasis,
+    NearCovalentContactPolicy,
+    detect_near_covalent_contacts_from_context,
+)
 from protrepair.geometry import Vec3
 from protrepair.structure.aggregate import ProteinStructure
 from protrepair.structure.cap_attachment import PEPTIDE_CAP_COMPONENT_IDS
+from protrepair.structure.constitution import ResidueRole
 from protrepair.structure.labels import AtomRef, ResidueId
 from protrepair.structure.topology import BondRelationshipType, TopologyBond
 
@@ -118,7 +128,7 @@ ContactPath = BondLength | BondAngle | Direct | Via
 
 @dataclass(frozen=True, slots=True)
 class BondedGeometryAssessment:
-    """Recorded junction paths and the full set of unbound non-water atoms."""
+    """Recorded junction paths and all unavailable atoms in the search domain."""
 
     unavailable: frozenset[AtomRef]
     lengths: tuple[BondLength, ...]
@@ -230,34 +240,45 @@ class ContactAssessment:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class NearCovalentAssessment:
+    """Near-covalent contacts under one cutoff policy on the shared pair domain."""
+
+    policy: NearCovalentContactPolicy
+    contacts: tuple[NearCovalentContact, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class FocusedContacts:
+    """Evidence touching the requested residues in the intact candidate.
+
+    The near-covalent query is independent of steric overlap. Its absence
+    means it was not requested; a search with no hits still records its policy.
+    """
+
+    focus_residue_ids: frozenset[ResidueId]
+    junctions: BondedGeometryAssessment
+    steric: ContactAssessment
+    near_covalent: NearCovalentAssessment | None
+
+
 class _JunctionBinding:
-    def __init__(
-        self, structure: ProteinStructure, component_library: ComponentLibrary
-    ) -> None:
-        self.context = prepare_clash_detection_context(
-            structure,
-            component_library=component_library,
-            policy=ClashPolicy(include_ligands=True),
-        )
-        self.positions = {
-            site.atom_ref(): site.geometry.position for site in self.context.atom_sites
-        }
-        self.constitution = structure.constitution
-        self.topology = structure.topology
+    def __init__(self, context: ClashDetectionContext) -> None:
+        self.context = context
+        self.constitution = context.constitution
+        self.topology = context.topology
         self.parents: dict[ResidueId, Mapping[str, str]] = {}
 
-        residues = tuple(self.constitution.iter_residues(include_ligands=True))
-        self.unavailable = frozenset(
-            ref
-            for residue in residues
-            for atom in residue.atom_sites
-            if (ref := AtomRef(residue.residue_id, atom.name)) not in self.positions
+    def _eligible(self, rid: ResidueId) -> bool:
+        index = self.constitution.residue_index(rid)
+        return (
+            self.constitution.role_at(index) is not ResidueRole.WATER
+            and self.constitution.residue_site_at(index).component_id
+            not in PEPTIDE_CAP_COMPONENT_IDS
         )
-        self.eligible = {
-            r.residue_id
-            for r in residues
-            if r.component_id not in PEPTIDE_CAP_COMPONENT_IDS
-        }
+
+    def _position(self, ref: AtomRef) -> Vec3:
+        return self.context.geometry.position(self.constitution.atom_index(ref))
 
     def _verified_parent(self, hydrogen: AtomRef, parent: AtomRef) -> bool:
         rid = hydrogen.residue_id
@@ -279,11 +300,19 @@ class _JunctionBinding:
 
         i, j = bond.endpoint_pair()
         a, b = self.constitution.atom_ref_at(i), self.constitution.atom_ref_at(j)
-        if a.residue_id not in self.eligible or b.residue_id not in self.eligible:
+        if not self._eligible(a.residue_id) or not self._eligible(b.residue_id):
+            return None
+        if not self.context.policy.include_hydrogens and any(
+            self.constitution.atom_site_at(index).is_hydrogen() for index in (i, j)
+        ):
             return None
 
         ends = _pair(a, b)
-        distance = _separation(self.positions.get(a), self.positions.get(b))
+        distance = (
+            LengthGap.UNAVAILABLE_ENDPOINT
+            if a in self.context.unavailable or b in self.context.unavailable
+            else _separation(self._position(a), self._position(b))
+        )
         if kind is BondRelationshipType.UNKNOWN:
             return UncertainEdge(
                 ends, bond.order, LinkCause.UNKNOWN_RELATIONSHIP, distance
@@ -299,6 +328,9 @@ class _JunctionBinding:
         return BondLength(ends, bond.order, role, distance)
 
     def measure(self) -> BondedGeometryAssessment:
+        if not self.context.policy.include_ligands or not self.constitution.ligands:
+            return BondedGeometryAssessment(self.context.unavailable, (), (), ())
+
         crossings = {
             bond.endpoint_pair(): bond
             for ligand in self.constitution.ligands
@@ -351,7 +383,7 @@ class _JunctionBinding:
         direct.sort(key=lambda path: path.edge.ends)
         via.sort(key=lambda path: (path.junction.ends, path.edge.ends))
         return BondedGeometryAssessment(
-            self.unavailable, tuple(lengths), tuple(angles), (*direct, *via)
+            self.context.unavailable, tuple(lengths), tuple(angles), (*direct, *via)
         )
 
     def _angle(self, center: AtomRef, left: BondLength, right: BondLength) -> BondAngle:
@@ -363,20 +395,18 @@ class _JunctionBinding:
         ):
             return BondAngle(left, right, AngleGap.BLOCKED_BY_ARMS)
 
-        a = self.positions[left.other_end(center)]
-        b = self.positions[right.other_end(center)]
+        a = self._position(left.other_end(center))
+        b = self._position(right.other_end(center))
         cosine = sum(
             ((x - c) / d1) * ((y - c) / d2)
-            for x, c, y in zip(a, self.positions[center], b, strict=True)
+            for x, c, y in zip(a, self._position(center), b, strict=True)
         )
         if not isfinite(cosine):
             return BondAngle(left, right, AngleGap.NONFINITE_ANGLE)
         return BondAngle(left, right, degrees(acos(max(-1.0, min(1.0, cosine)))))
 
 
-def _separation(a: Vec3 | None, b: Vec3 | None) -> float | LengthGap:
-    if a is None or b is None:
-        return LengthGap.UNAVAILABLE_ENDPOINT
+def _separation(a: Vec3, b: Vec3) -> float | LengthGap:
     distance = dist(a, b)
     return distance if isfinite(distance) else LengthGap.NONFINITE_DISTANCE
 
@@ -398,7 +428,12 @@ def assess_junction_geometry(
     BondedGeometryAssessment
         Measurements and gaps for the recorded paths in this binding.
     """
-    return _JunctionBinding(structure, component_library).measure()
+    context = prepare_clash_detection_context(
+        structure,
+        component_library=component_library,
+        policy=ClashPolicy(include_ligands=True),
+    )
+    return _JunctionBinding(context).measure()
 
 
 def assess_junction_contacts(
@@ -424,10 +459,22 @@ def assess_junction_contacts(
     tuple[BondedGeometryAssessment, ContactAssessment]
         All measured and blocked junction paths, and the hits they may explain.
     """
-    binding = _JunctionBinding(structure, component_library)
-    geometry = binding.measure()
-    paths = geometry._paths_by_pair()
-    report = binding.context.detect_clashes(focus_residue_ids=focus_residue_ids)
+    context = prepare_clash_detection_context(
+        structure,
+        component_library=component_library,
+        policy=ClashPolicy(include_ligands=True),
+    )
+    return _assess_contacts(context, focus_residue_ids)
+
+
+def _assess_contacts(
+    context: ClashDetectionContext,
+    focus: frozenset[ResidueId] | None,
+    index: PreparedAtomSitePairIndex | None = None,
+) -> tuple[BondedGeometryAssessment, ContactAssessment]:
+    geometry = _JunctionBinding(context).measure()
+    report = context.detect_clashes(focus_residue_ids=focus, prepared_pair_index=index)
+    paths = geometry._paths_by_pair() if report.clashes else {}
 
     contacts = []
     for hit in report.clashes:
@@ -437,5 +484,75 @@ def assess_junction_contacts(
         )
         contacts.append(Contact(hit, paths.get(pair, ())))
     return geometry, ContactAssessment(
-        binding.context.policy, geometry.unavailable, tuple(contacts)
+        context.policy, geometry.unavailable, tuple(contacts)
     )
+
+
+def assess_focused_contacts(
+    structure: ProteinStructure,
+    *,
+    focus_residue_ids: frozenset[ResidueId],
+    component_library: ComponentLibrary,
+    clash_basis: ClashDetectionBasis,
+    proximity: NearCovalentContactPolicy | NearCovalentContactBasis | None = None,
+) -> FocusedContacts:
+    """Measure a candidate in its full pocket, then select the requested evidence.
+
+    Parameters
+    ----------
+    structure : ProteinStructure
+        Candidate with the same graph as the preparation.
+    focus_residue_ids : frozenset of ResidueId
+        Include pairs with at least one endpoint here.
+    component_library : ComponentLibrary
+        Chemistry used by the candidate evaluator.
+    clash_basis : ClashDetectionBasis
+        Coordinate-independent chemistry and steric search policy.
+    proximity : NearCovalentContactPolicy or NearCovalentContactBasis or None
+        A policy requests a streaming search. A prepared basis shares the
+        candidate's spatial index between searches. None skips proximity.
+
+    Returns
+    -------
+    FocusedContacts
+        Junction terms and contact evidence on the current usable sites.
+
+    Raises
+    ------
+    ValueError
+        The preparation does not match the graph, library or pair policy.
+    """
+    focus = frozenset(focus_residue_ids)
+    cell_size = clash_basis.candidate_cell_size_angstrom
+    prepared = None
+    if isinstance(proximity, NearCovalentContactBasis):
+        prepared = proximity
+        cell_size = max(cell_size, prepared.candidate_cell_size_angstrom)
+        proximity = prepared.contact_policy
+
+    context = clash_basis.bind_context(
+        structure,
+        component_library=component_library,
+        candidate_cell_size_angstrom=cell_size,
+    )
+    index = (
+        PreparedAtomSitePairIndex(
+            atom_sites=context.atom_sites, focus_residue_ids=focus
+        )
+        if prepared is not None
+        else None
+    )
+    geometry, steric = _assess_contacts(context, focus, index)
+
+    near = None
+    if proximity is not None:
+        hits = detect_near_covalent_contacts_from_context(
+            structure,
+            context,
+            focus_residue_ids=focus,
+            policy=proximity,
+            basis=prepared,
+            prepared_pair_index=index,
+        )
+        near = NearCovalentAssessment(proximity, hits)
+    return FocusedContacts(focus, geometry.touching(focus), steric, near)

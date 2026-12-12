@@ -854,6 +854,15 @@ def test_parser_witness_contact_basis_preserves_candidate_rank(
             component_library=component_library,
         )
     )
+    observed = contact_assessment_basis.assess(
+        structure, component_library=component_library
+    )
+    assert observed.steric.raw_report().clashes == focus_clashes
+    assert observed.near_covalent is not None
+    assert observed.near_covalent.contacts == near_covalent_contacts
+    assert not observed.junctions.lengths
+    assert not observed.junctions.angles
+    assert not observed.junctions.uncertain
 
     actual_rank = parser_scoring_module.parser_witness_pre_untangle_candidate_rank(
         structure,

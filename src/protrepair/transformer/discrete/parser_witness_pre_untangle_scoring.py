@@ -4,15 +4,16 @@ from dataclasses import dataclass
 
 from protrepair.chemistry import ElementRadiusLookup, RadiusKind, prepare_radius_lookup
 from protrepair.chemistry.component.library import ComponentLibrary
-from protrepair.diagnostics.clash_pair_generation import PreparedAtomSitePairIndex
 from protrepair.diagnostics.clashes import (
     ClashDetectionBasis,
-    detect_clashes_from_context,
     prepare_clash_detection_basis,
+)
+from protrepair.diagnostics.junction_geometry import (
+    FocusedContacts,
+    assess_focused_contacts,
 )
 from protrepair.diagnostics.near_covalent import (
     NearCovalentContactBasis,
-    detect_near_covalent_contacts_from_context,
     prepare_near_covalent_contact_basis,
 )
 from protrepair.diagnostics.parser_readability import (
@@ -33,15 +34,6 @@ from protrepair.transformer.discrete.parser_witness_pre_untangle_types import (
 )
 
 PARSER_WITNESS_PRE_UNTANGLE_COVALENT_MARGIN_ANGSTROM = 0.45
-
-
-@dataclass(frozen=True, slots=True)
-class ParserWitnessContactAssessment:
-    """Contact-derived rank components for one parser-witness candidate."""
-
-    focus_near_covalent_contact_count: int
-    focus_total_near_covalent_overlap_angstrom: float
-    focus_clash_count: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,15 +69,6 @@ class ParserWitnessContactAssessmentBasis:
             self,
             "focus_residue_ids",
             frozenset(self.focus_residue_ids),
-        )
-
-    @property
-    def shared_candidate_cell_size_angstrom(self) -> float:
-        """Return the cell size required by both independent metrics."""
-
-        return max(
-            self.clash_basis.candidate_cell_size_angstrom,
-            self.near_covalent_basis.candidate_cell_size_angstrom,
         )
 
     @classmethod
@@ -137,36 +120,34 @@ class ParserWitnessContactAssessmentBasis:
             near_covalent_basis=near_covalent_basis,
         )
 
-    def assess(self, structure: ProteinStructure) -> ParserWitnessContactAssessment:
-        """Assess both contact metrics over one shared coordinate-bound index."""
+    def assess(
+        self, structure: ProteinStructure, *, component_library: ComponentLibrary
+    ) -> FocusedContacts:
+        """Search both distance regimes on a single grid for this pose.
 
-        self.near_covalent_basis.require_compatible_structure(structure)
-        clash_context = self.clash_basis.bind_context(
+        Parameters
+        ----------
+        structure : ProteinStructure
+            Current candidate in the cluster search.
+        component_library : ComponentLibrary
+            Active definitions for the candidate.
+
+        Returns
+        -------
+        FocusedContacts
+            Steric and near-covalent evidence touching the cluster.
+
+        Raises
+        ------
+        ValueError
+            The pose belongs to another graph or chemical interpretation.
+        """
+        return assess_focused_contacts(
             structure,
-            candidate_cell_size_angstrom=(self.shared_candidate_cell_size_angstrom),
-        )
-        prepared_pair_index = PreparedAtomSitePairIndex(
-            atom_sites=clash_context.atom_sites,
+            component_library=component_library,
             focus_residue_ids=self.focus_residue_ids,
-        )
-        focus_clashes = detect_clashes_from_context(
-            clash_context,
-            focus_residue_ids=self.focus_residue_ids,
-            prepared_pair_index=prepared_pair_index,
-        ).clashes
-        near_covalent_contacts = detect_near_covalent_contacts_from_context(
-            structure,
-            clash_context,
-            focus_residue_ids=self.focus_residue_ids,
-            basis=self.near_covalent_basis,
-            prepared_pair_index=prepared_pair_index,
-        )
-        return ParserWitnessContactAssessment(
-            focus_near_covalent_contact_count=len(near_covalent_contacts),
-            focus_total_near_covalent_overlap_angstrom=sum(
-                contact.overlap_angstrom for contact in near_covalent_contacts
-            ),
-            focus_clash_count=len(focus_clashes),
+            clash_basis=self.clash_basis,
+            proximity=self.near_covalent_basis,
         )
 
 
@@ -275,18 +256,20 @@ def parser_witness_pre_untangle_candidate_rank(
         raise ValueError(
             "parser-witness contact assessment basis conflicts with clash basis"
         )
-    contact_assessment = active_contact_assessment_basis.assess(structure)
+    observed = active_contact_assessment_basis.assess(
+        structure, component_library=component_library
+    )
+    assert observed.near_covalent is not None
+    near = observed.near_covalent.contacts
     return ParserWitnessPreUntangleCandidateRank(
         parser_extra_heavy_proximity_bond_count=(
             parser_extra_heavy_proximity_bond_count
         ),
-        focus_near_covalent_contact_count=(
-            contact_assessment.focus_near_covalent_contact_count
+        focus_near_covalent_contact_count=len(near),
+        focus_total_near_covalent_overlap_angstrom=sum(
+            contact.overlap_angstrom for contact in near
         ),
-        focus_total_near_covalent_overlap_angstrom=(
-            contact_assessment.focus_total_near_covalent_overlap_angstrom
-        ),
-        focus_clash_count=contact_assessment.focus_clash_count,
+        focus_clash_count=len(observed.steric.contacts),
         target_score=target_score,
         absolute_angle_degrees=abs(angle_degrees),
         angle_degrees=angle_degrees,

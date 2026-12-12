@@ -16,7 +16,6 @@ from protrepair.state.structure_axes import (
 from protrepair.state.structure_clash_observation import (
     active_chemistry_readiness_facts,
     clash_state_from_count,
-    is_heavy_heavy_clash,
     is_polymer_ligand_clash,
     total_clash_overlap_angstrom,
     worst_clash_overlap_angstrom,
@@ -125,7 +124,7 @@ class StructureInteractionFacts:
             unavailable=assessed.unavailable,
             hydrogen_inclusive_contacts=mixed,
             heavy_atom_contacts=tuple(
-                row for row in mixed if is_heavy_heavy_clash(structure, row.hit)
+                row for row in mixed if row.hit.is_heavy_pair(structure.constitution)
             ),
         )
 

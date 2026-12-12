@@ -178,6 +178,8 @@ class ResidueContext:
         Residues connected by supported peptide adjacency.
     cap_junction : tuple[AtomRef, AtomRef] or None
         Verified cap and peptide endpoints for local bonded-pair exclusions.
+    unusable_atoms : frozenset of str
+        Atom names without usable coordinates in this binding.
 
     Raises
     ------
@@ -354,6 +356,7 @@ class ClashDetectionContext:
     """
 
     atom_sites: tuple[AtomSite, ...]
+    unavailable: frozenset[AtomRef]
     policy: ClashPolicy
     geometry: StructureGeometry = field(repr=False, compare=False)
     _topology_facts: _ClashTopologyFacts = field(repr=False, compare=False)
@@ -542,6 +545,7 @@ class ClashDetectionBasis:
 
     _residue_context_bases: tuple[_ResidueContextBasis, ...]
     _atom_site_bases: tuple[_AtomSiteBasis, ...]
+    component_library: ComponentLibrary = field(repr=False, compare=False)
     policy: ClashPolicy
     constitution: StructureConstitution = field(repr=False, compare=False)
     topology: StructureTopology = field(repr=False, compare=False)
@@ -612,20 +616,51 @@ class ClashDetectionBasis:
 
         return self._topology_facts.is_compatible_with(structure)
 
-    def _bind_atom_sites(
+    def bind_context(
         self,
         structure: ProteinStructure,
         *,
-        candidate_cell_size_angstrom: float,
-    ) -> tuple[AtomSite, ...]:
-        """Bind this reusable basis to coordinate-derived atom sites."""
+        component_library: ComponentLibrary | None = None,
+        candidate_cell_size_angstrom: float | None = None,
+    ) -> ClashDetectionContext:
+        """Bind the current pose and available sites to the prepared chemistry.
+
+        Parameters
+        ----------
+        structure : ProteinStructure
+            A pose with the original constitution and topology.
+        component_library : ComponentLibrary or None
+            When supplied, the caller's definitions must match the prepared ones.
+        candidate_cell_size_angstrom : float or None
+            Optional larger cell size for a shared spatial search.
+
+        Returns
+        -------
+        ClashDetectionContext
+            Positioned sites and the in-profile atoms omitted from this search.
+
+        Raises
+        ------
+        ValueError
+            The graph or library changed, or the cell size cannot cover the cutoff.
+        """
 
         if not self.is_compatible_with(structure):
             raise ValueError(
                 "clash detection basis requires its compatible immutable constitution "
                 "and topology"
             )
+        if (
+            component_library is not None
+            and component_library is not self.component_library
+            and component_library != self.component_library
+        ):
+            raise ValueError(
+                "clash detection basis requires a matching component library"
+            )
 
+        if candidate_cell_size_angstrom is None:
+            candidate_cell_size_angstrom = self.candidate_cell_size_angstrom
         if (
             not isfinite(candidate_cell_size_angstrom)
             or candidate_cell_size_angstrom < self.candidate_cell_size_angstrom
@@ -639,7 +674,7 @@ class ClashDetectionBasis:
             structure,
             self._residue_context_bases,
         )
-        return tuple(
+        atom_sites = tuple(
             AtomSite(
                 atom_name=atom_site_basis.atom_name,
                 element=atom_site_basis.element,
@@ -658,29 +693,18 @@ class ClashDetectionBasis:
             ].unusable_atoms
         )
 
-    def bind_context(
-        self,
-        structure: ProteinStructure,
-        *,
-        candidate_cell_size_angstrom: float | None = None,
-    ) -> ClashDetectionContext:
-        """Bind this reusable basis to one coordinate-bound detection context."""
-
-        active_candidate_cell_size_angstrom = (
-            self.candidate_cell_size_angstrom
-            if candidate_cell_size_angstrom is None
-            else candidate_cell_size_angstrom
-        )
         return ClashDetectionContext(
-            atom_sites=self._bind_atom_sites(
-                structure,
-                candidate_cell_size_angstrom=active_candidate_cell_size_angstrom,
+            atom_sites=atom_sites,
+            unavailable=(
+                frozenset()
+                if len(atom_sites) == len(self._atom_site_bases)
+                else _unavailable_atoms(residue_contexts, self.policy)
             ),
             policy=self.policy,
             geometry=structure.geometry,
             _topology_facts=self._topology_facts,
             van_der_waals_radius_by_element=self.van_der_waals_radius_by_element,
-            candidate_cell_size_angstrom=active_candidate_cell_size_angstrom,
+            candidate_cell_size_angstrom=candidate_cell_size_angstrom,
             _construction_token=_PREPARED_CLASH_ARTIFACT_TOKEN,
         )
 
@@ -704,6 +728,30 @@ class StericClash:
     def __post_init__(self) -> None:
         if self.overlap_angstrom <= 0:
             raise ValueError("steric clashes must have positive overlap")
+
+    def is_heavy_pair(self, constitution: StructureConstitution) -> bool:
+        """Check both elements, treating D and T as hydrogen.
+
+        Parameters
+        ----------
+        constitution : StructureConstitution
+            The graph whose atoms produced this hit.
+
+        Returns
+        -------
+        bool
+            True when neither endpoint is a hydrogen isotope.
+        """
+        for rid, name in (
+            (self.left_residue_id, self.left_atom_name),
+            (self.right_residue_id, self.right_atom_name),
+        ):
+            index = constitution.atom_index_in_residue(
+                constitution.residue_index(rid), name
+            )
+            if constitution.atom_site_at(index).is_hydrogen():
+                return False
+        return True
 
 
 @dataclass(frozen=True, slots=True)
@@ -893,6 +941,7 @@ def prepare_clash_detection_basis(
     return ClashDetectionBasis(
         _residue_context_bases=residue_context_bases,
         _atom_site_bases=atom_site_bases,
+        component_library=component_library,
         policy=normalized_policy,
         constitution=structure.constitution,
         topology=structure.topology,
@@ -985,6 +1034,7 @@ def prepare_projected_clash_detection_context(
     )
     return _clash_detection_context_from_atom_sites(
         atom_sites,
+        unavailable=_unavailable_atoms(residue_contexts, normalized_policy),
         policy=normalized_policy,
         constitution=structure.constitution,
         geometry=structure.geometry,
@@ -1011,6 +1061,7 @@ def detect_clashes_from_context(
 def _clash_detection_context_from_atom_sites(
     atom_sites: tuple[AtomSite, ...],
     *,
+    unavailable: frozenset[AtomRef],
     policy: ClashPolicy,
     constitution: StructureConstitution,
     geometry: StructureGeometry,
@@ -1022,6 +1073,7 @@ def _clash_detection_context_from_atom_sites(
 
     return ClashDetectionContext(
         atom_sites=atom_sites,
+        unavailable=unavailable,
         policy=policy,
         geometry=geometry,
         _topology_facts=_ClashTopologyFacts(
@@ -1627,6 +1679,19 @@ def build_projected_residue_contexts(
             )
             if basis.residue_id in selected_residue_ids
         ),
+    )
+
+
+def _unavailable_atoms(
+    contexts: tuple[ResidueContext, ...], policy: ClashPolicy
+) -> frozenset[AtomRef]:
+    return frozenset(
+        AtomRef(context.residue_id, atom.name)
+        for context in contexts
+        if context.unusable_atoms
+        for atom in context.residue_site.atom_sites
+        if atom.name in context.unusable_atoms
+        and (policy.include_hydrogens or not atom.is_hydrogen())
     )
 
 
