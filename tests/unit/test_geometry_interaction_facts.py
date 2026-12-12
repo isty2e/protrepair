@@ -1,5 +1,6 @@
 """Unit tests for intrinsic-geometry and interaction fact owners."""
 
+from dataclasses import replace
 from math import sqrt
 from pathlib import Path
 
@@ -42,12 +43,17 @@ from protrepair.state import (
     ParserCompatibilityState,
     PolymerLigandContactObservation,
     StereochemistryState,
+    StructureChemistryReadinessFacts,
     StructureInteractionFacts,
     StructureIntrinsicGeometryFacts,
     StructureParserCompatibilityFacts,
+    derive_projection_coverage_and_chemistry_readiness_facts,
 )
 from protrepair.state.chemistry_observation import StructureChemistryObservation
-from protrepair.state.structure_clash_observation import polymer_ligand_clashes
+from protrepair.state.structure_clash_observation import (
+    active_chemistry_readiness_facts,
+    polymer_ligand_clashes,
+)
 from protrepair.structure import AtomRef, ProteinStructure
 from protrepair.structure.backbone_availability import (
     BackboneAvailability,
@@ -623,6 +629,60 @@ def _projection(
     return value
 
 
+def test_whole_clashes_reuse_current_readiness_only_on_its_carrier() -> None:
+    source = _serine_contact()
+    library = build_default_component_library()
+    whole = StructureChemistryReadinessFacts.from_structure(
+        source, component_library=library
+    )
+    assert (
+        active_chemistry_readiness_facts(
+            source, component_library=library, chemistry_readiness_facts=whole
+        )
+        is whole
+    )
+    with pytest.raises(ValueError, match="same structure"):
+        StructureInteractionFacts.from_structure(
+            _serine_contact(distant=True), chemistry_readiness_facts=whole
+        )
+
+
+@pytest.mark.parametrize("hint", ("empty", "serine", "other_library", "edited"))
+def test_whole_clashes_do_not_use_incompatible_hydrogen_coverage(hint: str) -> None:
+    source = _serine_contact().without_atom_refs((AtomRef(ResidueId("A", 16), "HA"),))
+    if hint == "edited":
+        readiness = replace(
+            StructureChemistryReadinessFacts.from_structure(source),
+            hydrogen_coverage_state=HydrogenCoverageState.COMPLETE,
+        )
+    elif hint == "other_library":
+        readiness = StructureChemistryReadinessFacts.from_structure(
+            source, component_library=ComponentLibrary()
+        )
+    else:
+        ser = source.chain_site("A").residue(ResidueId("A", 17))
+        _, readiness = derive_projection_coverage_and_chemistry_readiness_facts(
+            context_structure=source, residues=() if hint == "empty" else (ser,)
+        )
+    assert readiness.hydrogen_coverage_state is HydrogenCoverageState.COMPLETE
+
+    mixed = StructureInteractionFacts.from_structure(
+        source, chemistry_readiness_facts=readiness
+    )
+    assert mixed.ligand_contacts is not None
+    assert mixed.ligand_contacts.mode is ClashObservationMode.HEAVY_ATOM_LOWER_BOUND
+    assert len(mixed.ligand_contacts.hydrogen_inclusive_contacts) == 1
+    assert not mixed.ligand_contacts.selected_contacts
+    assert mixed.ligand_aware_clash_count == 0
+    intrinsic = StructureIntrinsicGeometryFacts.from_structure(
+        source, chemistry_readiness_facts=readiness
+    )
+    assert (
+        intrinsic.protein_self_clash_observation_mode
+        is ClashObservationMode.HEAVY_ATOM_LOWER_BOUND
+    )
+
+
 def test_ligand_focus_differs_from_a_residue_projection() -> None:
     source = _serine_contact()
     observation = StructureChemistryObservation(source)
@@ -705,6 +765,7 @@ def test_interaction_mode_rechecks_hydrogen_requirements_when_a_link_is_lost(
     source = capped_peptide.without_atom_refs((AtomRef(ala, "H"),))
     observation = StructureChemistryObservation(source)
     original = observation.hydrogen_expectation_model
+    _, outside = observation.whole_structure_facts()
     before = observation.interaction_facts
     assert (
         before.ligand_aware_clash_observation_mode
@@ -721,12 +782,25 @@ def test_interaction_mode_rechecks_hydrogen_requirements_when_a_link_is_lost(
             is not before.ligand_aware_clash_observation_mode
         )
         assert observation.interaction_facts == fresh
+        assert (
+            StructureInteractionFacts.from_structure(
+                source, chemistry_readiness_facts=outside
+            )
+            == fresh
+        )
+        _, inside = observation.whole_structure_facts()
         seeded = StructureChemistryObservation(
             source, hydrogen_expectation_model=original
         )
         assert seeded.interaction_facts == fresh
 
     assert observation.interaction_facts == before
+    assert (
+        StructureInteractionFacts.from_structure(
+            source, chemistry_readiness_facts=inside
+        )
+        == before
+    )
 
 
 def test_interaction_cache_tracks_pose_and_backbone_availability() -> None:

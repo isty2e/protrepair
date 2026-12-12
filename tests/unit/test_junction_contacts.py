@@ -41,9 +41,14 @@ from protrepair.diagnostics.junction_geometry import (
 )
 from protrepair.diagnostics.near_covalent import NearCovalentContactPolicy
 from protrepair.diagnostics.parser_readability import RDKitProximityBondCluster
+from protrepair.io import FileFormat, read_structure_string
 from protrepair.state.chemistry_observation import StructureChemistryObservation
 from protrepair.structure import AtomRef, ProteinStructure, ResidueId
+from protrepair.structure.backbone_availability import backbone_repair_run
 from protrepair.structure.topology import BondRelationshipType
+from protrepair.transformer.completion.backbone_rebuild import (
+    rebuild_selected_backbones,
+)
 from protrepair.transformer.discrete import axis_rotation
 from protrepair.transformer.discrete.parser_witness_pre_untangle_scoring import (
     ParserWitnessContactAssessmentBasis,
@@ -490,6 +495,29 @@ def test_an_excluded_hydrogen_is_not_a_missing_junction_arm(
         )
 
 
+@pytest.mark.parametrize("donor_x", [3.0, 13.0])
+def test_unavailable_donor_cannot_exempt_an_observed_hydrogen_contact(
+    donor_x: float,
+) -> None:
+    source = read_structure_string(
+        f"""ATOM      1  C   GLY A   1      -1.200   0.000   0.000  1.00 20.00           C
+ATOM      2  O   GLY A   1       0.000   0.000   0.000  1.00 20.00           O
+TER
+ATOM      3  N   GLY B   1    {donor_x:8.3f}   0.000   0.000  0.00 20.00           N
+ATOM      4  H   GLY B   1       1.800   0.000   0.000  1.00 20.00           H
+ATOM      5  CA  GLY B   1       4.430   0.000   0.000  1.00 20.00           C
+END
+""",
+        FileFormat.PDB,
+    )
+    stage, availability = rebuild_selected_backbones(source, _LIBRARY)
+    with backbone_repair_run(availability):
+        _, view = assess_junction_contacts(stage.structure, component_library=_LIBRARY)
+    assert view.unavailable == {AtomRef(ResidueId("B", 1), "N")}
+    (hit,) = view.raw_report().clashes
+    assert (hit.left_atom_name, hit.right_atom_name) == ("O", "H")
+
+
 def test_hit_identity_order_and_multiplicity_survive_attribution(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -497,7 +525,8 @@ def test_hit_identity_order_and_multiplicity_survive_attribution(
     raw = clashes.detect_clashes(
         source, component_library=_LIBRARY, policy=ClashPolicy(include_ligands=True)
     ).clashes
-    supplied = ClashReport((raw[-1], *raw[::-1], raw[0]))
+    weaker = replace(raw[0], overlap_angstrom=raw[0].overlap_angstrom * 0.5)
+    supplied = ClashReport((raw[-1], *raw[::-1], weaker))
     monkeypatch.setattr(
         ClashDetectionContext,
         "detect_clashes",
@@ -505,6 +534,12 @@ def test_hit_identity_order_and_multiplicity_survive_attribution(
     )
     _, view = assess_junction_contacts(source, component_library=_LIBRARY)
     assert tuple(map(id, view.raw_report().clashes)) == tuple(map(id, supplied.clashes))
+    depths = view.overlaps_by_pair()
+    assert len(depths) == len(raw)
+    for hit in raw:
+        left = AtomRef(hit.left_residue_id, hit.left_atom_name)
+        right = AtomRef(hit.right_residue_id, hit.right_atom_name)
+        assert depths[min(left, right), max(left, right)] == hit.overlap_angstrom
     assert view.disposition_counts() == {
         ContactDisposition.BONDED_NEIGHBOR: len(supplied.clashes)
     }

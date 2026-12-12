@@ -6,6 +6,7 @@ A:10 C are rebuilt and accepted. Other chains are fully observed copies.
 """
 
 from collections.abc import Mapping
+from dataclasses import replace
 from functools import cache
 from pathlib import Path
 from types import MappingProxyType
@@ -24,12 +25,16 @@ from protrepair.diagnostics.clashes import (
 from protrepair.diagnostics.events import ValidationIssue
 from protrepair.diagnostics.kinds import RepairEventKind, ValidationIssueKind
 from protrepair.errors import PackingError
+from protrepair.geometry import Vec3
 from protrepair.io import read_structure_string
+from protrepair.scope import WholeStructureScope
+from protrepair.state import BackboneHeavyAtomCompletenessState, HydrogenCoverageState
 from protrepair.structure import FileFormat, ResidueId
 from protrepair.structure.aggregate import ProteinStructure
 from protrepair.structure.backbone_availability import (
     BackboneAvailability,
     backbone_repair_run,
+    unresolved_atom_names,
 )
 from protrepair.structure.labels import AtomRef
 from protrepair.structure.topology import (
@@ -43,6 +48,7 @@ from protrepair.structure.topology import (
 from protrepair.transformer.completion.backbone_rebuild import (
     rebuild_selected_backbones,
 )
+from protrepair.transformer.continuous.shared import apply_position_updates
 from protrepair.transformer.packing import (
     PackingPlan,
     PackingResult,
@@ -57,7 +63,10 @@ from protrepair.transformer.packing.faspr.backend import (
     PackingBackendError,
     PackingBackendExecutionError,
 )
-from protrepair.workflow.contracts import WorkflowTransformRequests
+from protrepair.workflow.contracts import (
+    WorkflowTransformRequests,
+    requested_process_goal,
+)
 
 pytestmark = pytest.mark.workflow
 
@@ -459,6 +468,28 @@ def test_unseen_ligand_contact_is_compared_with_its_baseline(deeper):
             assert _positions(result.packed_structure, residue_id) == _positions(
                 ordinary.packed_structure, residue_id
             )
+
+
+def test_mutation_cannot_inherit_an_old_side_chain_contact_by_name():
+    remote = _chain_rows("B", _REMOTE)
+    rid = ResidueId("B", 8)
+    mutation = replace(_local(rid), target_sequence="A")
+    plain, availability = _rebuilt(_with_refused_site(remote))
+    alanine = _pack(plain, availability, mutation).packed_structure
+    old_cb = np.array(_positions(plain, rid)["CB"])
+    new_cb = np.array(_positions(alanine, rid)["CB"])
+    away = old_cb - new_cb
+    carbon = old_cb + 2.4 * away / np.linalg.norm(away)
+    assert 2.4 < np.linalg.norm(new_cb - carbon) < 2.8
+
+    carrier, availability = _rebuilt(
+        _with_refused_site(remote, _methanol_rows(carbon, away))
+    )
+    same = _pack(carrier, availability, _local(rid))
+    assert same.changed_residue_ids == (rid,)
+    mutated = _pack(carrier, availability, mutation)
+    assert mutated.packed_structure == carrier
+    assert "packed B:8 clashes with Z:1" in _refused(mutated.issues)[rid]
 
 
 def test_same_chain_ter_break_withholds_its_target():
@@ -870,6 +901,110 @@ def test_region_failure_discards_only_that_region(monkeypatch, failing_chain):
         assert _positions(result.packed_structure, residue_id) == _positions(
             carrier, residue_id
         )
+
+
+@pytest.mark.parametrize("hits_restored_partner", (False, True))
+def test_recheck_keeps_only_regions_safe_against_the_final_carrier(
+    monkeypatch, hits_restored_partner: bool
+):
+    carrier, availability = _rebuilt(_with_refused_site(_chain_rows("B", _REMOTE)))
+    lys, remote = ResidueId("A", 11), ResidueId("B", 8)
+    modeled = AtomRef(ResidueId("A", 8), "CA")
+    pack = FasprPackingBackend.pack
+
+    def planted_contact(self, plan):
+        result = pack(self, plan)
+        pose = result.packed_structure
+        if lys in result.changed_residue_ids:
+            # Hide the modeled CA by invalidating its placement in this region.
+            target = AtomRef(lys, "NZ")
+            point = carrier.geometry.position(carrier.constitution.atom_index(modeled))
+        elif hits_restored_partner and remote in result.changed_residue_ids:
+            # This hit exists only after the first region has been rolled back.
+            target = AtomRef(remote, "CD1")
+            xyz = _positions(carrier, lys)
+            away = np.subtract(xyz["NZ"], xyz["CE"])
+            point = Vec3.coerce(np.array(xyz["NZ"]) + 2.3 * away / np.linalg.norm(away))
+        else:
+            return result
+        proposal = apply_position_updates(
+            pose, moved_positions={pose.constitution.atom_index(target): point}
+        )
+        return replace(result, packed_structure=proposal)
+
+    monkeypatch.setattr(FasprPackingBackend, "pack", planted_contact)
+    result = _pack(carrier, availability, _local(lys, remote))
+    refused = _refused(result.issues)
+    assert lys in refused and "A:8" in refused[lys]
+    assert not availability.unresolved(result.packed_structure, modeled.residue_id)
+    assert _positions(carrier, lys) == _positions(result.packed_structure, lys)
+    if hits_restored_partner:
+        assert "packed B:8 clashes with A:11" in refused[remote]
+        assert not result.changed_residue_ids
+    else:
+        assert remote not in refused
+        assert result.changed_residue_ids == (remote,)
+
+
+def test_regional_mutation_cannot_drop_a_backbone_placement():
+    carrier, availability = _applicable_rebuild(_with_remote_incomplete_residue())
+    rebuilt, remote = ResidueId("A", 8), ResidueId("B", 8)
+    plan = _local(rebuilt, remote)
+
+    control = _pack(carrier, availability, replace(plan, target_sequence="LA"))
+    assert not _refused_messages(control)
+    assert (
+        control.packed_structure.chain_site("B").residue(remote).component_id == "ALA"
+    )
+
+    coupled = _pack(carrier, availability, replace(plan, target_sequence="AA"))
+    assert coupled.packed_structure == carrier
+    assert not coupled.changed_residue_ids
+    assert "lost contact evidence" in _refused(coupled.issues)[rebuilt]
+    assert any("target_sequence" in msg for msg in _refused_messages(coupled))
+
+
+@pytest.mark.parametrize("target", ("L", "A"))
+def test_ordinary_packing_reports_and_uses_the_same_backbone_status(target):
+    rid = ResidueId("A", 8)
+    source = _read(_chain_rows("A", np.zeros(3), mask=_ACCEPTED, shift=6.0))
+    plan = replace(_local(rid), target_sequence=target)
+    goals = tuple(
+        requested_process_goal(scope=WholeStructureScope(), value=value)
+        for value in (
+            BackboneHeavyAtomCompletenessState.COMPLETE,
+            HydrogenCoverageState.COMPLETE,
+        )
+    )
+    result = process_structure(
+        source,
+        requested_goals=goals,
+        transform_requests=_packing_requests("committed", plan, rebuild=True),
+    )
+
+    changed = target == "A"
+    site = result.structure.chain_site("A").residue(rid)
+    assert site.component_id == ("ALA" if changed else "LEU")
+    refused = {
+        name
+        for issue in result.issues
+        if issue.kind is ValidationIssueKind.BACKBONE_REBUILD_REFUSED
+        and issue.residue_id == rid
+        for name in issue.atom_names
+    }
+    assert refused == ({"CA", "C"} if changed else set())
+    assert result.requested_goal_report is not None
+    assert [o.is_satisfied() for o in result.requested_goal_report.outcomes] == [
+        not changed,
+        not changed,
+    ]
+    assert site.has_atom_site("HA") is not changed
+
+    carrier, availability = _applicable_rebuild(source)
+    packed = _pack(carrier, availability, plan).packed_structure
+    with backbone_repair_run(availability):
+        assert unresolved_atom_names(packed, rid) == refused
+        assert not unresolved_atom_names(carrier, rid)
 
 
 def test_explicit_mutation_is_all_or_nothing():

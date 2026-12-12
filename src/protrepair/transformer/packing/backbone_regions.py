@@ -24,13 +24,12 @@ import numpy as np
 from typing_extensions import Self
 
 from protrepair.chemistry.component.defaults import build_default_component_library
-from protrepair.chemistry.component.library import ComponentLibrary
-from protrepair.diagnostics.clashes import (
-    ClashPolicy,
-    StericClash,
-    detect_clashes_involving_residues,
-)
 from protrepair.diagnostics.events import ValidationIssue
+from protrepair.diagnostics.junction_geometry import (
+    AtomPair,
+    ContactAssessment,
+    assess_junction_contacts,
+)
 from protrepair.diagnostics.kinds import IssueSeverity, ValidationIssueKind
 from protrepair.diagnostics.water_contacts import stationary_water_refusal
 from protrepair.errors import PackingError
@@ -38,11 +37,10 @@ from protrepair.structure.aggregate import ProteinStructure
 from protrepair.structure.backbone_availability import (
     active_backbone_availability,
     unresolved_atom_names,
-    unresolved_atom_refs,
 )
 from protrepair.structure.constitution import ResidueSite
 from protrepair.structure.geometry import ResidueGeometry, StructureGeometry
-from protrepair.structure.labels import AtomRef, ResidueId
+from protrepair.structure.labels import ResidueId
 from protrepair.structure.peptide import has_verified_backbone_link
 from protrepair.structure.topology import StructureTopology, TopologyBond
 from protrepair.transformer.packing.domain import PackingPlan, PackingResult
@@ -192,7 +190,9 @@ def pack_usable_backbone_regions(
         except (PackingBackendError, PackingError) as error:
             issues.extend(proposal.refusal_issues(str(error)))
 
-    outcomes, refusals = _verify_against_carrier(plan.structure, outcomes)
+    outcomes, refusals = _verify_against_carrier(
+        plan.structure, outcomes, request.mutated
+    )
     for proposal, reason in refusals:
         issues.extend(proposal.refusal_issues(reason))
 
@@ -689,42 +689,91 @@ class _RegionOutcome:
 def _verify_against_carrier(
     carrier: ProteinStructure,
     outcomes: Sequence[_RegionOutcome],
+    mutated: frozenset[ResidueId],
 ) -> tuple[list[_RegionOutcome], list[tuple[_RegionProposal, str]]]:
-    """Refuse regions whose writes meet atoms that FASPR did not see."""
+    """Check the actual merge against the original uncut carrier."""
 
     written = [outcome for outcome in outcomes if outcome.changed_residue_ids]
     if not written:
         return list(outcomes), []
 
     library = build_default_component_library()
-    reasons: dict[_RegionProposal, str] = {}
-    merged = _merged_structure(carrier, written)
-    if stationary_water_refusal(carrier, merged) is not None:
-        for outcome in written:
-            refusal = stationary_water_refusal(
-                carrier, _merged_structure(carrier, (outcome,))
-            )
-            if refusal is not None:
-                reasons[outcome.proposal] = refusal.message
-
-    owner = {
-        residue_id: outcome.proposal
-        for outcome in written
-        for residue_id in outcome.changed_residue_ids
+    focus = frozenset(rid for outcome in written for rid in outcome.changed_residue_ids)
+    _, before = assess_junction_contacts(
+        carrier, component_library=library, focus_residue_ids=focus
+    )
+    # The replacement side chain can reuse a name without retaining the atom.
+    baseline = {
+        pair: depth
+        for pair, depth in before.overlaps_by_pair().items()
+        if all(
+            ref.residue_id not in mutated or ref.atom_name in FIXED_BACKBONE_ATOM_NAMES
+            for ref in pair
+        )
     }
-    hidden = _unresolved_atom_refs(carrier)
-    focus = frozenset(owner)
-    baseline: dict[frozenset[AtomRef], float] = {}
-    for clash in _clashes(carrier.without_atom_refs(hidden), focus, library):
-        key = _clash_key(clash)
-        baseline[key] = max(clash.overlap_angstrom, baseline.get(key, 0.0))
-    for clash in _clashes(merged.without_atom_refs(hidden), focus, library):
-        depth = baseline.get(_clash_key(clash))
-        if depth is not None and clash.overlap_angstrom <= depth + _POSITION_TOLERANCE:
+
+    def check_merge(
+        candidate: ProteinStructure,
+    ) -> tuple[ContactAssessment, str | None]:
+        _, after = assess_junction_contacts(
+            candidate, component_library=library, focus_residue_ids=focus
+        )
+        water = stationary_water_refusal(carrier, candidate)
+        if water is not None:
+            return after, water.message
+        lost = after.unavailable - before.unavailable
+        if lost:
+            return (
+                after,
+                f"packing lost contact evidence for {min(lost).display_token()}",
+            )
+        return after, None
+
+    reasons: dict[_RegionProposal, str] = {}
+    while written:
+        merged = _merged_structure(carrier, written)
+        after, failure = check_merge(merged)
+        if failure is not None:
+            isolated = {}
+            if len(written) > 1:
+                for outcome in written:
+                    _, reason = check_merge(_merged_structure(carrier, (outcome,)))
+                    if reason is not None:
+                        isolated[outcome.proposal] = reason
+            reasons.update(isolated or {o.proposal: failure for o in written})
+        else:
+            reasons.update(_unseen_contacts(written, baseline, after))
+
+        # Reverting a region restores its original atoms next to surviving writes.
+        remaining = [o for o in written if o.proposal not in reasons]
+        if len(remaining) == len(written):
+            break
+        written = remaining
+
+    accepted = [o for o in outcomes if o.proposal not in reasons]
+    return accepted, [
+        (o.proposal, reasons[o.proposal]) for o in outcomes if o.proposal in reasons
+    ]
+
+
+def _unseen_contacts(
+    written: Sequence[_RegionOutcome],
+    baseline: Mapping[AtomPair, float],
+    after: ContactAssessment,
+) -> dict[_RegionProposal, str]:
+    owner = {
+        rid: outcome.proposal
+        for outcome in written
+        for rid in outcome.changed_residue_ids
+    }
+    reasons: dict[_RegionProposal, str] = {}
+    for pair, overlap in after.overlaps_by_pair().items():
+        if pair in baseline and overlap <= baseline[pair] + _POSITION_TOLERANCE:
             continue
+        left, right = pair
         for mine, other in (
-            (clash.left_residue_id, clash.right_residue_id),
-            (clash.right_residue_id, clash.left_residue_id),
+            (left.residue_id, right.residue_id),
+            (right.residue_id, left.residue_id),
         ):
             proposal = owner.get(mine)
             if proposal is not None and other not in proposal.member_ids:
@@ -732,16 +781,9 @@ def _verify_against_carrier(
                     proposal,
                     f"packed {mine.display_token()} clashes with "
                     f"{other.display_token()}, which FASPR did not see "
-                    f"({clash.left_atom_name}-{clash.right_atom_name} overlap "
-                    f"{clash.overlap_angstrom:.2f} A)",
+                    f"({left.atom_name}-{right.atom_name} overlap {overlap:.2f} A)",
                 )
-
-    accepted = [outcome for outcome in outcomes if outcome.proposal not in reasons]
-    return accepted, [
-        (outcome.proposal, reasons[outcome.proposal])
-        for outcome in written
-        if outcome.proposal in reasons
-    ]
+    return reasons
 
 
 def _merged_structure(
@@ -935,38 +977,6 @@ def _cb_margin(structure: ProteinStructure, residue_id: ResidueId) -> float:
     return max(
         _CB_OFFSET_BOUND,
         float(np.linalg.norm(_point(geometry, "CB") - _point(geometry, "CA"))),
-    )
-
-
-def _unresolved_atom_refs(structure: ProteinStructure) -> tuple[AtomRef, ...]:
-    """Return present unresolved atoms, which ``without_atom_refs`` can drop."""
-
-    return tuple(
-        ref
-        for ref in sorted(unresolved_atom_refs(structure))
-        if structure.constitution.resolve_atom_index(ref) is not None
-    )
-
-
-def _clashes(
-    structure: ProteinStructure,
-    focus: frozenset[ResidueId],
-    library: ComponentLibrary,
-) -> tuple[StericClash, ...]:
-    return detect_clashes_involving_residues(
-        structure,
-        residue_ids=focus,
-        component_library=library,
-        policy=ClashPolicy(include_ligands=True),
-    ).clashes
-
-
-def _clash_key(clash: StericClash) -> frozenset[AtomRef]:
-    return frozenset(
-        {
-            AtomRef(clash.left_residue_id, clash.left_atom_name),
-            AtomRef(clash.right_residue_id, clash.right_atom_name),
-        }
     )
 
 

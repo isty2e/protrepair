@@ -75,6 +75,9 @@ separately.
 When a fixed neighbor is missing side-chain atoms or a backbone could not be
 rebuilt, FASPR can still pack targets that do not depend on that residue. Check
 `result.issues` for `packing_region_refused` to see which targets it skipped.
+If packing a region invalidates a rebuilt backbone position, the workflow
+withholds that region and checks the remaining changes against the restored
+atoms.
 FASPR needs a complete backbone for each residue it packs, so recovering the
 carbon alone does not make that residue eligible.
 

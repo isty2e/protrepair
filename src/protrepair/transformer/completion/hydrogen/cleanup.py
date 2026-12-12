@@ -14,12 +14,11 @@ from protrepair.diagnostics.clashes import (
 from protrepair.diagnostics.clashes import (
     ClashDetectionContext,
     cell_id,
+    clash_for_candidate_pair,
     detect_clashes_from_context,
     neighboring_cells,
     prepare_clash_detection_context,
-    probable_hydrogen_bond,
     should_consider_pair,
-    should_ignore_pair,
 )
 from protrepair.diagnostics.events import ValidationIssue
 from protrepair.errors import ResidueNotFoundError
@@ -116,7 +115,7 @@ def cleanup_residual_hydrogen_clashes(
     current_structure = structure
     final_report = initial_report
     if cleaned_residues_by_id:
-        current_structure = structure.with_updated_residue_facets_batch(
+        candidate = structure.with_updated_residue_facets_batch(
             (
                 residue.residue_site,
                 residue.residue_geometry,
@@ -124,13 +123,16 @@ def cleanup_residual_hydrogen_clashes(
             )
             for residue in cleaned_residues_by_id.values()
         )
-        final_report = detect_clashes_from_context(
-            prepare_clash_detection_context(
-                current_structure,
-                component_library=component_library,
-                policy=policy,
-            )
+        endpoint = prepare_clash_detection_context(
+            candidate,
+            component_library=component_library,
+            policy=policy,
         )
+        # A rotated H can invalidate a modeled neighbor used in the scan.
+        if endpoint.unavailable <= clash_context.unavailable:
+            current_structure = candidate
+            final_report = detect_clashes_from_context(endpoint)
+
     unresolved_report = unresolved_rotatable_hydrogen_report(
         current_structure,
         component_library=component_library,
@@ -192,11 +194,9 @@ def _cleanup_targeted_hydrogen(
 class _HydrogenCleanupClashRuntime:
     """Reusable clash state for residual rotatable-hydrogen cleanup."""
 
-    policy: ClashPolicy
+    context: ClashDetectionContext
     hydrogen_sites_by_key: Mapping[tuple[ResidueId, str], DiagnosticAtomSite]
     atom_sites_by_cell: Mapping[tuple[int, int, int], tuple[DiagnosticAtomSite, ...]]
-    van_der_waals_radius_by_element: Mapping[str, float]
-    candidate_cell_size_angstrom: float
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -208,11 +208,6 @@ class _HydrogenCleanupClashRuntime:
             self,
             "atom_sites_by_cell",
             MappingProxyType(dict(self.atom_sites_by_cell)),
-        )
-        object.__setattr__(
-            self,
-            "van_der_waals_radius_by_element",
-            MappingProxyType(dict(self.van_der_waals_radius_by_element)),
         )
 
     def hydrogen_site(
@@ -236,11 +231,6 @@ class _HydrogenCleanupClashRuntime:
 
         return tuple(sites)
 
-    def van_der_waals_radius(self, element: str) -> float:
-        """Return the cached van der Waals radius for one element."""
-
-        return self.van_der_waals_radius_by_element[element]
-
 
 @dataclass(frozen=True, slots=True)
 class _TargetedHydrogenClashScorer:
@@ -255,12 +245,13 @@ class _TargetedHydrogenClashScorer:
     ) -> RotatableHydrogenClashBurden:
         """Return the steric burden for one candidate hydrogen position."""
 
+        context = self.clash_runtime.context
         candidate_hydrogen_site = DiagnosticAtomSite(
             atom_name=self.hydrogen_site.atom_name,
             element=self.hydrogen_site.element,
             geometry=self.hydrogen_site.geometry.with_position(candidate_position),
             context=self.hydrogen_site.context,
-            grid_cell_size_angstrom=(self.clash_runtime.candidate_cell_size_angstrom),
+            grid_cell_size_angstrom=context.candidate_cell_size_angstrom,
         )
         overlaps: list[float] = []
         for other_site in self.clash_runtime.neighboring_atom_sites(
@@ -272,43 +263,15 @@ class _TargetedHydrogenClashScorer:
             if not should_consider_pair(
                 candidate_hydrogen_site,
                 other_site,
-                policy=self.clash_runtime.policy,
+                policy=context.policy,
             ):
                 continue
 
-            if should_ignore_pair(
-                candidate_hydrogen_site,
-                other_site,
-                policy=self.clash_runtime.policy,
-            ):
-                continue
-
-            pair_distance = candidate_hydrogen_site.geometry.distance_to(
-                other_site.geometry
+            hit = clash_for_candidate_pair(
+                candidate_hydrogen_site, other_site, context=context
             )
-            if probable_hydrogen_bond(
-                candidate_hydrogen_site,
-                other_site,
-                pair_distance,
-            ):
-                continue
-
-            hydrogen_radius = self.clash_runtime.van_der_waals_radius(
-                candidate_hydrogen_site.element
-            )
-            other_radius = self.clash_runtime.van_der_waals_radius(other_site.element)
-            allowed_distance = self.clash_runtime.policy.allowed_distance_angstrom(
-                left_van_der_waals_radius_angstrom=hydrogen_radius,
-                right_van_der_waals_radius_angstrom=other_radius,
-                left_is_hydrogen=candidate_hydrogen_site.is_hydrogen(),
-                right_is_hydrogen=other_site.is_hydrogen(),
-            )
-            if allowed_distance <= 0.0:
-                continue
-            if pair_distance >= allowed_distance:
-                continue
-
-            overlaps.append(hydrogen_radius + other_radius - pair_distance)
+            if hit is not None:
+                overlaps.append(hit.overlap_angstrom)
 
         return RotatableHydrogenClashBurden.from_positive_overlaps(overlaps)
 
@@ -333,13 +296,11 @@ def _build_hydrogen_cleanup_clash_runtime(
         atom_sites_by_cell[cell_id(atom_site)].append(atom_site)
 
     return _HydrogenCleanupClashRuntime(
-        policy=context.policy,
+        context=context,
         hydrogen_sites_by_key=hydrogen_sites_by_key,
         atom_sites_by_cell={
             cell: tuple(atom_sites) for cell, atom_sites in atom_sites_by_cell.items()
         },
-        van_der_waals_radius_by_element=context.van_der_waals_radius_by_element,
-        candidate_cell_size_angstrom=context.candidate_cell_size_angstrom,
     )
 
 

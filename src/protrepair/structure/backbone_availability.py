@@ -154,25 +154,25 @@ class BackboneAvailability:
     placements: Mapping[ResidueId, tuple[BackbonePlacement, ...]]
     branch_refusals: Callable[["ProteinStructure"], Mapping[AtomRef, str]]
 
+    def _same_input(self, structure: "ProteinStructure") -> bool:
+        ingress = structure.provenance.ingress
+        original = self.source.provenance.ingress
+        return ingress is original or (
+            original.observation is not None
+            and ingress.observation is original.observation
+        )
+
     def placements_for(
         self, structure: "ProteinStructure", rid: ResidueId
     ) -> tuple[BackbonePlacement, ...]:
+        """Keep tracking the polymer slot even if a substitution invalidates its fit."""
         placements = self.placements.get(rid, ())
-        if not placements:
-            return ()
-        ingress = structure.provenance.ingress
-        original = self.source.provenance.ingress
-        if ingress is not original and (
-            original.observation is None
-            or ingress.observation is not original.observation
-        ):
+        if not placements or not self._same_input(structure):
             return ()
         constitution = structure.constitution
-        site = constitution.residue_or_ligand(rid)
         return (
             placements
-            if site is not None
-            and site.component_id == placements[0].component
+            if constitution.residue_or_ligand(rid) is not None
             and constitution.role_at(constitution.residue_index(rid))
             is ResidueRole.POLYMER
             else ()
@@ -185,12 +185,7 @@ class BackboneAvailability:
             return placement.reason
         if structure is self.source:
             return None
-        ingress = structure.provenance.ingress
-        original = self.source.provenance.ingress
-        if ingress is not original and (
-            original.observation is None
-            or ingress.observation is not original.observation
-        ):
+        if not self._same_input(structure):
             return "different source observation"
         return self.branch_refusals(structure).get(placement.group)
 

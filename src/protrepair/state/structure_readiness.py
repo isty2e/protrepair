@@ -1,10 +1,11 @@
 """Whole-structure coverage and chemistry-readiness facts."""
 
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import InitVar, dataclass, field
 from typing import TYPE_CHECKING
 
 from protrepair.chemistry import ComponentLibrary
+from protrepair.chemistry.microstate.context import PolymerChemistryBindings
 from protrepair.chemistry.retained_non_polymer.evidence import (
     SelectedRetainedChemistry,
 )
@@ -31,6 +32,8 @@ from protrepair.structure.constitution import ResidueSite
 
 if TYPE_CHECKING:
     from protrepair.state.chemistry_observation import StructureChemistryObservation
+
+_WholePolymerInputs = tuple[ComponentLibrary, PolymerChemistryBindings]
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,7 +70,7 @@ class StructureCoverageFacts:
 
 @dataclass(frozen=True, slots=True)
 class StructureChemistryReadinessFacts:
-    """Whole-structure chemistry-readiness truth without coverage axes."""
+    """Chemistry readiness of the selected residues on a shared carrier."""
 
     carrier: ProteinStructure
     residue_facts: tuple[ResidueChemistryReadinessFacts, ...]
@@ -77,14 +80,41 @@ class StructureChemistryReadinessFacts:
     hydrogen_topology_availability_state: TopologyAvailabilityState
     hydrogen_applicability_state: HydrogenApplicabilityState
     hydrogen_coverage_state: HydrogenCoverageState | None
+    # dataclasses.replace must not carry evidence of the original derivation
+    # over to a different selection, carrier or coverage value.
+    _observed_whole: InitVar[_WholePolymerInputs | None] = field(
+        default=None, kw_only=True
+    )
+    _whole_inputs: _WholePolymerInputs | None = field(
+        init=False, repr=False, compare=False
+    )
 
-    def __post_init__(self) -> None:
+    def __post_init__(self, _observed_whole: _WholePolymerInputs | None) -> None:
+        object.__setattr__(self, "_whole_inputs", _observed_whole)
         object.__setattr__(self, "residue_facts", tuple(self.residue_facts))
         object.__setattr__(
             self,
             "retained_non_polymer_facts",
             tuple(self.retained_non_polymer_facts),
         )
+
+    def matches_whole_polymer(self, component_library: ComponentLibrary) -> bool:
+        """Check the scope and chemistry of the aggregate on this carrier.
+
+        Parameters
+        ----------
+        component_library : ComponentLibrary
+            Definitions requested for the current observation.
+
+        Returns
+        -------
+        bool
+            Whether this whole-polymer inventory still uses the active bindings.
+        """
+        if self._whole_inputs is None:
+            return False
+        library, bindings = self._whole_inputs
+        return library is component_library and bindings.is_current()
 
     @classmethod
     def from_structure(

@@ -406,9 +406,7 @@ class StructureChemistryObservation:
                     )
                 ),
                 ligands=self.context_structure.constitution.ligands,
-                blueprint_coverages=_structure_blueprint_coverages(
-                    self.context_structure
-                ),
+                whole_bindings=bound.bindings,
             )
         return bound.whole
 
@@ -453,7 +451,7 @@ class StructureChemistryObservation:
                 if constitution.role_at(constitution.residue_index(residue.residue_id))
                 is ResidueRole.LIGAND
             ),
-            blueprint_coverages=(),
+            whole_bindings=None,
         )
 
     def _retained_readiness(
@@ -1006,10 +1004,15 @@ class StructureChemistryObservation:
         *,
         residues: tuple[ResidueSite, ...],
         ligands: tuple[ResidueSite, ...],
-        blueprint_coverages: tuple[StructureBlueprintCoverage, ...],
+        whole_bindings: PolymerChemistryBindings | None,
     ) -> tuple[StructureCoverageFacts, StructureChemistryReadinessFacts]:
         # Retain the joint derivation contract even for an empty projection.
         _ = self.hydrogen_expectation_model
+        blueprint_coverages = (
+            _structure_blueprint_coverages(self.context_structure)
+            if whole_bindings is not None
+            else ()
+        )
         residue_coverage_facts: list[ResidueCoverageFacts] = []
         residue_chemistry_readiness_facts: list[ResidueChemistryReadinessFacts] = []
         retained_non_polymer_chemistry_readiness_facts: list[
@@ -1114,6 +1117,11 @@ class StructureChemistryObservation:
 
         chemistry_readiness_facts = StructureChemistryReadinessFacts(
             carrier=self.context_structure,
+            _observed_whole=(
+                (self.component_library, whole_bindings)
+                if whole_bindings is not None
+                else None
+            ),
             residue_facts=chemistry_residue_facts,
             retained_non_polymer_facts=tuple(
                 retained_non_polymer_chemistry_readiness_facts

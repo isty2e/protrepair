@@ -61,19 +61,21 @@ def active_chemistry_readiness_facts(
     component_library: ComponentLibrary,
     chemistry_readiness_facts: "StructureChemistryReadinessFacts | None",
 ) -> "StructureChemistryReadinessFacts":
-    """Return chemistry-readiness facts aligned with one structure carrier."""
+    """Reuse only a whole-polymer inventory under the current chemistry."""
 
-    if chemistry_readiness_facts is None:
-        return StructureChemistryReadinessFacts.from_structure(
-            structure,
-            component_library=component_library,
-        )
-    if chemistry_readiness_facts.carrier is not structure:
-        raise ValueError(
-            "clash observation requires chemistry-readiness facts for the same "
-            "structure"
-        )
-    return chemistry_readiness_facts
+    if chemistry_readiness_facts is not None:
+        if chemistry_readiness_facts.carrier is not structure:
+            raise ValueError(
+                "clash observation requires chemistry-readiness facts for the same "
+                "structure"
+            )
+        if chemistry_readiness_facts.matches_whole_polymer(component_library):
+            return chemistry_readiness_facts
+
+    return StructureChemistryReadinessFacts.from_structure(
+        structure,
+        component_library=component_library,
+    )
 
 
 def clash_state_from_count(clash_count: int) -> ClashPresenceState:

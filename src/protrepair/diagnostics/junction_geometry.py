@@ -1,7 +1,7 @@
 """Ligand junction geometry and evidence for short contacts on the same snapshot."""
 
 from collections import Counter, defaultdict
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from enum import Enum, auto
 from math import acos, degrees, dist, isfinite
@@ -35,6 +35,24 @@ AtomPair = tuple[AtomRef, AtomRef]
 
 def _pair(a: AtomRef, b: AtomRef) -> AtomPair:
     return (a, b) if a < b else (b, a)
+
+
+def _contact_pair(hit: StericClash | NearCovalentContact) -> AtomPair:
+    return _pair(
+        AtomRef(hit.left_residue_id, hit.left_atom_name),
+        AtomRef(hit.right_residue_id, hit.right_atom_name),
+    )
+
+
+def _overlaps_by_pair(
+    hits: Iterable[StericClash | NearCovalentContact],
+) -> dict[AtomPair, float]:
+    depths: dict[AtomPair, float] = {}
+    for hit in hits:
+        pair = _contact_pair(hit)
+        if pair not in depths or hit.overlap_angstrom > depths[pair]:
+            depths[pair] = hit.overlap_angstrom
+    return depths
 
 
 def _outer_pair(left: AtomPair, right: AtomPair) -> AtomPair:
@@ -222,6 +240,10 @@ class ContactAssessment:
         """Return all hits in this view, including those with bonded witnesses."""
         return ClashReport(clashes=tuple(row.hit for row in self.contacts))
 
+    def overlaps_by_pair(self) -> dict[AtomPair, float]:
+        """Return the deepest raw steric overlap in angstrom per unordered pair."""
+        return _overlaps_by_pair(row.hit for row in self.contacts)
+
     def disposition_counts(self) -> Counter[ContactDisposition]:
         """Count each hit once, even if several paths explain it."""
         return Counter(row.disposition for row in self.contacts)
@@ -246,6 +268,10 @@ class NearCovalentAssessment:
 
     policy: NearCovalentContactPolicy
     contacts: tuple[NearCovalentContact, ...]
+
+    def overlaps_by_pair(self) -> dict[AtomPair, float]:
+        """Return the deepest near-covalent overlap in angstrom per unordered pair."""
+        return _overlaps_by_pair(self.contacts)
 
 
 @dataclass(frozen=True, slots=True)
@@ -478,11 +504,7 @@ def _assess_contacts(
 
     contacts = []
     for hit in report.clashes:
-        pair = _pair(
-            AtomRef(hit.left_residue_id, hit.left_atom_name),
-            AtomRef(hit.right_residue_id, hit.right_atom_name),
-        )
-        contacts.append(Contact(hit, paths.get(pair, ())))
+        contacts.append(Contact(hit, paths.get(_contact_pair(hit), ())))
     return geometry, ContactAssessment(
         context.policy, geometry.unavailable, tuple(contacts)
     )

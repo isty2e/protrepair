@@ -6,6 +6,12 @@ import pytest
 
 from protrepair import RepairRefinementSpec, StructureIngressOptions, process_structure
 from protrepair.chemistry import build_default_component_library
+from protrepair.diagnostics.clash_pair_generation import ContactDomain
+from protrepair.diagnostics.clashes import (
+    ClashDetectionContext,
+    ClashReport,
+    StericClash,
+)
 from protrepair.diagnostics.geometry import detect_heavy_geometry
 from protrepair.diagnostics.kinds import ValidationIssueKind
 from protrepair.geometry import Vec3
@@ -19,12 +25,24 @@ from protrepair.scope import (
 )
 from protrepair.state import BondedGeometryState, HydrogenCoverageState
 from protrepair.structure import ProteinStructure
+from protrepair.structure.backbone_availability import (
+    BackboneAvailability,
+    BackbonePlacement,
+    backbone_repair_run,
+)
 from protrepair.structure.labels import AtomRef, ResidueId
+from protrepair.transformer.completion.policies import OrphanFragmentPolicy
 from protrepair.transformer.continuous.binding import (
     RecommendedContinuousRelaxationBinding,
 )
 from protrepair.transformer.continuous.shared import apply_position_updates
 from protrepair.transformer.local.models import LocalScopeSpec
+from protrepair.transformer.result import TransformationResult
+from protrepair.workflow.actions.bonded_geometry import (
+    BondedGeometryAttemptResult,
+    BondedGeometryRepairTransformer,
+)
+from protrepair.workflow.actions.context import TransformerExecutionContext
 from protrepair.workflow.contracts import (
     LigandPolicy,
     RequestedGoalStatus,
@@ -306,6 +324,93 @@ def test_overlapping_geometry_goals_share_attempts_and_excess() -> None:
         assert (
             outcome.details and f"{count} bonded-geometry attempt(s)" in outcome.details
         )
+
+
+def _prepared_carbonyl_trial() -> tuple[
+    BondedGeometryRepairTransformer, TransformationResult, TransformerExecutionContext
+]:
+    goal = requested_process_goal(
+        scope=WholeStructureScope(), value=HydrogenCoverageState.COMPLETE
+    )
+    parent = process_structure(_short_carbonyl(), requested_goals=(goal,)).structure
+    focus = (AtomRef(_LEU, "C"), AtomRef(_LEU, "O"))
+    trial = BondedGeometryRepairTransformer(focus, AtomSetScope(focus))
+    carrier = TransformationResult(parent, (), ())
+    context = TransformerExecutionContext(
+        component_library=build_default_component_library(),
+        original_structure=parent,
+        orphan_fragment_policy=OrphanFragmentPolicy.REBUILD,
+    )
+    return trial, carrier, context
+
+
+def test_rejected_trial_reports_only_new_and_deeper_crossing_pairs(monkeypatch) -> None:
+    trial, carrier, context = _prepared_carbonyl_trial()
+    initial = carrier.structure
+    detect = ClashDetectionContext.detect_clashes
+
+    def hit(number: int, overlap: float) -> StericClash:
+        rid = ResidueId("A", number)
+        return StericClash(
+            _LEU,
+            "LEU",
+            "O",
+            ContactDomain.POLYMER,
+            rid,
+            initial.chain_site("A").residue(rid).component_id,
+            "CA",
+            ContactDomain.POLYMER,
+            distance_angstrom=3.22 - overlap,
+            allowed_distance_angstrom=2.62,
+            overlap_angstrom=overlap,
+        )
+
+    # The count stays at three. One partner stays, one gets closer, one changes.
+    before = ClashReport((hit(34, 0.8), hit(35, 0.8), hit(36, 0.9)))
+    after = ClashReport((hit(34, 0.8), hit(35, 1.2), hit(37, 0.9)))
+
+    def contacts(self, *, focus_residue_ids=None, prepared_pair_index=None):
+        if focus_residue_ids == frozenset({_LEU}):
+            return before if self.geometry == initial.geometry else after
+        return detect(
+            self,
+            focus_residue_ids=focus_residue_ids,
+            prepared_pair_index=prepared_pair_index,
+        )
+
+    monkeypatch.setattr(ClashDetectionContext, "detect_clashes", contacts)
+    outcome = trial.execute(carrier, context=context)
+    assert isinstance(outcome, BondedGeometryAttemptResult)
+    assert outcome.structure == initial
+    assert outcome.feedback.coupled_atoms == (
+        AtomRef(ResidueId("A", 35), "CA"),
+        AtomRef(ResidueId("A", 37), "CA"),
+    )
+
+
+def test_bonded_trial_losing_pocket_evidence_cannot_expand_or_commit() -> None:
+    trial, carrier, context = _prepared_carbonyl_trial()
+    parent = carrier.structure
+    assert trial.execute(carrier, context=context).structure != parent
+
+    # Simulate a lost placement outside the residues with assessed bonded terms.
+    ref = AtomRef(ResidueId("A", 39), "C")
+    placement = BackbonePlacement("ASP", frozenset({"C"}), {}, None, ref)
+    binding = BackboneAvailability(
+        parent,
+        {ref.residue_id: (placement,)},
+        lambda pose: (
+            {ref: "lost placement"} if pose.geometry != parent.geometry else {}
+        ),
+    )
+    with backbone_repair_run(binding):
+        outcome = trial.execute(carrier, context=context)
+    assert isinstance(outcome, BondedGeometryAttemptResult)
+    assert outcome.relaxation_executions
+    assert outcome.structure == parent
+    assert outcome.feedback.failure and ref.display_token() in outcome.feedback.failure
+    assert not outcome.feedback.coupled_atoms
+    assert not outcome.feedback.residual_focus
 
 
 def test_rejected_geometry_attempt_uses_a_single_workflow_node() -> None:

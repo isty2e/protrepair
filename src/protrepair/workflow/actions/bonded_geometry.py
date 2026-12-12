@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass, replace
 
-from protrepair.diagnostics.clashes import detect_clashes_from_context
+from protrepair.diagnostics.junction_geometry import ContactAssessment
 from protrepair.diagnostics.kinds import IssueSeverity, ValidationIssueKind
 from protrepair.diagnostics.water_contacts import stationary_water_refusal
 from protrepair.errors import RefinementError
@@ -24,8 +24,9 @@ from protrepair.transformer.continuous.rdkit import (
     PEPTIDE_CN_TARGET_DISTANCE_ANGSTROM,
 )
 from protrepair.transformer.refinement.acceptance import (
-    assess_refinement_result_with_before_metrics,
-    measure_refinement_acceptance_metrics_for_scope,
+    measure_refinement_with_contacts,
+    refinement_metrics_rejected,
+    refinement_rejected_issue,
 )
 from protrepair.transformer.refinement.directive import RepairLocalRefinementDirective
 from protrepair.transformer.refinement.local_pipeline.candidates import (
@@ -181,6 +182,38 @@ class BondedGeometryRepairTransformer(WorkflowStructureTransformer):
             component_library=request.component_library,
             residue_ids=focus_residue_ids,
         )
+        if before.assessed_references != after.assessed_references:
+            return _TrialCodomain(
+                scope=self.scope,
+                state=parent,
+                relaxation_executions=execution,
+                feedback=BondedGeometryFeedback(
+                    "trial changed which reference terms could be assessed"
+                ),
+            )
+
+        (before_metrics, initial), (after_metrics, final) = (
+            measure_refinement_with_contacts(
+                pose,
+                focus_residue_ids=focus_residue_ids,
+                component_library=request.component_library,
+                restraint_library=request.restraint_library,
+                clash_basis=request.clash_basis,
+                pdb_block_projector=request.pdb_block_projector,
+            )
+            for pose in (parent, endpoint)
+        )
+        lost = final.unavailable - initial.unavailable
+        if lost:
+            return _TrialCodomain(
+                scope=self.scope,
+                state=parent,
+                relaxation_executions=execution,
+                feedback=BondedGeometryFeedback(
+                    f"trial lost contact evidence for {min(lost).display_token()}"
+                ),
+            )
+
         after_excesses = dict(after.residual_excesses)
         before_excesses = dict(before.residual_excesses)
         focus_after = after_excesses.get(self.focus, 0.0)
@@ -198,37 +231,19 @@ class BondedGeometryRepairTransformer(WorkflowStructureTransformer):
             if ref not in moved
         }
 
-        before_metrics = measure_refinement_acceptance_metrics_for_scope(
-            parent,
-            selected_scope=self.scope,
-            component_library=request.component_library,
-            restraint_library=request.restraint_library,
-            clash_basis=request.clash_basis,
-            pdb_block_projector=request.pdb_block_projector,
-        )
-        assessment = assess_refinement_result_with_before_metrics(
-            self.scope,
-            request.component_library,
-            request.restraint_library,
-            trial,
-            before_metrics=before_metrics,
-            clash_basis=request.clash_basis,
-            pdb_block_projector=request.pdb_block_projector,
-        )
-        if not assessment.is_accepted() or focus_after > 0.0:
+        rejected = refinement_metrics_rejected(before_metrics, after_metrics)
+        if rejected or focus_after > 0.0:
             outside.update(
                 _trial_contact_partners(
-                    request, endpoint, moved, include_persistent=focus_after > 0.0
+                    initial, final, moved, include_persistent=focus_after > 0.0
                 )
             )
 
         failure = None
-        if before.assessed_references != after.assessed_references:
-            failure = "trial changed which reference terms could be assessed"
-            outside.clear()
-        elif not assessment.is_accepted():
-            assert assessment.rejection_issue is not None
-            failure = assessment.rejection_issue.message
+        if rejected:
+            failure = refinement_rejected_issue(
+                self.scope, before_metrics=before_metrics, after_metrics=after_metrics
+            ).message
         elif worsened_terms or peptide_regressions:
             failure = "trial worsened a bonded term in or across the movable scope"
         elif not changed or focus_after >= focus_excess:
@@ -242,9 +257,7 @@ class BondedGeometryRepairTransformer(WorkflowStructureTransformer):
                 feedback=BondedGeometryFeedback(
                     failure,
                     tuple(sorted(outside)),
-                    residual_focus=assessment.is_accepted()
-                    and before.assessed_references == after.assessed_references
-                    and focus_after > 0.0,
+                    residual_focus=not rejected and focus_after > 0.0,
                 ),
             )
 
@@ -386,36 +399,21 @@ def _worsened_peptide_bonds(
 
 
 def _trial_contact_partners(
-    request: LocalRefinementRequest,
-    endpoint: ProteinStructure,
+    initial: ContactAssessment,
+    final: ContactAssessment,
     moved: frozenset[AtomRef],
     *,
     include_persistent: bool,
 ) -> tuple[AtomRef, ...]:
-    residue_ids = frozenset(ref.residue_id for ref in moved)
-    before, after = (
-        {
-            tuple(
-                sorted(
-                    (
-                        AtomRef(clash.left_residue_id, clash.left_atom_name),
-                        AtomRef(clash.right_residue_id, clash.right_atom_name),
-                    )
-                )
-            ): clash.overlap_angstrom
-            for clash in detect_clashes_from_context(
-                request.clash_basis.bind_context(structure),
-                focus_residue_ids=residue_ids,
-            ).clashes
-        }
-        for structure in (request.context.source_snapshot.structure, endpoint)
-    )
+    before = initial.overlaps_by_pair()
+    after = final.overlaps_by_pair()
     return tuple(
         right if left in moved else left
         for (left, right), overlap in sorted(after.items())
         if (left in moved) != (right in moved)
         and (
-            overlap > before.get((left, right), 0.0)
-            or (include_persistent and (left, right) in before)
+            include_persistent
+            or (left, right) not in before
+            or overlap > before[left, right]
         )
     )

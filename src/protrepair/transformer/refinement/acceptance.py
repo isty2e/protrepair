@@ -15,7 +15,10 @@ from protrepair.diagnostics.clashes import (
 )
 from protrepair.diagnostics.events import ValidationIssue
 from protrepair.diagnostics.geometry import BondLengthOutlier, detect_heavy_geometry
-from protrepair.diagnostics.junction_geometry import assess_focused_contacts
+from protrepair.diagnostics.junction_geometry import (
+    ContactAssessment,
+    assess_focused_contacts,
+)
 from protrepair.diagnostics.kinds import (
     IssueSeverity,
     ValidationIssueKind,
@@ -301,6 +304,48 @@ def measure_refinement_acceptance_metrics(
 ) -> RefinementAcceptanceMetrics:
     """Return clash and geometry metrics over one selected residue region."""
 
+    metrics, _ = measure_refinement_with_contacts(
+        structure,
+        focus_residue_ids=focus_residue_ids,
+        component_library=component_library,
+        restraint_library=restraint_library,
+        clash_basis=clash_basis,
+        pdb_block_projector=pdb_block_projector,
+    )
+    return metrics
+
+
+def measure_refinement_with_contacts(
+    structure: ProteinStructure,
+    *,
+    focus_residue_ids: frozenset[ResidueId],
+    component_library: ComponentLibrary,
+    restraint_library: RestraintLibrary,
+    clash_basis: ClashDetectionBasis | None = None,
+    pdb_block_projector: RDKitNoConectPDBBlockProjector | None = None,
+) -> tuple[RefinementAcceptanceMetrics, ContactAssessment]:
+    """Return the acceptance metrics and the steric evidence used to score them.
+
+    Parameters
+    ----------
+    structure : ProteinStructure
+        Current trial or parent pose.
+    focus_residue_ids : frozenset of ResidueId
+        Score contacts touching these residues against the full pocket.
+    component_library : ComponentLibrary
+        Chemistry for the contact and geometry checks.
+    restraint_library : RestraintLibrary
+        Reference values for bonded geometry.
+    clash_basis : ClashDetectionBasis or None
+        Reuse compatible chemistry and pair policy, or prepare the default.
+    pdb_block_projector : RDKitNoConectPDBBlockProjector or None
+        Optional reusable projection for the whole-structure parser check.
+
+    Returns
+    -------
+    tuple[RefinementAcceptanceMetrics, ContactAssessment]
+        The score inputs and raw steric hits with whole-pocket availability.
+    """
     if clash_basis is None:
         clash_basis = prepare_clash_detection_basis(
             structure,
@@ -334,7 +379,7 @@ def measure_refinement_acceptance_metrics(
         component_library=component_library,
         pdb_block_projector=pdb_block_projector,
     )
-    return RefinementAcceptanceMetrics(
+    metrics = RefinementAcceptanceMetrics(
         focus_quality=FocusRefinementQualityMetrics(
             clash_count=len(focus_clashes),
             geometry_outlier_count=(
@@ -372,6 +417,7 @@ def measure_refinement_acceptance_metrics(
             ),
         ),
     )
+    return metrics, observed.steric
 
 
 def count_focus_clashes(

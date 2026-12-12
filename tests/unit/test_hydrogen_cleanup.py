@@ -30,6 +30,11 @@ from protrepair.diagnostics import (
 from protrepair.geometry import Vec3
 from protrepair.io import read_structure
 from protrepair.structure import ProteinStructure
+from protrepair.structure.backbone_availability import (
+    BackboneAvailability,
+    BackbonePlacement,
+    backbone_repair_run,
+)
 from protrepair.structure.labels import (
     AtomRef,
     ResidueId,
@@ -128,6 +133,55 @@ def test_cleanup_reorients_only_movable_ligand_clashing_serine_hydrogen(
         for clash in final_report.clashes
     )
     assert issues == ()
+
+
+def test_cleanup_can_trade_partners_but_cannot_lose_a_positioned_site() -> None:
+    library = build_standard_component_library()
+    protein = add_hydrogens(
+        build_serine_window_structure(), component_library=library
+    ).structure
+    residue = residue_payload_from_structure(protein, SERINE_RESIDUE_ID)
+    ligand = build_ligand_residue(
+        "L",
+        1,
+        (
+            resolvable_ligand_atom(residue, component_library=library),
+            atom_payload("C2", "C", Vec3(16.0, 30.1, 12.2)),
+        ),
+    )
+    source = protein.with_ligand_facets(
+        ligand_sites=(ligand[0],),
+        ligand_geometries=(ligand[1],),
+        ligand_formal_charge_payloads=(ligand[2],),
+    )
+
+    def contact(pose: ProteinStructure) -> tuple[str, float]:
+        report = detect_clashes(
+            pose, component_library=library, policy=ClashPolicy(include_ligands=True)
+        )
+        (hit,) = (hit for hit in report.clashes if hit.left_atom_name == "HG")
+        return hit.right_atom_name, hit.overlap_angstrom
+
+    before, depth = contact(source)
+    rotated, _ = cleanup_residual_hydrogen_clashes(source, component_library=library)
+    after, reduced = contact(rotated)
+    assert (before, after) == ("C1", "C2")
+    assert reduced < depth
+
+    # Simulate the neighboring placement failing its pocket recheck after rotation.
+    ref = AtomRef(ResidueId("A", 16), "C")
+    placement = BackbonePlacement("CYS", frozenset({"C"}), {}, None, ref)
+    binding = BackboneAvailability(
+        source, {ref.residue_id: (placement,)}, lambda _: {ref: "lost placement"}
+    )
+    with backbone_repair_run(binding):
+        retained, issues = cleanup_residual_hydrogen_clashes(
+            source, component_library=library
+        )
+    assert retained is source
+    assert issues and all(
+        issue.kind is ValidationIssueKind.STERIC_CLASH for issue in issues
+    )
 
 
 @pytest.mark.parametrize("symbol", ("H", "D", "T"))

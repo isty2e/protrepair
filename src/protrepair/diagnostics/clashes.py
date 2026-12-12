@@ -505,7 +505,7 @@ class ClashDetectionContext:
             focus_residue_ids=focus_residue_ids,
             prepared_pair_index=prepared_pair_index,
         ):
-            clash = _clash_for_atom_site_pair(left_site, right_site, context=self)
+            clash = clash_for_candidate_pair(left_site, right_site, context=self)
             if clash is not None:
                 clashes.append(clash)
 
@@ -529,7 +529,7 @@ class ClashDetectionContext:
         for left_site, right_site in self.candidate_atom_site_pairs(
             focus_residue_ids=focus_residue_ids,
         ):
-            if _clash_for_atom_site_pair(left_site, right_site, context=self):
+            if clash_for_candidate_pair(left_site, right_site, context=self):
                 return True
 
         return False
@@ -1086,13 +1086,27 @@ def _clash_detection_context_from_atom_sites(
     )
 
 
-def _clash_for_atom_site_pair(
+def clash_for_candidate_pair(
     left_site: AtomSite,
     right_site: AtomSite,
     *,
     context: ClashDetectionContext,
 ) -> StericClash | None:
-    """Return a steric clash for one pair, if policy and geometry admit it."""
+    """Evaluate a pair already admitted by the spatial search policy.
+
+    Parameters
+    ----------
+    left_site, right_site : AtomSite
+        Distinct sites from the bound pose. A trial may reposition a hydrogen
+        while keeping its donor and the rest of the pocket fixed.
+    context : ClashDetectionContext
+        Chemistry, exclusions and distance cutoffs for this search.
+
+    Returns
+    -------
+    StericClash or None
+        The raw hit, or None for an exempt or sufficiently separated pair.
+    """
 
     if context.topology_expects_disulfide(left_site, right_site):
         return None

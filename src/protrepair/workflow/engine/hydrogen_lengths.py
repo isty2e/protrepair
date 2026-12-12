@@ -1,7 +1,6 @@
 """Terminal observation and optional repair of existing X-H lengths."""
 
 from collections import defaultdict
-from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from math import isfinite
 
@@ -16,21 +15,16 @@ from protrepair.analysis.hydrogen_lengths import (
 from protrepair.chemistry import ComponentLibrary
 from protrepair.diagnostics.clashes import (
     ClashPolicy,
-    StericClash,
-    detect_clashes_from_context,
-    prepare_clash_detection_context,
+    prepare_clash_detection_basis,
 )
 from protrepair.diagnostics.events import RepairEvent, ValidationIssue
+from protrepair.diagnostics.junction_geometry import assess_focused_contacts
 from protrepair.diagnostics.kinds import (
     IssueSeverity,
     RepairEventKind,
     ValidationIssueKind,
 )
-from protrepair.diagnostics.near_covalent import (
-    NearCovalentContact,
-    NearCovalentContactPolicy,
-    detect_near_covalent_contacts_from_context,
-)
+from protrepair.diagnostics.near_covalent import NearCovalentContactPolicy
 from protrepair.diagnostics.parser_readability import (
     RDKitNoConectParserReadabilityProbe,
     probe_rdkit_no_conect_parser_readability,
@@ -500,44 +494,36 @@ def _worsened_contact_reason(
     moved = {move.hydrogen for move in moves}
     focus = frozenset(h.residue_id for h in moved)
 
-    def contacts(
-        current: ProteinStructure,
-    ) -> tuple[tuple[StericClash, ...], tuple[NearCovalentContact, ...]]:
-        context = prepare_clash_detection_context(
-            current, component_library=component_library, policy=_PAIR_POLICY
+    basis = prepare_clash_detection_basis(
+        structure, component_library=component_library, policy=_PAIR_POLICY
+    )
+    before, after = (
+        assess_focused_contacts(
+            current,
+            focus_residue_ids=focus,
+            component_library=component_library,
+            clash_basis=basis,
+            proximity=_NEAR_COVALENT_POLICY,
         )
-        return (
-            detect_clashes_from_context(context, focus_residue_ids=focus).clashes,
-            detect_near_covalent_contacts_from_context(
-                current, context, focus_residue_ids=focus, policy=_NEAR_COVALENT_POLICY
-            ),
-        )
+        for current in (structure, candidate)
+    )
+    lost = after.steric.unavailable - before.steric.unavailable
+    if lost:
+        return f"endpoint lost contact evidence for {min(lost).display_token()}"
 
-    for name, earlier, later in zip(
-        ("steric clash", "near-covalent contact"),
-        contacts(structure),
-        contacts(candidate),
-        strict=True,
+    assert before.near_covalent is not None and after.near_covalent is not None
+    for name, earlier, later in (
+        ("steric clash", before.steric, after.steric),
+        ("near-covalent contact", before.near_covalent, after.near_covalent),
     ):
-        before = dict(_motion_contact_pairs(earlier, moved, bonded))
-        for pair, overlap in _motion_contact_pairs(later, moved, bonded):
-            if overlap > before.get(pair, 0.0):
+        baseline = earlier.overlaps_by_pair()
+        for pair, overlap in later.overlaps_by_pair().items():
+            if pair in bonded or moved.isdisjoint(pair):
+                continue
+            if pair not in baseline or overlap > baseline[pair]:
                 first, second = pair
                 return f"new or worsened {name}: {first.display_token()} / {second.display_token()}"
     return None
-
-
-def _motion_contact_pairs(
-    contacts: Iterable[StericClash | NearCovalentContact],
-    moved: set[AtomRef],
-    bonded: set[tuple[AtomRef, AtomRef]],
-) -> Iterable[tuple[tuple[AtomRef, AtomRef], float]]:
-    for contact in contacts:
-        first = AtomRef(contact.left_residue_id, contact.left_atom_name)
-        second = AtomRef(contact.right_residue_id, contact.right_atom_name)
-        pair = _endpoint_pair(first, second)
-        if (first in moved or second in moved) and pair not in bonded:
-            yield pair, contact.overlap_angstrom
 
 
 def _repair_event(structure: ProteinStructure, atom: AtomRef) -> RepairEvent:

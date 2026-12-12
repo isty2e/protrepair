@@ -57,6 +57,12 @@ class ClashTopologyResidueContext(Protocol):
         ...
 
     @property
+    def unusable_atoms(self) -> frozenset[str]:
+        """Return atoms whose coordinates cannot support a geometric exclusion."""
+
+        ...
+
+    @property
     def chain_index(self) -> int | None:
         """Return chain index."""
 
@@ -284,7 +290,10 @@ def probable_hydrogen_bond(
     anchor_atom_name = hydrogen_site.context.hydrogen_anchor_by_name.get(
         hydrogen_site.atom_name
     )
-    if anchor_atom_name is None:
+    if (
+        anchor_atom_name is None
+        or anchor_atom_name in hydrogen_site.context.unusable_atoms
+    ):
         return False
 
     donor_atom = hydrogen_site.context.residue_site.atom_site(anchor_atom_name)
