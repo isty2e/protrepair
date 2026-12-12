@@ -23,12 +23,17 @@ from protrepair.chemistry import (
 from protrepair.chemistry.internal_coordinates import InternalCoordinateProgram
 from protrepair.chemistry.microstate.preparation import AminoAcidPreparation
 from protrepair.chemistry.restraint.library import RestraintLibrary
+from protrepair.chemistry.restraint.template import (
+    BondRestraintTarget,
+    ResidueRestraintTemplate,
+)
 from protrepair.diagnostics import (
     IssueSeverity,
     ValidationIssue,
     ValidationIssueKind,
 )
 from protrepair.diagnostics.clashes import ClashDetectionBasis
+from protrepair.diagnostics.geometry import BondLengthOutlier
 from protrepair.diagnostics.parser_readability import (
     RDKitNoConectSanitizeReadabilityMetrics,
 )
@@ -70,6 +75,7 @@ from protrepair.transformer.local import (
     SupportingStructureSpec,
     transform_local_region,
 )
+from protrepair.transformer.refinement import acceptance
 from protrepair.transformer.refinement.acceptance import (
     AssessedRefinementResult,
     FocusRefinementQualityMetrics,
@@ -1084,7 +1090,7 @@ def _acceptance_metrics(
     focus_geometry_outlier_count: int,
     focus_restraint_backed_geometry_outlier_count: int = 0,
     focus_fallback_geometry_outlier_count: int = 0,
-    focus_severe_restraint_backed_bond_length_outlier_count: int = 0,
+    severe_bonds: tuple[BondLengthOutlier, ...] = (),
     focus_clash_overlap_sum_angstrom: float = 0.0,
     focus_near_covalent_contact_count: int = 0,
     focus_worst_near_covalent_overlap_angstrom: float = 0.0,
@@ -1107,9 +1113,7 @@ def _acceptance_metrics(
                 focus_restraint_backed_geometry_outlier_count
             ),
             fallback_geometry_outlier_count=(focus_fallback_geometry_outlier_count),
-            severe_restraint_backed_bond_length_outlier_count=(
-                focus_severe_restraint_backed_bond_length_outlier_count
-            ),
+            severe_bond_length_outliers=severe_bonds,
             clash_overlap_sum_angstrom=focus_clash_overlap_sum_angstrom,
             near_covalent_contact_count=focus_near_covalent_contact_count,
             worst_near_covalent_overlap_angstrom=(
@@ -1389,7 +1393,6 @@ def test_refinement_accepts_angle_geometry_burden_when_ff_signal_improves() -> N
         focus_clash_count=59,
         focus_geometry_outlier_count=47,
         focus_restraint_backed_geometry_outlier_count=47,
-        focus_severe_restraint_backed_bond_length_outlier_count=0,
         focus_clash_overlap_sum_angstrom=62.10,
         focus_near_covalent_contact_count=2,
         focus_worst_near_covalent_overlap_angstrom=1.61,
@@ -1410,7 +1413,6 @@ def test_refinement_rejects_new_severe_restraint_backed_bond_length_failure() ->
         focus_clash_count=4,
         focus_geometry_outlier_count=0,
         focus_restraint_backed_geometry_outlier_count=0,
-        focus_severe_restraint_backed_bond_length_outlier_count=0,
         focus_clash_overlap_sum_angstrom=5.0,
         focus_near_covalent_contact_count=2,
         focus_worst_near_covalent_overlap_angstrom=1.2,
@@ -1420,7 +1422,11 @@ def test_refinement_rejects_new_severe_restraint_backed_bond_length_failure() ->
         focus_clash_count=0,
         focus_geometry_outlier_count=1,
         focus_restraint_backed_geometry_outlier_count=1,
-        focus_severe_restraint_backed_bond_length_outlier_count=1,
+        severe_bonds=(
+            BondLengthOutlier(
+                ResidueId("A", 1), "ANG", "A1", "A2", 1.7, 1.4, 0.04, True
+            ),
+        ),
         focus_clash_overlap_sum_angstrom=0.0,
         focus_near_covalent_contact_count=0,
         focus_worst_near_covalent_overlap_angstrom=0.0,
@@ -1432,6 +1438,58 @@ def test_refinement_rejects_new_severe_restraint_backed_bond_length_failure() ->
         after_metrics,
     )
     assert refinement_metrics_rejected(before_metrics, after_metrics)
+
+
+def test_refinement_distinguishes_a_different_severe_bond_from_a_deeper_one() -> None:
+    source = build_angle_structure()
+    rid = ResidueId("A", 1)
+    library = build_angle_component_library()
+    restraints = RestraintLibrary().with_template(
+        ResidueRestraintTemplate(
+            "ANG",
+            (
+                BondRestraintTarget("A1", "A2", 1.4),
+                BondRestraintTarget("A2", "A3", 1.4),
+            ),
+            (),
+        )
+    )
+
+    def measure(first: float, last: float) -> RefinementAcceptanceMetrics:
+        pose = _structure_with_updated_atom_positions(
+            source,
+            rid,
+            {
+                "A1": Vec3(-first, 0, 0),
+                "A3": Vec3(2.1 + last / 2, 1.2 + last * 6 / 7, 0),
+            },
+        )
+        return acceptance.measure_refinement_acceptance_metrics(
+            pose,
+            focus_residue_ids=frozenset({rid}),
+            component_library=library,
+            restraint_library=restraints,
+        )
+
+    parent = measure(0.3, 0)
+    moved = measure(0, 0.3)
+    deeper = measure(0.5, 0)
+    for candidate in (parent, moved, deeper):
+        assert candidate.focus_severe_restraint_backed_bond_length_outlier_count == 1
+        assert acceptance.refinement_metrics_order_key(
+            candidate
+        ) == acceptance.refinement_metrics_order_key(parent)
+
+    ((previous, new),) = acceptance.severe_bond_regressions(parent, moved)
+    assert previous is None
+    assert (new.atom_name_1, new.atom_name_2) == ("A2", "A3")
+    ((previous, worse),) = acceptance.severe_bond_regressions(parent, deeper)
+    assert previous is not None
+    assert previous.observed_distance_angstrom == pytest.approx(1.7)
+    assert worse.observed_distance_angstrom == pytest.approx(1.9)
+    assert not acceptance.severe_bond_regressions(deeper, parent)
+    assert not acceptance.severe_bond_regressions(parent, parent)
+    assert not acceptance.severe_bond_regressions(parent, measure(0, 0))
 
 
 def _refinement_metrics(

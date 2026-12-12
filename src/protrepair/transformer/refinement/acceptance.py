@@ -16,7 +16,7 @@ from protrepair.diagnostics.clashes import (
 from protrepair.diagnostics.events import ValidationIssue
 from protrepair.diagnostics.geometry import BondLengthOutlier, detect_heavy_geometry
 from protrepair.diagnostics.junction_geometry import (
-    ContactAssessment,
+    FocusedContacts,
     assess_focused_contacts,
 )
 from protrepair.diagnostics.kinds import (
@@ -57,12 +57,17 @@ class FocusRefinementQualityMetrics:
     geometry_outlier_count: int
     restraint_backed_geometry_outlier_count: int = 0
     fallback_geometry_outlier_count: int = 0
-    severe_restraint_backed_bond_length_outlier_count: int = 0
+    severe_bond_length_outliers: tuple[BondLengthOutlier, ...] = ()
     clash_overlap_sum_angstrom: float = 0.0
     near_covalent_contact_count: int = 0
     worst_near_covalent_overlap_angstrom: float = 0.0
     total_near_covalent_overlap_angstrom: float = 0.0
     stereochemistry_violation_count: int = 0
+
+    @property
+    def severe_restraint_backed_bond_length_outlier_count(self) -> int:
+        """Count the same severe findings used for endpoint comparison."""
+        return len(self.severe_bond_length_outliers)
 
 
 @dataclass(frozen=True, slots=True)
@@ -323,8 +328,8 @@ def measure_refinement_with_contacts(
     restraint_library: RestraintLibrary,
     clash_basis: ClashDetectionBasis | None = None,
     pdb_block_projector: RDKitNoConectPDBBlockProjector | None = None,
-) -> tuple[RefinementAcceptanceMetrics, ContactAssessment]:
-    """Return the acceptance metrics and the steric evidence used to score them.
+) -> tuple[RefinementAcceptanceMetrics, FocusedContacts]:
+    """Measure a pose once and keep the focused evidence alongside the score.
 
     Parameters
     ----------
@@ -343,8 +348,9 @@ def measure_refinement_with_contacts(
 
     Returns
     -------
-    tuple[RefinementAcceptanceMetrics, ContactAssessment]
-        The score inputs and raw steric hits with whole-pocket availability.
+    tuple[RefinementAcceptanceMetrics, FocusedContacts]
+        Score inputs and the corresponding steric, near-covalent and junction
+        observations, including bonds outside the contact search radius.
     """
     if clash_basis is None:
         clash_basis = prepare_clash_detection_basis(
@@ -390,10 +396,12 @@ def measure_refinement_with_contacts(
                 geometry_report.restraint_backed_outlier_count()
             ),
             fallback_geometry_outlier_count=(geometry_report.fallback_outlier_count()),
-            severe_restraint_backed_bond_length_outlier_count=(
-                _severe_restraint_backed_bond_length_outlier_count(
-                    geometry_report.bond_length_outliers
-                )
+            severe_bond_length_outliers=tuple(
+                bond
+                for bond in geometry_report.bond_length_outliers
+                if bond.restraint_backed
+                and bond.deviation_angstrom()
+                >= SEVERE_RESTRAINT_BACKED_BOND_LENGTH_DEVIATION_ANGSTROM
             ),
             clash_overlap_sum_angstrom=sum(
                 clash.overlap_angstrom for clash in focus_clashes
@@ -417,7 +425,7 @@ def measure_refinement_with_contacts(
             ),
         ),
     )
-    return metrics, observed.steric
+    return metrics, observed
 
 
 def count_focus_clashes(
@@ -563,7 +571,7 @@ def refinement_has_new_severe_restraint_backed_bond_length_failure(
     before_metrics: RefinementAcceptanceMetrics,
     after_metrics: RefinementAcceptanceMetrics,
 ) -> bool:
-    """Return whether refinement introduced a high-confidence bonded failure."""
+    """Apply the count-based veto, independently of per-bond comparisons."""
 
     return (
         after_metrics.focus_quality.severe_restraint_backed_bond_length_outlier_count
@@ -607,18 +615,46 @@ def _focus_metrics_order_key(
     )
 
 
-def _severe_restraint_backed_bond_length_outlier_count(
-    bond_length_outliers: tuple[BondLengthOutlier, ...],
-) -> int:
-    """Return high-confidence bond-length violations for hard veto use."""
+def severe_bond_regressions(
+    before_metrics: RefinementAcceptanceMetrics,
+    after_metrics: RefinementAcceptanceMetrics,
+) -> tuple[tuple[BondLengthOutlier | None, BondLengthOutlier], ...]:
+    """Find unmatched or worsened severe bonds in a coordinate-only trial.
 
-    return sum(
-        1
-        for outlier in bond_length_outliers
-        if outlier.restraint_backed
-        and outlier.deviation_angstrom()
-        >= SEVERE_RESTRAINT_BACKED_BOND_LENGTH_DEVIATION_ANGSTROM
-    )
+    Parameters
+    ----------
+    before_metrics, after_metrics : RefinementAcceptanceMetrics
+        Parent and candidate measured on the same occurrences and scope.
+
+    Returns
+    -------
+    tuple of pairs
+        Previous and current findings in candidate order. A missing previous
+        finding means no severe match under the same target and tolerance.
+        It does not establish that the parent bond was measured.
+    """
+
+    def key(bond: BondLengthOutlier) -> tuple[ResidueId, str, str, str, float, float]:
+        left, right = sorted((bond.atom_name_1, bond.atom_name_2))
+        return (
+            bond.residue_id,
+            bond.component_id,
+            left,
+            right,
+            bond.expected_distance_angstrom,
+            bond.tolerance_angstrom,
+        )
+
+    previous = {
+        key(bond): bond
+        for bond in before_metrics.focus_quality.severe_bond_length_outliers
+    }
+    changes = []
+    for bond in after_metrics.focus_quality.severe_bond_length_outliers:
+        prior = previous.get(key(bond))
+        if prior is None or bond.deviation_angstrom() > prior.deviation_angstrom():
+            changes.append((prior, bond))
+    return tuple(changes)
 
 
 def refinement_rejected_issue(
@@ -693,6 +729,23 @@ def refinement_rejected_issue(
             f"{before_proximity.total_near_covalent_overlap_angstrom:.2f}"
             f"->{after_proximity.total_near_covalent_overlap_angstrom:.2f}"
         )
+    changes = severe_bond_regressions(before_metrics, after_metrics)
+    if changes:
+        previous, bond = changes[0]
+        baseline = (
+            "no matching severe finding"
+            if previous is None
+            else f"{previous.observed_distance_angstrom:.3f} A"
+        )
+        message += (
+            f". Severe bond {bond.residue_id.display_token()}."
+            f"{bond.atom_name_1}-{bond.atom_name_2}: "
+            f"{baseline} -> {bond.observed_distance_angstrom:.3f} A "
+            f"(target {bond.expected_distance_angstrom:.3f} A)"
+        )
+        if len(changes) > 1:
+            message += f"; {len(changes) - 1} more unmatched or worsened"
+
     if residue_id is None:
         return ValidationIssue(
             kind=ValidationIssueKind.REFINEMENT_REJECTED,

@@ -203,7 +203,7 @@ class BondedGeometryRepairTransformer(WorkflowStructureTransformer):
             )
             for pose in (parent, endpoint)
         )
-        lost = final.unavailable - initial.unavailable
+        lost = final.steric.unavailable - initial.steric.unavailable
         if lost:
             return _TrialCodomain(
                 scope=self.scope,
@@ -235,7 +235,10 @@ class BondedGeometryRepairTransformer(WorkflowStructureTransformer):
         if rejected or focus_after > 0.0:
             outside.update(
                 _trial_contact_partners(
-                    initial, final, moved, include_persistent=focus_after > 0.0
+                    initial.steric,
+                    final.steric,
+                    moved,
+                    include_persistent=focus_after > 0.0,
                 )
             )
 

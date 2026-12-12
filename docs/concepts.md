@@ -119,9 +119,12 @@ Local candidate comparison puts confirmed parser failure first, then observed
 noncanonical parser bonds, steric clashes and overlap, and soft contact proxies.
 Unknown parser status is not evidence of success or failure. Equal quality is
 not regression, and a local improvement need not fix a remote parser failure.
-Existing checks for new stereo violations and severe restraint-backed bond
-distortion still apply. This is endpoint assessment, not selection of additional
-intermediate optimization frames.
+An increase in the number of stereo violations or severe restraint-backed
+bond length outliers vetoes the candidate even if it ranks better. On
+rejection, the diagnostic also identifies an example of a severe bond
+with no matching severe finding in the parent or a larger deviation from
+the same target, if present. The checks apply to endpoints, not intermediate
+optimization frames.
 
 When preparation moves atoms but no assessed prepared or seeded endpoint strictly
 improves the parent under the common quality order, local refinement retries

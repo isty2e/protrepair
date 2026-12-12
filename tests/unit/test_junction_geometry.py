@@ -18,12 +18,16 @@ from tests.support.glycosidic_links import (
     THR,
     TIP,
     Site,
+    bond,
     deposited_glycan,
     prepare_glycan,
     with_bonds,
 )
 
-from protrepair.chemistry import build_default_component_library
+from protrepair.chemistry import (
+    build_default_component_library,
+    build_default_restraint_library,
+)
 from protrepair.diagnostics import clashes
 from protrepair.diagnostics.geometry import GEOMETRY_DEGENERATE_NORM_EPSILON
 from protrepair.diagnostics.junction_geometry import (
@@ -60,6 +64,9 @@ from protrepair.structure.topology import (
 )
 from protrepair.transformer.completion.backbone_rebuild import (
     rebuild_selected_backbones,
+)
+from protrepair.transformer.refinement.acceptance import (
+    measure_refinement_with_contacts,
 )
 from protrepair.workflow.contracts import RequestedGoalStatus
 
@@ -369,11 +376,13 @@ def test_visible_ring_path_and_blocked_and_uncertain_paths_coexist(
     assert contact.disposition is ContactDisposition.BONDED_NEIGHBOR
 
 
-def _stretch_glycan(source: ProteinStructure, anchor: AtomRef) -> ProteinStructure:
+def _stretch_glycan(
+    source: ProteinStructure, anchor: AtomRef, extension: float = 3.0
+) -> ProteinStructure:
     index = source.constitution.atom_index
     start = source.geometry.position(index(anchor))
     end = source.geometry.position(index(AtomRef(ROOT, "C1")))
-    offset = (end.to_array() - start.to_array()) * (3.0 / start.distance_to(end))
+    offset = (end.to_array() - start.to_array()) * (extension / start.distance_to(end))
     updates = []
     for rid in (ROOT, TIP):
         geometry = source.residue_geometry(source.constitution.residue_index(rid))
@@ -383,6 +392,33 @@ def _stretch_glycan(source: ProteinStructure, anchor: AtomRef) -> ProteinStructu
         )
         updates.append((rid, shifted))
     return source.with_updated_residue_geometries(updates)
+
+
+def test_refinement_retains_link_evidence_beyond_the_contact_cutoff() -> None:
+    source = deposited_glycan(SER).read()
+    first = _stretch_glycan(source, SER.ref)
+    second = _stretch_glycan(source, SER.ref, 4.0)
+    edge = bond(first, SER.ref, AtomRef(ROOT, "C1"))
+    assert edge is not None
+    detached = with_bonds(first, tuple(b for b in first.topology.bonds if b != edge))
+
+    (initial, short), (later, long), (disconnected, absent) = (
+        measure_refinement_with_contacts(
+            pose,
+            component_library=_LIBRARY,
+            restraint_library=build_default_restraint_library(),
+            focus_residue_ids=frozenset({SER.residue_id}),
+        )
+        for pose in (first, second, detached)
+    )
+    assert initial == later == disconnected
+    assert short.steric == long.steric == absent.steric
+    assert not short.steric.contacts
+    for view, expected in ((short, 4.453), (long, 5.453)):
+        (link,) = (b for b in view.junctions.lengths if b.role is BondRole.JUNCTION)
+        assert link.ends == _pair(SER.ref, AtomRef(ROOT, "C1"))
+        assert link.distance == pytest.approx(expected, abs=0.001)
+    assert not absent.junctions.lengths
 
 
 @pytest.mark.parametrize(
