@@ -18,6 +18,7 @@ from protrepair.analysis.results import (
 from protrepair.diagnostics.events import ValidationIssue
 from protrepair.scope import Scope
 from protrepair.state.scoped import ScopedState
+from protrepair.state.structure_interactions import PolymerLigandContactObservation
 from protrepair.structure.aggregate import ProteinStructure
 from protrepair.transformer.continuous.execution import ContinuousRelaxationExecution
 from protrepair.transformer.refinement.result import RefinementTransformationResult
@@ -468,6 +469,9 @@ class WorkflowBranchOutcome:
         Diagnostic counts before post-selection final diagnostics.
     status : WorkflowBranchStatus
         Planner-terminal or still on the frontier; neither implies goal attainment.
+    ligand_contacts : PolymerLigandContactObservation or None
+        Mixed contacts and the mode used for scoring this branch. None when
+        the branch did not request an applicable ligand assessment.
 
     Raises
     ------
@@ -484,6 +488,9 @@ class WorkflowBranchOutcome:
     issue_count: int
     status: WorkflowBranchStatus = WorkflowBranchStatus.TERMINAL
     relaxation_executions: tuple[ContinuousRelaxationExecution, ...] = ()
+    ligand_contacts: PolymerLigandContactObservation | None = field(
+        default=None, kw_only=True, repr=False
+    )
 
     def __post_init__(self) -> None:
         if not isinstance(self.status, WorkflowBranchStatus):

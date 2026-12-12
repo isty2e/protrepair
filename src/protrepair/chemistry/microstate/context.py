@@ -7,6 +7,7 @@ from types import MappingProxyType
 
 from protrepair.chemistry.component.template import ResidueTemplate
 from protrepair.chemistry.microstate.bound_protonation import (
+    BoundSiteProtonations,
     active_site_protonations,
     requested_site,
 )
@@ -32,8 +33,15 @@ from protrepair.chemistry.retained_non_polymer.template_binding import (
     is_resolved_acyl_amide_link,
 )
 from protrepair.structure.aggregate import ProteinStructure
-from protrepair.structure.backbone_availability import unresolved_backbone
-from protrepair.structure.bound_peptide_ports import active_peptide_ports
+from protrepair.structure.backbone_availability import (
+    BackboneAvailability,
+    active_backbone_availability,
+    unresolved_backbone,
+)
+from protrepair.structure.bound_peptide_ports import (
+    BoundPeptidePorts,
+    active_peptide_ports,
+)
 from protrepair.structure.constitution import (
     AtomSite,
     ResidueRole,
@@ -48,6 +56,29 @@ from protrepair.structure.topology import (
     BondRelationshipType,
     TopologyBond,
 )
+
+
+@dataclass(frozen=True, slots=True)
+class PolymerChemistryBindings:
+    """Capture the run-local inputs to polymer chemistry on a given structure."""
+
+    backbone: BackboneAvailability | None = field(
+        init=False, default_factory=active_backbone_availability
+    )
+    ports: BoundPeptidePorts | None = field(
+        init=False, default_factory=active_peptide_ports
+    )
+    protonations: BoundSiteProtonations | None = field(
+        init=False, default_factory=active_site_protonations
+    )
+
+    def is_current(self) -> bool:
+        """Check whether all three original bindings are still active."""
+        return (
+            self.backbone is active_backbone_availability()
+            and self.ports is active_peptide_ports()
+            and self.protonations is active_site_protonations()
+        )
 
 
 def _hydrogen_parent(

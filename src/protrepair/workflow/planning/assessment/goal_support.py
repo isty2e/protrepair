@@ -23,8 +23,6 @@ from protrepair.state import (
     SidechainHeavyAtomCompletenessState,
     StructureBoundaryStateFacts,
     StructureChemistryReadinessFacts,
-    StructureCoverageFacts,
-    StructureInteractionFacts,
     StructureIntrinsicGeometryFacts,
 )
 from protrepair.state.chemistry_observation import StructureChemistryObservation
@@ -304,15 +302,8 @@ def observed_requested_goal_value(
             ClashPresenceState,
         ),
     ):
-        coverage_facts, readiness_facts = observation.whole_structure_facts()
         return (
-            _whole_structure_goal_observed_state_value(
-                structure=structure,
-                coverage_facts=coverage_facts,
-                chemistry_readiness_facts=readiness_facts,
-                goal_state_value=value,
-                component_library=observation.component_library,
-            ),
+            _whole_structure_goal_observed_state_value(observation, value),
             snapshot,
             boundary_facts,
         )
@@ -374,56 +365,38 @@ def _projected_goal_observed_state_value(
 
 
 def _whole_structure_goal_observed_state_value(
-    *,
-    structure: ProteinStructure,
-    coverage_facts: StructureCoverageFacts | None,
-    chemistry_readiness_facts: StructureChemistryReadinessFacts | None,
+    observation: StructureChemistryObservation,
     goal_state_value: WorkflowGoalStateValue,
-    component_library: ComponentLibrary | None = None,
 ) -> WorkflowGoalStateValue | None:
     """Return the observed whole-structure value from narrow fact owners."""
 
-    if isinstance(
-        goal_state_value,
-        (
-            BackboneHeavyAtomCompletenessState,
-            SidechainHeavyAtomCompletenessState,
-        ),
-    ):
-        if coverage_facts is None:
-            return None
-        if isinstance(goal_state_value, BackboneHeavyAtomCompletenessState):
-            return coverage_facts.backbone_heavy_atom_completeness_state
+    coverage_facts, chemistry_readiness_facts = observation.whole_structure_facts()
+    if isinstance(goal_state_value, BackboneHeavyAtomCompletenessState):
+        return coverage_facts.backbone_heavy_atom_completeness_state
+    if isinstance(goal_state_value, SidechainHeavyAtomCompletenessState):
         return coverage_facts.sidechain_heavy_atom_completeness_state
 
     if isinstance(goal_state_value, HydrogenCoverageState):
-        if chemistry_readiness_facts is None:
-            return None
         return _hydrogen_goal_observed_state(chemistry_readiness_facts)
 
     if isinstance(goal_state_value, ClashPresenceState):
-        if chemistry_readiness_facts is None:
-            return None
         return _whole_structure_clash_goal_observed_state(
-            structure,
-            component_library=component_library,
-            chemistry_readiness_facts=chemistry_readiness_facts,
+            observation, chemistry_readiness_facts
         )
 
     return None
 
 
 def _whole_structure_clash_goal_observed_state(
-    structure: ProteinStructure,
-    *,
-    component_library: ComponentLibrary | None,
+    observation: StructureChemistryObservation,
     chemistry_readiness_facts: StructureChemistryReadinessFacts,
 ) -> ClashPresenceState:
     """Return aggregate whole-structure intrinsic and ligand-aware clash presence."""
 
+    structure = observation.context_structure
     intrinsic_geometry_facts = StructureIntrinsicGeometryFacts.from_structure(
         structure,
-        component_library=component_library,
+        component_library=observation.component_library,
         chemistry_readiness_facts=chemistry_readiness_facts,
     )
     if intrinsic_geometry_facts.protein_self_clash_state is ClashPresenceState.PRESENT:
@@ -432,15 +405,7 @@ def _whole_structure_clash_goal_observed_state(
     if not structure.constitution.ligands:
         return ClashPresenceState.NONE
 
-    interaction_facts = StructureInteractionFacts.from_structure(
-        structure,
-        component_library=component_library,
-        chemistry_readiness_facts=chemistry_readiness_facts,
-    )
-    if interaction_facts.ligand_aware_clash_state is ClashPresenceState.PRESENT:
-        return ClashPresenceState.PRESENT
-
-    return ClashPresenceState.NONE
+    return observation.interaction_facts.ligand_aware_clash_state
 
 
 def _hydrogen_goal_observed_state(

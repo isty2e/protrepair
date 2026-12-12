@@ -393,6 +393,34 @@ quality ordering compares them all. A frontier candidate can therefore win
 despite pending preparation, including missing H. Any unmet requested goals
 remain visible in its goal report; the exhaustion warning is not a success verdict.
 
+To interpret a zero ligand clash count, check
+`result.branch_report.preferred_outcome().ligand_contacts`. Each retained
+branch records its own observation at scoring time:
+
+| Observation | What the score counts |
+| --- | --- |
+| `None` | The branch ignored ligand context or had no retained ligands. Its ligand score is zero. |
+| `HEAVY_ATOM_LOWER_BOUND` mode | Only heavy-atom pairs, because polymer H coverage was incomplete. |
+| `ALL_ATOM_COMPLETE` mode | Heavy-atom pairs and pairs with one available H. The mode describes polymer H coverage, not ligand completeness. |
+
+This field describes branch scoring. A separate clash query can inspect
+ligands even when the field is `None`.
+
+When present, `protrepair.state.PolymerLigandContactObservation` reports
+only pairs between a polymer and a retained ligand. For instance, a clash
+between two sugars in a glycan does not appear in these tuples:
+
+- `hydrogen_inclusive_contacts` contains all such hits on positioned atoms,
+  including pairs with one H.
+- `heavy_atom_contacts` contains the subset with two heavy atoms.
+- `selected_contacts` gives the hits counted by the score. With incomplete
+  polymer H coverage, it can be empty even when the first tuple contains
+  an H contact.
+
+Each row retains the raw `hit` and any bonded `paths` that explain it.
+The score still counts those hits. The observation also records the search
+`policy` and the set of `unavailable` atoms across the full structure.
+
 The span report has one outcome per normalized request, in order, with a
 zero-based `request_index`. Exact duplicate specifications share one outcome.
 Each row lists the target positions still missing from the returned structure.

@@ -15,7 +15,7 @@ from protrepair.diagnostics.water_contacts import (
     stationary_water_refusal,
     stationary_water_run,
 )
-from protrepair.state import BondedGeometryState
+from protrepair.state import BondedGeometryState, StructureInteractionFacts
 from protrepair.state.bonded_geometry import BondedGeometrySelection
 from protrepair.state.chemistry_observation import StructureChemistryObservation
 from protrepair.structure.aggregate import ProteinStructure
@@ -82,6 +82,7 @@ from protrepair.workflow.engine.span_reporting import (
 )
 from protrepair.workflow.planning.action.proposals import WorkflowActionProposal
 from protrepair.workflow.planning.action.registry import WorkflowStateAction
+from protrepair.workflow.planning.context_projection import planning_interaction_facts
 from protrepair.workflow.planning.planner import (
     WorkflowPlannerMemory,
     WorkflowPlanningOutcome,
@@ -123,6 +124,14 @@ class WorkflowPlanningSession:
 
         cached = self._outcomes_by_state.get(id(state))
         return cached[1] if cached is not None and cached[0] is state else None
+
+    def known_observation(
+        self, state: WorkflowRuntimeState
+    ) -> StructureChemistryObservation | None:
+        """Reuse a live plan's exact snapshot without planning speculative children."""
+
+        cached = self._outcomes_by_state.get(id(state))
+        return cached[2] if cached is not None and cached[0] is state else None
 
     def plan(self, state: WorkflowRuntimeState) -> WorkflowPlanningOutcome:
         """Plan once for this exact immutable structure and history carrier."""
@@ -193,6 +202,7 @@ class WorkflowBranchEvaluation:
 
     requested_goal_report: RequestedGoalReport
     quality_score: WorkflowBranchQualityScore
+    interaction_facts: StructureInteractionFacts | None
 
 
 @dataclass(slots=True)
@@ -206,10 +216,30 @@ class WorkflowBranchEvaluator:
     repair_refinement: RepairRefinementSpec | None = None
     retained_non_polymer_chemistry_evidence: tuple[SelectedRetainedChemistry, ...] = ()
     allow_retained_non_polymer_rdkit_fallback: bool = True
+    planning_session: WorkflowPlanningSession | None = field(
+        default=None, kw_only=True, repr=False
+    )
     _evaluations_by_result_depth: dict[
         tuple[int, int],
         tuple[TransformationResult, WorkflowBranchEvaluation],
     ] = field(default_factory=dict, init=False, repr=False)
+
+    def _observation_for(
+        self, state: WorkflowRuntimeState, result: TransformationResult
+    ) -> StructureChemistryObservation:
+        if (
+            self.planning_session is not None
+            and result.structure is state.result.structure
+        ):
+            known = self.planning_session.known_observation(state)
+            if known is not None:
+                return known
+
+        return StructureChemistryObservation(
+            result.structure,
+            component_library=self.component_library,
+            retained_non_polymer_chemistry_evidence=self.retained_non_polymer_chemistry_evidence,
+        )
 
     def evaluation(self, state: WorkflowRuntimeState) -> WorkflowBranchEvaluation:
         """Return the cached evaluation for one exact result and search depth."""
@@ -220,11 +250,7 @@ class WorkflowBranchEvaluator:
         if cached_entry is not None and cached_entry[0] is state.result:
             return cached_entry[1]
 
-        observation = StructureChemistryObservation(
-            state.result.structure,
-            component_library=self.component_library,
-            retained_non_polymer_chemistry_evidence=self.retained_non_polymer_chemistry_evidence,
-        )
+        observation = self._observation_for(state, state.result)
         requested_goal_report = evaluate_requested_goal_report(
             state.result.structure,
             requested_goals=self.requested_goals.goals,
@@ -291,6 +317,9 @@ class WorkflowBranchEvaluator:
                 repair_refinement=self.repair_refinement,
                 retained_non_polymer_chemistry_evidence=self.retained_non_polymer_chemistry_evidence,
             ),
+            interaction_facts=planning_interaction_facts(
+                self.planning_context, chemistry_observation
+            ),
         )
 
     def branch_outcome(
@@ -320,19 +349,15 @@ class WorkflowBranchEvaluator:
             and not blocked_requested_goal_blockers
         ):
             selection_evaluation = self.evaluation(state)
-            evaluation = WorkflowBranchEvaluation(
-                requested_goal_report=selection_evaluation.requested_goal_report,
+            evaluation = replace(
+                selection_evaluation,
                 quality_score=replace(
                     selection_evaluation.quality_score,
                     search_depth=node_id.value,
                 ),
             )
         else:
-            observation = StructureChemistryObservation(
-                result.structure,
-                component_library=self.component_library,
-                retained_non_polymer_chemistry_evidence=self.retained_non_polymer_chemistry_evidence,
-            )
+            observation = self._observation_for(state, result)
             requested_goal_report = evaluate_requested_goal_report(
                 result.structure,
                 requested_goals=self.requested_goals.goals,
@@ -362,6 +387,7 @@ class WorkflowBranchEvaluator:
             result=result,
             requested_goal_report=goal_report,
             branch_quality_score=evaluation.quality_score,
+            interaction_facts=evaluation.interaction_facts,
             planning_context=self.planning_context,
             component_library=self.component_library,
             status=status,
@@ -460,6 +486,7 @@ def execute_iterative_workflow(
         planning_outcome = planning_session.plan(runtime_state)
         if branch_evaluator is None:
             branch_evaluator = WorkflowBranchEvaluator(
+                planning_session=planning_session,
                 allow_retained_non_polymer_rdkit_fallback=transform_requests.allow_retained_non_polymer_rdkit_fallback,
                 requested_goals=requested_goals,
                 component_library=component_library,

@@ -1,6 +1,7 @@
 """Shared clash-observation helpers for structure state facts."""
 
 from collections.abc import Iterable
+from typing import TYPE_CHECKING
 
 from protrepair.chemistry import ComponentLibrary
 from protrepair.diagnostics.clash_pair_generation import ContactDomain
@@ -9,12 +10,14 @@ from protrepair.diagnostics.clashes import (
     StericClash,
     has_clashes_in_residue_projection,
 )
-from protrepair.state.chemistry_observation import StructureChemistryObservation
-from protrepair.state.domain import ClashState
 from protrepair.state.structure_axes import ClashPresenceState
 from protrepair.state.structure_readiness import StructureChemistryReadinessFacts
 from protrepair.structure.aggregate import ProteinStructure
 from protrepair.structure.labels import ResidueId
+
+if TYPE_CHECKING:
+    from protrepair.state.chemistry_observation import StructureChemistryObservation
+    from protrepair.state.domain import ClashState
 
 _RESIDUE_PROJECTION_CLASH_POLICY = ClashPolicy(
     include_hydrogens=True, include_ligands=True
@@ -22,8 +25,8 @@ _RESIDUE_PROJECTION_CLASH_POLICY = ClashPolicy(
 
 
 def residue_projection_clash_state(
-    observation: StructureChemistryObservation, residue_ids: tuple[ResidueId, ...]
-) -> ClashState:
+    observation: "StructureChemistryObservation", residue_ids: tuple[ResidueId, ...]
+) -> "ClashState":
     """Check the selected residues for clashes, including hydrogens and ligands.
 
     Parameters
@@ -38,6 +41,9 @@ def residue_projection_clash_state(
     ClashState
         Presence or absence of a clash within the projection.
     """
+    # The local state module imports the whole-structure projection at startup.
+    from protrepair.state.domain import ClashState
+
     if has_clashes_in_residue_projection(
         observation.context_structure,
         residue_ids=residue_ids,
@@ -110,19 +116,20 @@ def heavy_heavy_clashes(
 ) -> tuple[StericClash, ...]:
     """Return clashes whose endpoints are both non-hydrogen atoms."""
 
-    return tuple(
-        clash
-        for clash in clashes
-        if not _clash_endpoint_is_hydrogen(
-            structure,
-            residue_id=clash.left_residue_id,
-            atom_name=clash.left_atom_name,
-        )
-        and not _clash_endpoint_is_hydrogen(
-            structure,
-            residue_id=clash.right_residue_id,
-            atom_name=clash.right_atom_name,
-        )
+    return tuple(clash for clash in clashes if is_heavy_heavy_clash(structure, clash))
+
+
+def is_heavy_heavy_clash(structure: ProteinStructure, clash: StericClash) -> bool:
+    """Classify both endpoints by chemical element, including H isotopes."""
+
+    return not _clash_endpoint_is_hydrogen(
+        structure,
+        residue_id=clash.left_residue_id,
+        atom_name=clash.left_atom_name,
+    ) and not _clash_endpoint_is_hydrogen(
+        structure,
+        residue_id=clash.right_residue_id,
+        atom_name=clash.right_atom_name,
     )
 
 
@@ -147,18 +154,24 @@ def polymer_ligand_clashes(
 ) -> tuple[StericClash, ...]:
     """Return polymer-ligand clashes from one raw clash iterable."""
 
-    return tuple(
-        clash
-        for clash in clashes
-        if {clash.left_domain, clash.right_domain}
-        == {ContactDomain.POLYMER, ContactDomain.RETAINED_NON_POLYMER}
-    )
+    return tuple(clash for clash in clashes if is_polymer_ligand_clash(clash))
+
+
+def is_polymer_ligand_clash(clash: StericClash) -> bool:
+    """Select pairs with one polymer and one retained non-polymer endpoint."""
+
+    return {clash.left_domain, clash.right_domain} == {
+        ContactDomain.POLYMER,
+        ContactDomain.RETAINED_NON_POLYMER,
+    }
 
 
 __all__ = [
     "active_chemistry_readiness_facts",
     "clash_state_from_count",
     "heavy_heavy_clashes",
+    "is_heavy_heavy_clash",
+    "is_polymer_ligand_clash",
     "polymer_ligand_clashes",
     "protein_self_clashes",
     "residue_projection_clash_state",

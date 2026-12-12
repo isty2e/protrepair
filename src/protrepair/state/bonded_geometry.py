@@ -6,18 +6,13 @@ from itertools import pairwise
 from math import fsum
 
 from protrepair.chemistry import ComponentLibrary, build_default_restraint_library
-from protrepair.chemistry.restraint.structure import StructureRestraints
 from protrepair.chemistry.restraint.template import (
     AngleRestraintTarget,
     BondRestraintTarget,
 )
 from protrepair.chemistry.standard.components import build_standard_component_library
 from protrepair.chemistry.standard.restraints import build_standard_restraint_library
-from protrepair.diagnostics.geometry import (
-    HeavyGeometryReport,
-    bond_angle_degrees,
-    detect_heavy_geometry,
-)
+from protrepair.diagnostics.geometry import HeavyGeometryReport, assess_heavy_geometry
 from protrepair.scope import ChainSetScope, ResidueSetScope, Scope, WholeStructureScope
 from protrepair.state.structure_axes import BondedGeometryState
 from protrepair.structure.aggregate import ProteinStructure
@@ -125,15 +120,17 @@ class BondedGeometryObservation:
         standard = build_standard_component_library()
         stock_restraints = build_standard_restraint_library()
         library = build_default_restraint_library()
-        references = StructureRestraints(structure, component_library, library)
+        report, coverage = assess_heavy_geometry(
+            structure,
+            component_library=component_library,
+            restraint_library=library,
+            residue_ids=residue_ids,
+        )
         assessed: dict[BondedTerm, BondRestraintTarget | AngleRestraintTarget] = {}
         qualified: set[ResidueId] = set()
-        for residue in structure.constitution.iter_residues():
+        for residue in coverage:
             rid = residue.residue_id
-            if residue_ids is not None and rid not in residue_ids:
-                continue
             stock = standard.get(residue.component_id)
-            template, unresolved = references.bound_targets(rid)
             if (
                 stock is None
                 or component_library.get(residue.component_id) != stock
@@ -142,57 +139,35 @@ class BondedGeometryObservation:
                 or library.component_references.get(
                     library.normalize_component_id(residue.component_id)
                 )
-                or template is None
             ):
                 continue
 
-            expected = (
-                *(
-                    (tuple(sorted((target.atom_name_1, target.atom_name_2))), target)
-                    for target in template.bond_targets
-                ),
-                *(
-                    ((left, center, right), target)
-                    for target in template.angle_targets
-                    for center, left, right in (target.canonical_triplet(),)
-                ),
-            )
-            geometry = structure.residue_geometry(
-                structure.constitution.residue_index(rid)
-            )
-            measured = 0
-            for names, target in expected:
-                if unresolved.intersection(names):
+            qualified_terms = 0
+            for target in residue.measured_targets:
+                names: tuple[str, ...]
+                if isinstance(target, AngleRestraintTarget):
+                    center, left, right = target.canonical_triplet()
+                    names = (left, center, right)
+                else:
+                    names = tuple(sorted((target.atom_name_1, target.atom_name_2)))
+                if residue.unresolved_atoms.intersection(names):
                     continue
                 refs = tuple(AtomRef(rid, name) for name in names)
                 if not _has_realized_heavy_term(structure, refs):
                     continue
-                if (
-                    len(names) == 3
-                    and bond_angle_degrees(
-                        geometry,
-                        atom_name_1=names[0],
-                        center_atom_name=names[1],
-                        atom_name_2=names[2],
-                    )
-                    is None
-                ):
-                    continue
                 assessed[refs] = target
-                measured += 1
-            if not unresolved and expected and measured == len(expected):
+                qualified_terms += 1
+
+            if (
+                not residue.unresolved_atoms
+                and qualified_terms == residue.expected_count > 0
+            ):
                 qualified.add(rid)
 
-        report = detect_heavy_geometry(
-            structure,
-            component_library=component_library,
-            restraint_library=library,
-            residue_ids=residue_ids,
-        )
         residuals: list[tuple[BondedTerm, float]] = []
         for bond in report.bond_length_outliers:
-            names = sorted((bond.atom_name_1, bond.atom_name_2))
-            refs = tuple(AtomRef(bond.residue_id, name) for name in names)
+            left, right = sorted((bond.atom_name_1, bond.atom_name_2))
+            refs = (AtomRef(bond.residue_id, left), AtomRef(bond.residue_id, right))
             if bond.restraint_backed and refs in assessed:
                 residuals.append(
                     (

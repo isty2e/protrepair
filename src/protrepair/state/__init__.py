@@ -37,7 +37,10 @@ from protrepair.state.structure_boundary import (
     TerminalBoundaryObservation,
 )
 from protrepair.state.structure_geometry import StructureIntrinsicGeometryFacts
-from protrepair.state.structure_interactions import StructureInteractionFacts
+from protrepair.state.structure_interactions import (
+    PolymerLigandContactObservation,
+    StructureInteractionFacts,
+)
 from protrepair.state.structure_parser import StructureParserCompatibilityFacts
 from protrepair.state.structure_projection import (
     ProteinStructureObservation,
@@ -97,6 +100,7 @@ __all__ = [
     "OxtPresenceState",
     "ParserCompatibilityProfile",
     "ParserCompatibilityState",
+    "PolymerLigandContactObservation",
     "ProteinStructureObservation",
     "ResidueChemistryReadinessFacts",
     "ResidueCoverageFacts",

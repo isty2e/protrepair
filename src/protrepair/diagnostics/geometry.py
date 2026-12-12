@@ -230,6 +230,32 @@ class SevereIntrinsicGeometryResidue:
     worst_bond_angle_deviation_degrees: float
 
 
+@dataclass(frozen=True, slots=True)
+class ResidueReferenceCoverage:
+    """Dictionary targets actually measured, including those within tolerance.
+
+    Parameters
+    ----------
+    residue_id : ResidueId
+        Polymer occurrence in the assessed structure.
+    component_id : str
+        Component identifier on that occurrence.
+    expected_count : int
+        Number of bound length and angle targets before coordinate filtering.
+    unresolved_atoms : frozenset[str]
+        Atoms whose conditional reference chemistry remains unresolved.
+    measured_targets : tuple of BondRestraintTarget or AngleRestraintTarget
+        Targets with a defined measurement on the current branch. Topology
+        and reference eligibility for repair are separate checks.
+    """
+
+    residue_id: ResidueId
+    component_id: str
+    expected_count: int
+    unresolved_atoms: frozenset[str]
+    measured_targets: tuple[BondRestraintTarget | AngleRestraintTarget, ...]
+
+
 def detect_heavy_geometry(
     structure: ProteinStructure,
     *,
@@ -240,6 +266,51 @@ def detect_heavy_geometry(
 ) -> HeavyGeometryReport:
     """Return heavy-atom geometry outliers for supported template residues."""
 
+    report, _ = assess_heavy_geometry(
+        structure,
+        component_library=component_library,
+        restraint_library=restraint_library,
+        residue_ids=residue_ids,
+        policy=policy,
+    )
+    return report
+
+
+def assess_heavy_geometry(
+    structure: ProteinStructure,
+    *,
+    component_library: ComponentLibrary,
+    restraint_library: RestraintLibrary | None = None,
+    residue_ids: Collection[ResidueId] | None = None,
+    policy: HeavyGeometryPolicy | None = None,
+) -> tuple[HeavyGeometryReport, tuple[ResidueReferenceCoverage, ...]]:
+    """Collect outliers and reference coverage in one pass over the same sites.
+
+    Parameters
+    ----------
+    structure : ProteinStructure
+        Current structure under the active backbone repair binding.
+    component_library : ComponentLibrary
+        Component definitions for bond and fallback angle enumeration.
+    restraint_library : RestraintLibrary or None
+        Dictionary to bind, or the default library when omitted.
+    residue_ids : Collection[ResidueId] or None
+        Polymer residues to inspect, or all if omitted.
+    policy : HeavyGeometryPolicy or None
+        Outlier thresholds, defaulting to the standard diagnostic windows.
+
+    Returns
+    -------
+    tuple[HeavyGeometryReport, tuple[ResidueReferenceCoverage, ...]]
+        All findings, including fallback outliers, and coverage only for
+        residues with bound references.
+
+    Raises
+    ------
+    UnknownElementRadiusError
+        A fallback bond requires a missing covalent radius.
+    """
+
     normalized_policy = HeavyGeometryPolicy() if policy is None else policy
     selected_residue_ids = None if residue_ids is None else frozenset(residue_ids)
     active_restraint_library = (
@@ -249,6 +320,7 @@ def detect_heavy_geometry(
     )
     bond_length_outliers: list[BondLengthOutlier] = []
     bond_angle_outliers: list[BondAngleOutlier] = []
+    coverage: list[ResidueReferenceCoverage] = []
     applicable_restraints = StructureRestraints(
         structure, component_library, active_restraint_library
     )
@@ -263,7 +335,9 @@ def detect_heavy_geometry(
         if template is None:
             continue
 
-        restraint_template = applicable_restraints.for_residue(residue.residue_id)
+        restraint_template, unresolved = applicable_restraints.bound_targets(
+            residue.residue_id
+        )
         residue_geometry = structure.residue_geometry(
             structure.constitution.residue_index(residue.residue_id)
         )
@@ -272,17 +346,34 @@ def detect_heavy_geometry(
             residue = residue.without_atom_sites(unknown)
             residue_geometry = residue_geometry.without_atoms(unknown)
 
-        bond_length_outliers.extend(
-            detect_residue_bond_length_outliers(
+        lengths, bonds = _assess_bond_lengths(
+            residue,
+            residue_geometry=residue_geometry,
+            template=template,
+            restraint_template=restraint_template,
+            policy=normalized_policy,
+        )
+        bond_length_outliers.extend(lengths)
+        if restraint_template is not None:
+            angles, triplets = _assess_restraint_angles(
                 residue,
                 residue_geometry=residue_geometry,
-                template=template,
                 restraint_template=restraint_template,
                 policy=normalized_policy,
             )
-        )
+            bond_angle_outliers.extend(angles)
+            coverage.append(
+                ResidueReferenceCoverage(
+                    residue_id=residue.residue_id,
+                    component_id=residue.component_id,
+                    expected_count=len(restraint_template.bond_targets)
+                    + len(restraint_template.angle_targets),
+                    unresolved_atoms=unresolved,
+                    measured_targets=(*bonds, *triplets),
+                )
+            )
         bond_angle_outliers.extend(
-            detect_residue_bond_angle_outliers(
+            detect_fallback_bond_angle_outliers(
                 residue,
                 residue_geometry=residue_geometry,
                 template=template,
@@ -291,10 +382,11 @@ def detect_heavy_geometry(
             )
         )
 
-    return HeavyGeometryReport(
+    report = HeavyGeometryReport(
         bond_length_outliers=tuple(bond_length_outliers),
         bond_angle_outliers=tuple(bond_angle_outliers),
     )
+    return report, tuple(coverage)
 
 
 def severe_intrinsic_geometry_residues(
@@ -384,22 +476,21 @@ def severe_intrinsic_geometry_residues(
     )
 
 
-def detect_residue_bond_length_outliers(
+def _assess_bond_lengths(
     residue: ResidueSite,
     *,
     residue_geometry: ResidueGeometry,
     template: ResidueTemplate,
     restraint_template: ResidueRestraintTemplate | None,
     policy: HeavyGeometryPolicy,
-) -> tuple[BondLengthOutlier, ...]:
-    """Return bonded heavy-atom length outliers for one residue."""
-
+) -> tuple[list[BondLengthOutlier], list[BondRestraintTarget]]:
     covalent_radius_lookup = _unrestrained_bond_covalent_radius_lookup(
         residue,
         template=template,
         restraint_template=restraint_template,
     )
     outliers: list[BondLengthOutlier] = []
+    measured: list[BondRestraintTarget] = []
     for bond in template.definition.bonds:
         if not residue.has_atom_site(bond.atom_name_1) or not residue.has_atom_site(
             bond.atom_name_2
@@ -425,6 +516,7 @@ def detect_residue_bond_length_outliers(
             )
             tolerance = policy.bond_length_tolerance_angstrom
         else:
+            measured.append(restraint_target)
             expected_distance = restraint_target.target_distance_angstrom
             tolerance = bond_length_tolerance_angstrom(
                 policy=policy,
@@ -447,37 +539,7 @@ def detect_residue_bond_length_outliers(
             )
         )
 
-    return tuple(outliers)
-
-
-def detect_residue_bond_angle_outliers(
-    residue: ResidueSite,
-    *,
-    residue_geometry: ResidueGeometry,
-    template: ResidueTemplate,
-    restraint_template: ResidueRestraintTemplate | None,
-    policy: HeavyGeometryPolicy,
-) -> tuple[BondAngleOutlier, ...]:
-    """Return heavy-atom bond-angle outliers for one residue."""
-
-    restrained = (
-        ()
-        if restraint_template is None
-        else detect_restraint_bond_angle_outliers(
-            residue,
-            residue_geometry=residue_geometry,
-            restraint_template=restraint_template,
-            policy=policy,
-        )
-    )
-    fallback = detect_fallback_bond_angle_outliers(
-        residue,
-        residue_geometry=residue_geometry,
-        template=template,
-        policy=policy,
-        restraint_template=restraint_template,
-    )
-    return (*restrained, *fallback)
+    return outliers, measured
 
 
 def detect_fallback_bond_angle_outliers(
@@ -565,16 +627,15 @@ def detect_fallback_bond_angle_outliers(
     return tuple(outliers)
 
 
-def detect_restraint_bond_angle_outliers(
+def _assess_restraint_angles(
     residue: ResidueSite,
     *,
     residue_geometry: ResidueGeometry,
     restraint_template: ResidueRestraintTemplate,
     policy: HeavyGeometryPolicy,
-) -> tuple[BondAngleOutlier, ...]:
-    """Return angle outliers against explicit residue restraint targets."""
-
+) -> tuple[list[BondAngleOutlier], list[AngleRestraintTarget]]:
     outliers: list[BondAngleOutlier] = []
+    measured: list[AngleRestraintTarget] = []
     for target in restraint_template.angle_targets:
         if not residue.has_atom_site(target.atom_name_1):
             continue
@@ -594,6 +655,7 @@ def detect_restraint_bond_angle_outliers(
         if observed_angle is None:
             continue
 
+        measured.append(target)
         tolerance = bond_angle_tolerance_degrees(
             policy=policy,
             target=target,
@@ -617,7 +679,7 @@ def detect_restraint_bond_angle_outliers(
             )
         )
 
-    return tuple(outliers)
+    return outliers, measured
 
 
 def expected_bond_length_angstrom(

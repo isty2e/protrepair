@@ -1,5 +1,7 @@
 """Structure-conditioned projections derived from workflow planning inputs."""
 
+from protrepair.state.chemistry_observation import StructureChemistryObservation
+from protrepair.state.structure_interactions import StructureInteractionFacts
 from protrepair.structure.aggregate import ProteinStructure
 from protrepair.workflow.contracts.planning import (
     WorkflowLigandContextMode,
@@ -26,3 +28,16 @@ def planning_context_is_holo_for_structure(
         is WorkflowLigandContextMode.CONSIDER_IF_PRESENT
         and bool(structure.constitution.ligands)
     )
+
+
+def planning_interaction_facts(
+    planning_context: WorkflowPlanningContext,
+    observation: StructureChemistryObservation,
+) -> StructureInteractionFacts | None:
+    """Select the snapshot's ligand assessment only for ligand-aware planning."""
+
+    if planning_context_is_holo_for_structure(
+        planning_context, observation.context_structure
+    ):
+        return observation.interaction_facts
+    return None

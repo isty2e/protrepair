@@ -1,7 +1,7 @@
 """Snapshot-bound chemistry observation and projection queries."""
 
 from collections.abc import Collection, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import combinations
 
 from protrepair.chemistry import (
@@ -13,6 +13,7 @@ from protrepair.chemistry.component.topology import (
     template_heavy_bond_definitions_for_present_atoms,
 )
 from protrepair.chemistry.microstate.catalog import PolymerChemicalSite
+from protrepair.chemistry.microstate.context import PolymerChemistryBindings
 from protrepair.chemistry.microstate.polymer import PolymerMicrostateSite
 from protrepair.chemistry.microstate.preparation import (
     AminoAcidPreparation,
@@ -47,6 +48,7 @@ from protrepair.state.structure_axes import (
     HydrogenCoverageState,
     SidechainHeavyAtomCompletenessState,
 )
+from protrepair.state.structure_interactions import StructureInteractionFacts
 from protrepair.state.structure_observation_rules import (
     backbone_heavy_atom_completeness_state,
     component_support_state,
@@ -77,6 +79,24 @@ from protrepair.structure.constitution import ResidueRole, ResidueSite
 from protrepair.structure.labels import AtomRef, ResidueId
 from protrepair.structure.slots import AtomIndex
 from protrepair.structure.topology import BondRelationshipType
+
+
+@dataclass(slots=True, eq=False)
+class _BoundObservations:
+    """Keep contact hits and the chemistry that selects them on one binding."""
+
+    bindings: PolymerChemistryBindings = field(default_factory=PolymerChemistryBindings)
+    expectations: StructureHydrogenExpectationModel | None = None
+    whole: tuple[StructureCoverageFacts, StructureChemistryReadinessFacts] | None = None
+    interactions: StructureInteractionFacts | None = None
+    bonded_geometry: BondedGeometryObservation | None = None
+    bonded_by_scope: dict[tuple[Scope, ...], ScopedBondedGeometryObservation] = field(
+        default_factory=dict
+    )
+    residues: dict[ResidueId, ResidueCompletionStateFacts] = field(default_factory=dict)
+    retained: dict[ResidueId, RetainedNonPolymerChemistryReadinessFact] = field(
+        default_factory=dict
+    )
 
 
 @dataclass(frozen=True, slots=True, init=False, eq=False)
@@ -115,13 +135,8 @@ class StructureChemistryObservation:
     retained_non_polymer_evidence_by_residue_id: Mapping[
         ResidueId, SelectedRetainedChemistry
     ]
-    _hydrogen_expectation_model: StructureHydrogenExpectationModel | None
+    _bound: _BoundObservations
     _polar_contact_chemistry: PolarContactChemistry | None
-    _whole_facts: tuple[StructureCoverageFacts, StructureChemistryReadinessFacts] | None
-    _bonded_geometry: BondedGeometryObservation | None
-    _bonded_geometry_by_scopes: dict[tuple[Scope, ...], ScopedBondedGeometryObservation]
-    _residue_facts: dict[ResidueId, ResidueCompletionStateFacts]
-    _retained_facts: dict[ResidueId, RetainedNonPolymerChemistryReadinessFact]
     _external_covalent_attachment_atom_refs: frozenset[AtomRef] | None
 
     def __init__(
@@ -181,15 +196,17 @@ class StructureChemistryObservation:
             context_structure.topology.covalent_like_endpoint_pairs(),
         )
         object.__setattr__(
-            self, "_hydrogen_expectation_model", hydrogen_expectation_model
+            self, "_bound", _BoundObservations(expectations=hydrogen_expectation_model)
         )
         object.__setattr__(self, "_polar_contact_chemistry", polar_contact_chemistry)
-        object.__setattr__(self, "_whole_facts", None)
-        object.__setattr__(self, "_bonded_geometry", None)
-        object.__setattr__(self, "_bonded_geometry_by_scopes", {})
-        object.__setattr__(self, "_residue_facts", {})
-        object.__setattr__(self, "_retained_facts", {})
         object.__setattr__(self, "_external_covalent_attachment_atom_refs", None)
+
+    def _current(self) -> _BoundObservations:
+        bound = self._bound
+        if not bound.bindings.is_current():
+            bound = _BoundObservations()
+            object.__setattr__(self, "_bound", bound)
+        return bound
 
     def for_structure(
         self, structure: ProteinStructure
@@ -217,34 +234,48 @@ class StructureChemistryObservation:
             component_library=self.component_library,
             retained_non_polymer_chemistry_evidence=self.retained_non_polymer_chemistry_evidence,
             allow_retained_non_polymer_rdkit_fallback=self.allow_retained_non_polymer_rdkit_fallback,
-            hydrogen_expectation_model=self._hydrogen_expectation_model,
+            hydrogen_expectation_model=self._current().expectations,
             polar_contact_chemistry=self._polar_contact_chemistry,
         )
+
+    @property
+    def interaction_facts(self) -> StructureInteractionFacts:
+        """Observe polymer-ligand contacts once while the snapshot and bindings hold."""
+
+        bound = self._current()
+        if bound.interactions is None:
+            _, readiness = self.whole_structure_facts()
+            bound.interactions = StructureInteractionFacts.from_structure(
+                self.context_structure,
+                component_library=self.component_library,
+                chemistry_readiness_facts=readiness,
+            )
+        return bound.interactions
 
     @property
     def bonded_geometry(self) -> BondedGeometryObservation:
         """Observe qualified bonded terms on this exact current structure."""
 
-        observed = self._bonded_geometry
-        if observed is None:
-            observed = BondedGeometryObservation.from_structure(
+        bound = self._current()
+        if bound.bonded_geometry is None:
+            bound.bonded_geometry = BondedGeometryObservation.from_structure(
                 self.context_structure, component_library=self.component_library
             )
-            object.__setattr__(self, "_bonded_geometry", observed)
-        return observed
+        return bound.bonded_geometry
 
     def bonded_geometry_for_scopes(
         self, scopes: tuple[Scope, ...]
     ) -> ScopedBondedGeometryObservation:
         """Project a union of goal targets on this snapshot."""
 
-        observed = self._bonded_geometry_by_scopes.get(scopes)
+        projections = self._current().bonded_by_scope
+        observed = projections.get(scopes)
         if observed is None:
             selection = BondedGeometrySelection.from_scopes(
                 self.context_structure.constitution, scopes
             )
             observed = self.bonded_geometry.for_selection(selection)
-            self._bonded_geometry_by_scopes[scopes] = observed
+            projections[scopes] = observed
         return observed
 
     @property
@@ -317,16 +348,15 @@ class StructureChemistryObservation:
     @property
     def hydrogen_expectation_model(self) -> StructureHydrogenExpectationModel:
         """Return expectations, deriving them on the first chemistry query."""
-        model = self._hydrogen_expectation_model
-        if model is None:
-            model = StructureHydrogenExpectationModel(
+        bound = self._current()
+        if bound.expectations is None:
+            bound.expectations = StructureHydrogenExpectationModel(
                 self.context_structure,
                 component_library=self.component_library,
                 retained_non_polymer_chemistry_evidence=self.retained_non_polymer_chemistry_evidence,
                 allow_retained_non_polymer_rdkit_fallback=self.allow_retained_non_polymer_rdkit_fallback,
             )
-            object.__setattr__(self, "_hydrogen_expectation_model", model)
-        return model
+        return bound.expectations
 
     def _residue(self, residue_id: ResidueId) -> ResidueSite:
         residue = self.context_structure.constitution.residue_or_ligand(residue_id)
@@ -367,9 +397,9 @@ class StructureChemistryObservation:
         tuple[StructureCoverageFacts, StructureChemistryReadinessFacts]
             Whole-context observations, reused within this owner.
         """
-        facts = self._whole_facts
-        if facts is None:
-            facts = self._projection_facts(
+        bound = self._current()
+        if bound.whole is None:
+            bound.whole = self._projection_facts(
                 residues=tuple(
                     self.context_structure.constitution.iter_residues(
                         include_ligands=False
@@ -380,8 +410,7 @@ class StructureChemistryObservation:
                     self.context_structure
                 ),
             )
-            object.__setattr__(self, "_whole_facts", facts)
-        return facts
+        return bound.whole
 
     def projected_facts(
         self, residue_ids: tuple[ResidueId, ...]
@@ -430,10 +459,11 @@ class StructureChemistryObservation:
     def _retained_readiness(
         self, residue: ResidueSite
     ) -> RetainedNonPolymerChemistryReadinessFact:
-        cached = self._retained_facts.get(residue.residue_id)
+        retained = self._current().retained
+        cached = retained.get(residue.residue_id)
         if cached is None:
             cached = self._derive_retained_non_polymer_chemistry_readiness_fact(residue)
-            self._retained_facts[residue.residue_id] = cached
+            retained[residue.residue_id] = cached
         return cached
 
     def _has_external_covalent_attachment(
@@ -892,7 +922,8 @@ class StructureChemistryObservation:
         KeyError
             The residue is not present in the context.
         """
-        cached = self._residue_facts.get(residue_id)
+        residues = self._current().residues
+        cached = residues.get(residue_id)
         if cached is not None:
             return cached
         residue = self._residue(residue_id)
@@ -905,7 +936,7 @@ class StructureChemistryObservation:
             coverage_facts=coverage_facts,
             chemistry_readiness_facts=chemistry_readiness_facts,
         )
-        self._residue_facts[residue_id] = facts
+        residues[residue_id] = facts
         return facts
 
     def residue_facts(

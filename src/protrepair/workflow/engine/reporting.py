@@ -2,11 +2,13 @@
 
 from protrepair.chemistry import ComponentLibrary, build_default_component_library
 from protrepair.chemistry.microstate.bound_protonation import (
-    BoundSiteProtonations,
     active_site_protonations,
     site_protonation_run,
 )
-from protrepair.chemistry.microstate.context import PolymerMicrostateContext
+from protrepair.chemistry.microstate.context import (
+    PolymerChemistryBindings,
+    PolymerMicrostateContext,
+)
 from protrepair.chemistry.microstate.requested_sites import RequestedSiteAssessment
 from protrepair.chemistry.retained_non_polymer.evidence import (
     SelectedRetainedChemistry,
@@ -42,16 +44,8 @@ from protrepair.state import (
 from protrepair.state.chemistry_observation import StructureChemistryObservation
 from protrepair.state.structure_topology import StructureDisulfideHydrogenFacts
 from protrepair.structure.aggregate import ProteinStructure
-from protrepair.structure.backbone_availability import (
-    BackboneAvailability,
-    active_backbone_availability,
-    backbone_repair_run,
-)
-from protrepair.structure.bound_peptide_ports import (
-    BoundPeptidePorts,
-    active_peptide_ports,
-    peptide_port_run,
-)
+from protrepair.structure.backbone_availability import backbone_repair_run
+from protrepair.structure.bound_peptide_ports import peptide_port_run
 from protrepair.structure.snapshot import ProteinStructureSnapshot
 from protrepair.transformer.continuous.execution import ContinuousRelaxationExecution
 from protrepair.transformer.refinement.spec import RepairRefinementSpec
@@ -83,6 +77,7 @@ from protrepair.workflow.planning.assessment.goal_support import (
 )
 from protrepair.workflow.planning.context_projection import (
     planning_context_is_holo_for_structure,
+    planning_interaction_facts,
 )
 from protrepair.workflow.planning.intrinsic_geometry import (
     derive_structure_intrinsic_geometry_facts,
@@ -93,23 +88,21 @@ class _DeferredWorkflowPhaseReport(WorkflowPhaseReport):  # pyrefly: ignore[bad-
     """Engine-owned lazy phase report that keeps contracts free of evaluators."""
 
     __slots__ = (
-        "_backbone_availability",
+        "_bindings",
         "_blockers",
         "_cached_outcomes",
         "_component_library",
-        "_peptide_ports",
+        "_interaction_facts",
         "_planning_context",
-        "_site_binding",
         "_structure",
     )
 
+    _bindings: PolymerChemistryBindings
     _blockers: tuple[WorkflowBlocker, ...]
     _cached_outcomes: tuple[WorkflowPhaseOutcome, ...] | None
     _component_library: ComponentLibrary | None
-    _peptide_ports: BoundPeptidePorts | None
-    _backbone_availability: BackboneAvailability | None
+    _interaction_facts: StructureInteractionFacts | None
     _planning_context: WorkflowPlanningContext
-    _site_binding: BoundSiteProtonations | None
     _structure: ProteinStructure
 
     def __init__(
@@ -119,16 +112,14 @@ class _DeferredWorkflowPhaseReport(WorkflowPhaseReport):  # pyrefly: ignore[bad-
         planning_context: WorkflowPlanningContext,
         component_library: ComponentLibrary | None,
         blockers: tuple[WorkflowBlocker, ...],
+        interaction_facts: StructureInteractionFacts | None,
     ) -> None:
         object.__setattr__(self, "_outcomes", ())
         object.__setattr__(self, "_structure", structure)
         object.__setattr__(self, "_planning_context", planning_context)
-        object.__setattr__(self, "_site_binding", active_site_protonations())
-        object.__setattr__(self, "_peptide_ports", active_peptide_ports())
-        object.__setattr__(
-            self, "_backbone_availability", active_backbone_availability()
-        )
+        object.__setattr__(self, "_bindings", PolymerChemistryBindings())
         object.__setattr__(self, "_component_library", component_library)
+        object.__setattr__(self, "_interaction_facts", interaction_facts)
         object.__setattr__(self, "_blockers", tuple(blockers))
         object.__setattr__(self, "_cached_outcomes", None)
 
@@ -141,15 +132,16 @@ class _DeferredWorkflowPhaseReport(WorkflowPhaseReport):  # pyrefly: ignore[bad-
             return cached_outcomes
 
         with (
-            site_protonation_run(self._site_binding),
-            peptide_port_run(self._peptide_ports),
-            backbone_repair_run(self._backbone_availability),
+            site_protonation_run(self._bindings.protonations),
+            peptide_port_run(self._bindings.ports),
+            backbone_repair_run(self._bindings.backbone),
         ):
             resolved_outcomes = evaluate_workflow_phase_outcomes(
                 self._structure,
                 planning_context=self._planning_context,
                 component_library=self._component_library,
                 blockers=self._blockers,
+                interaction_facts=self._interaction_facts,
             )
         object.__setattr__(self, "_cached_outcomes", resolved_outcomes)
         return resolved_outcomes
@@ -161,6 +153,7 @@ def deferred_workflow_phase_report(
     planning_context: WorkflowPlanningContext,
     component_library: ComponentLibrary | None,
     blockers: tuple[WorkflowBlocker, ...],
+    interaction_facts: StructureInteractionFacts | None = None,
 ) -> WorkflowPhaseReport:
     """Create a lazily evaluated phase report from engine-owned context."""
 
@@ -169,6 +162,7 @@ def deferred_workflow_phase_report(
         planning_context=planning_context,
         component_library=component_library,
         blockers=blockers,
+        interaction_facts=interaction_facts,
     )
 
 
@@ -197,6 +191,7 @@ def evaluate_workflow_phase_outcomes(
     planning_context: WorkflowPlanningContext,
     component_library: ComponentLibrary | None,
     blockers: tuple[WorkflowBlocker, ...],
+    interaction_facts: StructureInteractionFacts | None = None,
 ) -> tuple[WorkflowPhaseOutcome, ...]:
     """Evaluate phase outcomes from narrow fact owners and blocker families."""
 
@@ -214,15 +209,13 @@ def evaluate_workflow_phase_outcomes(
         structure,
         component_library=component_library,
     )
-    interaction_facts = (
-        StructureInteractionFacts.from_structure(
-            structure,
-            component_library=component_library,
-            chemistry_readiness_facts=chemistry_readiness_facts,
-        )
-        if planning_context_is_holo_for_structure(planning_context, structure)
-        else None
-    )
+    if interaction_facts is None:
+        interaction_facts = planning_interaction_facts(planning_context, observation)
+    elif (
+        interaction_facts.carrier is not structure
+        or not planning_context_is_holo_for_structure(planning_context, structure)
+    ):
+        raise ValueError("interaction facts do not apply to this branch")
     return (
         _coverage_phase_outcome(
             coverage_facts=coverage_facts,
@@ -468,6 +461,7 @@ def evaluate_workflow_branch_outcome(
     result: TransformationResult,
     requested_goal_report: RequestedGoalReport,
     branch_quality_score: WorkflowBranchQualityScore,
+    interaction_facts: StructureInteractionFacts | None,
     planning_context: WorkflowPlanningContext,
     component_library: ComponentLibrary,
     blockers: tuple[WorkflowBlocker, ...] = (),
@@ -484,8 +478,12 @@ def evaluate_workflow_branch_outcome(
             planning_context=planning_context,
             component_library=component_library,
             blockers=blockers,
+            interaction_facts=interaction_facts,
         ),
         branch_quality_score=branch_quality_score,
+        ligand_contacts=(
+            interaction_facts.ligand_contacts if interaction_facts is not None else None
+        ),
         error_count=branch_quality_score.error_count,
         warning_count=branch_quality_score.warning_count,
         issue_count=branch_quality_score.issue_count,
@@ -570,16 +568,7 @@ def evaluate_workflow_branch_quality_score(
         result.structure,
         component_library=active_component_library,
     )
-    interaction_facts = None
-    if planning_context_is_holo_for_structure(
-        planning_context,
-        result.structure,
-    ):
-        interaction_facts = StructureInteractionFacts.from_structure(
-            result.structure,
-            component_library=active_component_library,
-            chemistry_readiness_facts=chemistry_readiness_facts,
-        )
+    interaction_facts = planning_interaction_facts(planning_context, observation)
     bonded_geometry_scopes = tuple(
         outcome.requested_goal.scope
         for outcome in requested_goal_report.outcomes

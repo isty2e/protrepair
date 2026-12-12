@@ -15,10 +15,12 @@ from protrepair.io import read_structure_string, write_structure_string
 from protrepair.scope import AtomSetScope, ResidueSetScope, WholeStructureScope
 from protrepair.state import (
     BackboneHeavyAtomCompletenessState,
+    BondedGeometryState,
     ClashState,
     HydrogenCoverageState,
     SidechainHeavyAtomCompletenessState,
 )
+from protrepair.state.bonded_geometry import BondedGeometryObservation
 from protrepair.structure import AtomRef, FileFormat, ResidueId
 from protrepair.structure.aggregate import ProteinStructure
 from protrepair.structure.backbone_availability import (
@@ -82,24 +84,15 @@ def _ref(number: int, atom: str) -> AtomRef:
 
 
 # Lys6 C/O before an all-zero Thr7; Gly10 CA/N after an all-zero Thr9.
+_CARBONYL = _Case(
+    _ref(6, "C"), _ref(6, "O"), 7, _ref(6, "CA"), frozenset({"NZ"}), _ref(12, "HG1")
+)
+_GLYCINE = _Case(
+    _ref(10, "CA"), _ref(10, "N"), 9, _ref(10, "C"), frozenset(), _ref(7, "HG1")
+)
 _CASES = (
-    pytest.param(
-        _Case(
-            _ref(6, "C"),
-            _ref(6, "O"),
-            7,
-            _ref(6, "CA"),
-            frozenset({"NZ"}),
-            _ref(12, "HG1"),
-        ),
-        id="carbonyl",
-    ),
-    pytest.param(
-        _Case(
-            _ref(10, "CA"), _ref(10, "N"), 9, _ref(10, "C"), frozenset(), _ref(7, "HG1")
-        ),
-        id="glycine",
-    ),
+    pytest.param(_CARBONYL, id="carbonyl"),
+    pytest.param(_GLYCINE, id="glycine"),
 )
 
 
@@ -367,6 +360,72 @@ def test_scoped_goal_does_not_abort_a_partial_repair(case):
     assert whole.observed_state is BackboneHeavyAtomCompletenessState.INCOMPLETE
     assert _rebuilt(result) == {rid: {case.selected.atom_name}}
     assert _refused(result) == {rid: {(case.unknown.atom_name,)}}
+
+
+@pytest.mark.parametrize(
+    ("case", "distort_sidechain"),
+    [
+        pytest.param(_CARBONYL, False, id="carbonyl"),
+        pytest.param(_GLYCINE, False, id="glycine"),
+        pytest.param(_CARBONYL, True, id="visible-lysine-outlier"),
+    ],
+)
+def test_bonded_goal_uses_only_measured_terms_on_a_partial_backbone(
+    case: _Case, distort_sidechain: bool
+) -> None:
+    rid = case.selected.residue_id
+    scope = ResidueSetScope((rid,))
+    goal = requested_process_goal(
+        scope=scope, value=BondedGeometryState.WITHIN_TOLERANCE
+    )
+    source = _source(case)
+    if distort_sidechain:
+        nz = _ref(6, "NZ")
+        p = _geometry(source, nz).position
+        source = _moved_to(source, nz, Vec3(p.x + 0.85, p.y, p.z))
+
+    staged, binding = _staged(source)
+    with backbone_repair_run(binding):
+        geometry = BondedGeometryObservation.from_structure(
+            staged, component_library=_LIBRARY
+        )
+    assert any(case.selected in term for term, _ in geometry.assessed_references)
+    assert all(case.unknown not in term for term, _ in geometry.assessed_references)
+
+    coincident = _moved_to(
+        source, case.unknown, _geometry(staged, case.selected).position
+    )
+    expected_state = BondedGeometryState.OUTLIERS if distort_sidechain else None
+    preferences = []
+    for carrier in (source, coincident):
+        result = process_structure(
+            carrier, requested_goals=(goal,), transform_requests=_REQUEST
+        )
+        assert _rebuilt(result) == {rid: {case.selected.atom_name}}
+        assert _refused(result) == {rid: {(case.unknown.atom_name,)}}
+        assert result.requested_goal_report is not None
+        outcome = result.requested_goal_report.outcome_for(goal)
+        assert outcome is not None and outcome.status is RequestedGoalStatus.UNMET
+        assert outcome.observed_state is expected_state
+        assert outcome.blocking_scopes == (scope,)
+        assert outcome.details and "0 bonded-geometry attempt(s)" in outcome.details
+
+        assert result.branch_report is not None
+        score = result.branch_report.preferred_outcome().branch_quality_score
+        preference = score.bonded_geometry_preference
+        assert preference is not None and preference[0] == 1
+        assert (preference[1] > 0) is distort_sidechain
+        preferences.append(preference)
+        assert (
+            any(
+                issue.kind is ValidationIssueKind.INVALID_GEOMETRY
+                and issue.scope.residue_ids == (rid,)
+                for issue in result.issues
+            )
+            is distort_sidechain
+        )
+
+    assert preferences[0] == preferences[1]
 
 
 @pytest.mark.parametrize("case", _CASES)

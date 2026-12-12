@@ -69,7 +69,7 @@ from protrepair.workflow.planning.assessment.goal_support import (
     unsupported_requested_goals,
 )
 from protrepair.workflow.planning.context_projection import (
-    planning_context_is_holo_for_structure,
+    planning_interaction_facts,
 )
 from protrepair.workflow.planning.intrinsic_geometry import (
     derive_structure_intrinsic_geometry_facts,
@@ -687,15 +687,9 @@ def plan_workflow_actions(
             component_library=active_component_library,
             chemistry_readiness_facts=chemistry_readiness_facts,
         )
-        if planning_context_is_holo_for_structure(
-            active_planning_context,
-            structure,
-        ):
-            interaction_facts = StructureInteractionFacts.from_structure(
-                structure,
-                component_library=active_component_library,
-                chemistry_readiness_facts=chemistry_readiness_facts,
-            )
+        interaction_facts = planning_interaction_facts(
+            active_planning_context, chemistry_observation
+        )
 
     if (
         chemistry_readiness_facts.hydrogen_coverage_state
