@@ -396,6 +396,9 @@ def test_shorten_a_long_bond_and_recover_its_assigned_parent_in_the_parser():
     assert before.neighbors == ()
     result = process_structure(source, hydrogen_lengths=nuclear_repair())
     assert repair_row(result).status is HydrogenLengthRepairStatus.REPAIRED
+    assert result.validation_report is not None
+    assert result.validation_report.structure is result.structure
+    assert result.with_structure(source).validation_report is None
     (after,) = probe_rdkit_no_conect_parser_readability(
         result.structure, assigned_hydrogen_parents={HG: THIOL}
     ).projected_hydrogen_attachments

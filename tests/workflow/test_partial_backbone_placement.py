@@ -10,7 +10,13 @@ import pytest
 from protrepair import process_structure
 from protrepair.chemistry import build_default_component_library
 from protrepair.diagnostics import detect_sidechain_stereochemistry
-from protrepair.diagnostics.kinds import RepairEventKind, ValidationIssueKind
+from protrepair.diagnostics.events import ValidationIssue
+from protrepair.diagnostics.kinds import (
+    IssueSeverity,
+    RepairEventKind,
+    ValidationIssueKind,
+)
+from protrepair.diagnostics.stereochemistry import sidechain_warnings
 from protrepair.errors import RefinementError
 from protrepair.geometry import Vec3
 from protrepair.io import read_structure_string, write_structure_string
@@ -59,6 +65,7 @@ from protrepair.transformer.local import LocalScopeSpec
 from protrepair.transformer.packing import PackingSpec
 from protrepair.transformer.packing.faspr import backend as faspr_backend
 from protrepair.transformer.refinement.spec import RepairRefinementSpec
+from protrepair.transformer.result import TransformationResult
 from protrepair.workflow.actions import stereochemistry as stereo_action
 from protrepair.workflow.contracts import (
     RequestedGoalStatus,
@@ -214,6 +221,15 @@ def _refused(result) -> dict[ResidueId, set[tuple[str, ...]]]:
     return refused
 
 
+def _stereo_warnings(result: TransformationResult) -> tuple[ValidationIssue, ...]:
+    return tuple(
+        issue
+        for issue in result.issues
+        if issue.kind is ValidationIssueKind.INVALID_STEREOCHEMISTRY
+        and issue.is_warning()
+    )
+
+
 def _with_atom(
     structure: ProteinStructure, ref: AtomRef, geometry: AtomGeometry
 ) -> ProteinStructure:
@@ -345,6 +361,27 @@ def test_sidechain_measurement_uses_its_own_atoms_on_a_refused_backbone(
         assert direct.issues == report.to_issues()
 
     result = process_structure(source, transform_requests=_REQUEST)
+    validation = result.validation_report
+    assert validation is not None
+    assert validation.sidechain_stereochemistry == report
+    assert _stereo_warnings(result) == report.to_issues()
+    assert validation.unavailable_atoms == {
+        _ref(3, name) for name in set(masked) - {"CA"}
+    }
+    alpha = validation.alpha_carbon_chirality
+    if "C" in masked or "N" in masked:
+        assert alpha.unassessed_centers == (_ref(3, "CA"),)
+    else:
+        assert alpha.consistent_centers == (_ref(3, "CA"),)
+    assert not alpha.violations
+    (coverage,) = validation.reference_coverage
+    assert coverage.residue_id == ile
+    missing = coverage.unmeasured_terms
+    assert coverage.measured_targets and missing
+    assert len(coverage.measured_targets) + len(missing) == coverage.expected_count
+    assert all(set(term).intersection(set(masked) - {"CA"}) for term in missing)
+    if "C" in masked:
+        assert ("CA", "C", "O") in missing
     assert result.branch_report is not None
     outcome = result.branch_report.preferred_outcome()
     assert outcome.branch_quality_score.stereochemistry_violation_count == 0
@@ -378,6 +415,11 @@ def test_unusable_alpha_carbon_leaves_sidechain_orientation_unknown():
         )
 
     result = process_structure(source, transform_requests=_REQUEST)
+    validation = result.validation_report
+    assert validation is not None
+    assert validation.sidechain_stereochemistry == report
+    assert validation.alpha_carbon_chirality.unassessed_centers == (_ref(3, "CA"),)
+    assert not _stereo_warnings(result)
     assert result.branch_report is not None
     outcome = result.branch_report.preferred_outcome()
     assert outcome.branch_quality_score.stereochemistry_violation_count == 0
@@ -403,6 +445,7 @@ def test_blocked_inversion_does_not_join_or_suppress_an_independent_correction()
 
     before = process_structure(source, transform_requests=_REQUEST)
     assert before.branch_report is not None
+    assert [issue.residue_id for issue in _stereo_warnings(before)] == [ile, thr]
     assert (
         before.branch_report.preferred_outcome().branch_quality_score.stereochemistry_violation_count
         == 1
@@ -428,9 +471,18 @@ def test_blocked_inversion_does_not_join_or_suppress_an_independent_correction()
         for event in result.repairs
     )
     assert not any(event.residue_id == ile for event in result.repairs)
+    validation = result.validation_report
+    assert validation is not None
+    stereo = validation.sidechain_stereochemistry
+    assert [v.residue_id for v in stereo.violations] == [ile]
+    assert stereo.consistent_centers == (AtomRef(thr, "CB"),)
+    assert [issue.residue_id for issue in _stereo_warnings(result)] == [ile]
     assert result.branch_report is not None
     outcome = result.branch_report.preferred_outcome()
     assert outcome.branch_quality_score.stereochemistry_violation_count == 0
+    # Only the backbone refusal contributes to issue burden in either branch.
+    for branch in (before.branch_report.preferred_outcome(), outcome):
+        assert (branch.warning_count, branch.issue_count) == (1, 1)
     phase = outcome.phase_report.outcome_for(
         WorkflowPlanningPhase.INTRINSIC_GEOMETRY_CORRECTION
     )
@@ -478,6 +530,91 @@ def _thr_refinement(thr: ResidueId) -> WorkflowTransformRequests:
     )
 
 
+def test_repeated_attempt_warnings_do_not_select_or_describe_the_final_pose():
+    source = _masked_ile(("O",), inverted=True, with_thr=True)
+    requests = _thr_refinement(ResidueId("B", 7))
+    baseline = process_structure(source, transform_requests=requests)
+    history = detect_sidechain_stereochemistry(source, component_library=_LIBRARY)
+    assert len(history.violations) == 2
+
+    def replay_warnings(*args, **kwargs):
+        corrected = correct_sidechain_stereochemistry(*args, **kwargs)
+        return corrected.with_appended_issues(history.to_issues() * 2)
+
+    with patch.object(
+        stereo_action, "correct_sidechain_stereochemistry", side_effect=replay_warnings
+    ) as correction:
+        repeated = process_structure(source, transform_requests=requests)
+    assert correction.called
+    assert repeated.structure == baseline.structure
+    assert repeated.issues == baseline.issues
+    assert baseline.branch_report is not None and repeated.branch_report is not None
+    assert (
+        repeated.branch_report.preferred_node_id
+        == baseline.branch_report.preferred_node_id
+    )
+    assert {
+        branch.node_id: branch.branch_quality_score
+        for branch in repeated.branch_report.outcomes
+    } == {
+        branch.node_id: branch.branch_quality_score
+        for branch in baseline.branch_report.outcomes
+    }
+
+
+def test_replayed_diagnostic_keeps_the_refusal_and_an_independent_error():
+    source = _stereo_pocket(_CG2_CONTACT)
+    thr = ResidueId("B", 7)
+    report = detect_sidechain_stereochemistry(
+        source, component_library=_LIBRARY, residue_ids=(thr,)
+    )
+    (plain,) = report.to_issues()
+    error = replace(plain, severity=IssueSeverity.ERROR, message="independent error")
+
+    def replay(*args, **kwargs):
+        corrected = correct_sidechain_stereochemistry(*args, **kwargs)
+        return corrected.with_appended_issues((plain, error))
+
+    with patch.object(
+        stereo_action, "correct_sidechain_stereochemistry", side_effect=replay
+    ):
+        result = process_structure(source, transform_requests=_thr_refinement(thr))
+
+    (warning,) = _stereo_warnings(result)
+    assert _ref(3, "CA").display_token() in warning.message
+    assert warning == replace(plain, message=warning.message)
+    assert result.issues.count(error) == 1
+    assert result.branch_report is not None
+    outcome = result.branch_report.preferred_outcome()
+    assert (outcome.error_count, outcome.warning_count, outcome.issue_count) == (
+        1,
+        0,
+        1,
+    )
+
+
+def test_a_changed_inversion_does_not_inherit_the_previous_refusal():
+    carrier, binding = _staged(_stereo_pocket(_CG2_CONTACT))
+    ref = AtomRef(ResidueId("B", 7), "CG2")
+    with backbone_repair_run(binding):
+        rejected = correct_sidechain_stereochemistry(carrier)
+        (refusal,) = _stereo_warnings(rejected)
+        assert _ref(3, "CA").display_token() in refusal.message
+        before = detect_sidechain_stereochemistry(carrier, component_library=_LIBRARY)
+        point = _geometry(carrier, ref).position
+        moved = _moved_to(carrier, ref, point.with_offset(0.01, 0.0, 0.0))
+        after = detect_sidechain_stereochemistry(moved, component_library=_LIBRARY)
+
+    (original,) = before.violations
+    (current,) = after.violations
+    assert original.observed_signed_volume != current.observed_signed_volume
+    assert before.to_issues()[0].message == after.to_issues()[0].message
+    assert (
+        sidechain_warnings(after.violations, history=rejected.issues)
+        == after.to_issues()
+    )
+
+
 @pytest.mark.parametrize("contact", (True, False))
 def test_stereo_refinement_keeps_the_other_chain_backbone_usable(contact):
     source = _stereo_pocket(_CG2_CONTACT if contact else (0.0, 0.0, 0.0))
@@ -487,15 +624,26 @@ def test_stereo_refinement_keeps_the_other_chain_backbone_usable(contact):
 
     assert _rebuilt(result) == {ResidueId("A", 3): {"CA"}}
     assert not _refused(result)
+    assert result.branch_report is not None
+    outcome = result.branch_report.preferred_outcome()
+    assert outcome.branch_quality_score.stereochemistry_violation_count == int(contact)
+    assert (outcome.warning_count, outcome.issue_count) == (0, 0)
+    warnings = _stereo_warnings(result)
     events = {event.kind for event in result.repairs if event.residue_id == thr}
     if contact:
         assert RepairEventKind.STEREOCHEMISTRY_CORRECTED not in events
-        assert any(
-            issue.kind is ValidationIssueKind.INVALID_STEREOCHEMISTRY
-            and issue.residue_id == thr
-            for issue in result.issues
+        (warning,) = warnings
+        assert warning == ValidationIssue.for_residue(
+            kind=ValidationIssueKind.INVALID_STEREOCHEMISTRY,
+            severity=IssueSeverity.WARNING,
+            message=warning.message,
+            residue_id=thr,
+            component_id="THR",
+            atom_names=("CB",),
         )
+        assert _ref(3, "CA").display_token() in warning.message
     else:
+        assert not warnings
         assert RepairEventKind.STEREOCHEMISTRY_CORRECTED in events
         assert any(
             event.kind is RepairEventKind.LOCAL_REFINEMENT_APPLIED

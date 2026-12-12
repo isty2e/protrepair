@@ -18,8 +18,8 @@ from protrepair.chemistry import ComponentLibrary
 from protrepair.chemistry.standard.components import build_standard_component_library
 from protrepair.diagnostics import (
     RepairEventKind,
-    SidechainStereochemistryViolation,
     StereochemistryReport,
+    TetrahedralViolation,
     detect_sidechain_stereochemistry,
 )
 from protrepair.diagnostics.events import ValidationIssue
@@ -528,8 +528,8 @@ def stereochemistry_report(result: TransformationResult):
 
 def _stereochemistry_violation(
     residue_id: ResidueId,
-) -> SidechainStereochemistryViolation:
-    return SidechainStereochemistryViolation(
+) -> TetrahedralViolation:
+    return TetrahedralViolation(
         residue_id=residue_id,
         component_id="THR",
         center_atom_name="CB",

@@ -83,6 +83,63 @@ not prevent measuring CB in isoleucine. An inversion there still gives
 workflow excludes it from automatic side-chain correction and from the
 binary stereochemistry penalty.
 
+After branch selection, `result.issues` includes one `INVALID_STEREOCHEMISTRY`
+warning per measured side-chain violation on the returned structure, even
+if no correction was attempted. A missing measurement or a violation that
+was corrected produces no such warning. These warnings do not contribute
+to the branch's warning or issue counts. Alpha-carbon chirality is reported
+separately in `validation_report`.
+
+## Final Geometry Checks
+
+`process_structure()` returns a `validation_report` for the whole polymer,
+even when no goals were requested. It describes the coordinates in
+`result.structure` after the last edit. Check it even when `result.issues`
+is empty. Reflecting an isolated leucine, for example, reverses its alpha
+chirality while preserving every bond length and angle.
+
+```python
+from protrepair import process_structure
+
+result = process_structure("input.pdb")
+report = result.validation_report
+assert report is not None
+for finding in report.sidechain_stereochemistry.violations:
+    print(finding.residue_id, finding.center_atom_name, finding.observed_signed_volume)
+for row in report.reference_coverage:
+    if missing := row.unmeasured_terms:
+        print(row.residue_id, "unmeasured:", missing)
+```
+
+- `heavy_geometry.bond_length_outliers` and `heavy_geometry.bond_angle_outliers`
+  list individual intra-residue heavy-atom findings. `restraint_backed`
+  distinguishes dictionary targets from broader fallback checks. The
+  corresponding warnings in `result.issues` group findings by residue.
+- `reference_coverage` records each residue's bound dictionary targets.
+  Compare `len(row.measured_targets)` with `row.expected_count`. In
+  `unmeasured_terms`, pairs name bonds and triples put the angle vertex in
+  the middle. `row.unresolved_atoms` identifies uncertainty about which
+  chemical reference applies. `report.residues_without_references` lists
+  polymer residues with no bound dictionary. This list includes
+  `report.heavy_geometry.residues_without_templates`, which the length and
+  angle checks skip entirely. For residues with a template but no dictionary,
+  the checks use fallback limits on available bonds and angles. The bonded
+  geometry goal additionally checks reference eligibility and the actual bonds.
+- `sidechain_stereochemistry` checks template-defined centers.
+  `alpha_carbon_chirality` checks standard L residues using N, C and CB
+  in that order. Glycine has no applicable alpha center. Each check lists
+  `violations`, `consistent_centers` and `unassessed_centers` separately.
+
+Missing or unusable coordinates can leave gaps even when there are no
+outliers. `report.unavailable_atoms` identifies coordinates excluded by
+backbone repair. These checks do not cover clashes or inter-residue bonds.
+Passing a different structure to `result.with_structure(other)` clears the
+report.
+
+Import `StructureValidationReport`, `ResidueReferenceCoverage` (one row of
+`reference_coverage`) and `TetrahedralCenterReport` (the result of either
+chirality check) from `protrepair.workflow.contracts`.
+
 ## Existing Hydrogen Lengths
 
 `process_structure()` reports the X-H lengths of existing H, D, and T in
@@ -397,6 +454,7 @@ Such requests report `UNSUPPORTED`; use a whole-structure H goal instead.
 | `structure` | Preferred final canonical structure |
 | `repairs` | Ordered repair events applied to the selected result |
 | `issues` | Structured warnings and errors |
+| `validation_report` | [Final polymer geometry checks](#final-geometry-checks), including measurement gaps |
 | `analyses` | Optional `AnalysisBundle` |
 | `requested_goal_report` | Per-goal outcomes; `process_structure()` returns an empty report when no goals were requested |
 | `external_span_reconstruction_report` | Per-donor request outcomes, or `None` when no spans were requested |

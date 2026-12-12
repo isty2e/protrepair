@@ -24,6 +24,7 @@ from protrepair.diagnostics.parser_readability import (
 from protrepair.diagnostics.parser_topology import (
     ambiguous_disulfide_parser_witness_blockers,
 )
+from protrepair.diagnostics.stereochemistry import without_stereochemistry_warnings
 from protrepair.scope import ChainSetScope, ResidueSetScope, Scope, WholeStructureScope
 from protrepair.scope.observed_atom_scope_lowering import OBSERVED_ATOM_SCOPE_LOWERING
 from protrepair.state import (
@@ -601,6 +602,10 @@ def evaluate_workflow_branch_quality_score(
         preparation=observation.hydrogen_expectation_model.polymer_preparation,
         chemistry_observation=observation,
     )
+    # The stereo axis already assesses the pose. A failed correction must
+    # not penalize it again just because an attempt emitted a warning.
+    issues = without_stereochemistry_warnings(issues)
+
     binding = active_site_protonations()
     realized_sites = None
     if binding is not None:

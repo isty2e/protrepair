@@ -1,8 +1,8 @@
 """Heavy-atom geometry diagnostics over canonical structures."""
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Collection
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import combinations
 from math import acos, degrees, sqrt
 
@@ -117,10 +117,22 @@ class BondAngleOutlier:
 
 @dataclass(frozen=True, slots=True)
 class HeavyGeometryReport:
-    """Structured heavy-atom geometry findings for one canonical structure."""
+    """Intra-residue heavy-atom outliers and gaps in template coverage.
+
+    Parameters
+    ----------
+    bond_length_outliers : tuple[BondLengthOutlier, ...]
+        Bonds outside their dictionary or fallback limits.
+    bond_angle_outliers : tuple[BondAngleOutlier, ...]
+        Angles outside their dictionary or fallback limits.
+    residues_without_templates : tuple[ResidueId, ...]
+        Selected polymer residues skipped in structure order. Without a
+        component template, even fallback checks cannot enumerate terms.
+    """
 
     bond_length_outliers: tuple[BondLengthOutlier, ...]
     bond_angle_outliers: tuple[BondAngleOutlier, ...]
+    residues_without_templates: tuple[ResidueId, ...] = field(default=(), kw_only=True)
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -132,6 +144,11 @@ class HeavyGeometryReport:
             self,
             "bond_angle_outliers",
             tuple(self.bond_angle_outliers),
+        )
+        object.__setattr__(
+            self,
+            "residues_without_templates",
+            tuple(self.residues_without_templates),
         )
 
     def is_empty(self) -> bool:
@@ -240,8 +257,8 @@ class ResidueReferenceCoverage:
         Polymer occurrence in the assessed structure.
     component_id : str
         Component identifier on that occurrence.
-    expected_count : int
-        Number of bound length and angle targets before coordinate filtering.
+    reference : ResidueRestraintTemplate
+        Dictionary targets after binding the chemistry of this occurrence.
     unresolved_atoms : frozenset[str]
         Atoms whose conditional reference chemistry remains unresolved.
     measured_targets : tuple of BondRestraintTarget or AngleRestraintTarget
@@ -251,9 +268,45 @@ class ResidueReferenceCoverage:
 
     residue_id: ResidueId
     component_id: str
-    expected_count: int
+    reference: ResidueRestraintTemplate = field(repr=False)
     unresolved_atoms: frozenset[str]
-    measured_targets: tuple[BondRestraintTarget | AngleRestraintTarget, ...]
+    measured_targets: tuple[BondRestraintTarget | AngleRestraintTarget, ...] = field(
+        repr=False
+    )
+
+    @property
+    def expected_count(self) -> int:
+        """Count bound lengths and angles before coordinate filtering.
+
+        Returns
+        -------
+        int
+            Number of reference terms, excluding fallback checks.
+        """
+        return len(self.reference.bond_targets) + len(self.reference.angle_targets)
+
+    @property
+    def unmeasured_terms(self) -> tuple[tuple[str, str] | tuple[str, str, str], ...]:
+        """Identify bound terms without a measurement on this structure.
+
+        Returns
+        -------
+        tuple of atom-name pairs or triples
+            Missing lengths followed by missing angles in dictionary order.
+            The central atom of an angle is always the second name.
+        """
+        measured = Counter(self.measured_targets)
+        missing: list[tuple[str, str] | tuple[str, str, str]] = []
+        for target in (*self.reference.bond_targets, *self.reference.angle_targets):
+            if measured[target]:
+                measured[target] -= 1
+            elif isinstance(target, AngleRestraintTarget):
+                missing.append(
+                    (target.atom_name_1, target.center_atom_name, target.atom_name_2)
+                )
+            else:
+                missing.append((target.atom_name_1, target.atom_name_2))
+        return tuple(missing)
 
 
 def detect_heavy_geometry(
@@ -321,6 +374,7 @@ def assess_heavy_geometry(
     bond_length_outliers: list[BondLengthOutlier] = []
     bond_angle_outliers: list[BondAngleOutlier] = []
     coverage: list[ResidueReferenceCoverage] = []
+    residues_without_templates: list[ResidueId] = []
     applicable_restraints = StructureRestraints(
         structure, component_library, active_restraint_library
     )
@@ -333,6 +387,7 @@ def assess_heavy_geometry(
 
         template = component_library.get(residue.component_id)
         if template is None:
+            residues_without_templates.append(residue.residue_id)
             continue
 
         restraint_template, unresolved = applicable_restraints.bound_targets(
@@ -366,8 +421,7 @@ def assess_heavy_geometry(
                 ResidueReferenceCoverage(
                     residue_id=residue.residue_id,
                     component_id=residue.component_id,
-                    expected_count=len(restraint_template.bond_targets)
-                    + len(restraint_template.angle_targets),
+                    reference=restraint_template,
                     unresolved_atoms=unresolved,
                     measured_targets=(*bonds, *triplets),
                 )
@@ -385,6 +439,7 @@ def assess_heavy_geometry(
     report = HeavyGeometryReport(
         bond_length_outliers=tuple(bond_length_outliers),
         bond_angle_outliers=tuple(bond_angle_outliers),
+        residues_without_templates=tuple(residues_without_templates),
     )
     return report, tuple(coverage)
 

@@ -9,7 +9,7 @@ from protrepair.chemistry.retained_non_polymer.evidence import (
     SelectedRetainedChemistry,
 )
 from protrepair.diagnostics.events import EventScope, ValidationIssue
-from protrepair.diagnostics.geometry import detect_heavy_geometry
+from protrepair.diagnostics.geometry import assess_heavy_geometry
 from protrepair.diagnostics.kinds import (
     IssueSeverity,
     RepairEventKind,
@@ -24,6 +24,12 @@ from protrepair.diagnostics.parser_topology import (
 from protrepair.diagnostics.source_coordination import (
     diagnose_source_coordination_omissions,
 )
+from protrepair.diagnostics.stereochemistry import (
+    assess_standard_alpha_carbon_chirality,
+    detect_sidechain_stereochemistry,
+    sidechain_warnings,
+    without_stereochemistry_warnings,
+)
 from protrepair.io.pdb_projection import prepare_rdkit_no_conect_pdb_block_projector
 from protrepair.state.chemistry_observation import StructureChemistryObservation
 from protrepair.state.structure_topology import (
@@ -33,11 +39,13 @@ from protrepair.state.structure_topology import (
     StructureDisulfideTopologyFacts,
 )
 from protrepair.structure.aggregate import ProteinStructure
+from protrepair.structure.backbone_availability import unresolved_atom_refs
 from protrepair.transformer.refinement.spec import RepairRefinementSpec
 from protrepair.transformer.refinement.speculative_planning import SpeculativeStopReason
 from protrepair.workflow.contracts.planning import WorkflowPlanningContext
 from protrepair.workflow.contracts.result import (
     ProcessResult,
+    StructureValidationReport,
     WorkflowBranchReport,
     WorkflowBranchStatus,
 )
@@ -155,11 +163,15 @@ def finalize_workflow_result(
     )
     if source_coordination_issues:
         result = result.with_appended_issues(source_coordination_issues)
-    geometry_issues = _final_geometry_issues(
-        result, component_library=component_library
+    validation = _final_validation(result.structure, component_library)
+    result = replace(
+        result,
+        validation_report=validation,
+        issues=(
+            *without_stereochemistry_warnings(result.issues),
+            *_final_geometry_issues(result, validation),
+        ),
     )
-    if geometry_issues:
-        result = result.with_appended_issues(geometry_issues)
     if preliminary_issues:
         result = result.with_appended_issues(preliminary_issues)
     result = replace(
@@ -213,10 +225,28 @@ def finalize_workflow_result(
     )
 
 
+def _final_validation(
+    structure: ProteinStructure, component_library: ComponentLibrary
+) -> StructureValidationReport:
+    """Measure before the run's backbone availability binding expires."""
+    geometry, coverage = assess_heavy_geometry(
+        structure, component_library=component_library
+    )
+    return StructureValidationReport(
+        structure=structure,
+        unavailable_atoms=unresolved_atom_refs(structure),
+        heavy_geometry=geometry,
+        reference_coverage=coverage,
+        sidechain_stereochemistry=detect_sidechain_stereochemistry(
+            structure, component_library=component_library
+        ),
+        alpha_carbon_chirality=assess_standard_alpha_carbon_chirality(structure),
+    )
+
+
 def _final_geometry_issues(
     result: ProcessResult,
-    *,
-    component_library: ComponentLibrary,
+    report: StructureValidationReport,
 ) -> tuple[ValidationIssue, ...]:
     """Report residual geometry once, preserving reconstructed span origins."""
 
@@ -226,15 +256,17 @@ def _final_geometry_issues(
         if repair.kind is RepairEventKind.ABSENT_RESIDUE_SPAN_RECONSTRUCTED
         for residue_id in repair.scope.residue_ids
     }
-    report = detect_heavy_geometry(
-        result.structure, component_library=component_library
+    stereo = sidechain_warnings(
+        report.sidechain_stereochemistry.violations, history=result.issues
     )
     return tuple(
         replace(
             issue,
-            provenance_origins=origins_by_residue.get(issue.scope.residue_ids[0], ()),
+            provenance_origins=origins_by_residue.get(
+                issue.scope.residue_ids[0], issue.provenance_origins
+            ),
         )
-        for issue in report.to_issues()
+        for issue in (*report.heavy_geometry.to_issues(), *stereo)
     )
 
 

@@ -4,6 +4,8 @@ from collections.abc import Collection, Iterable, Iterator
 from dataclasses import dataclass
 from math import isfinite
 
+from typing_extensions import Self
+
 from protrepair.chemistry import (
     ComponentLibrary,
     ResidueTemplate,
@@ -19,7 +21,6 @@ from protrepair.structure.backbone_availability import unresolved_atom_names
 from protrepair.structure.constitution import ResidueRole, ResidueSite
 from protrepair.structure.geometry import ResidueGeometry
 from protrepair.structure.labels import AtomRef, ResidueId
-from protrepair.structure.slots import ResidueIndex
 
 STEREOCHEMISTRY_DEGENERACY_EPSILON = 1.0e-6
 _STANDARD_ALPHA_CARBON_SEMANTICS = TetrahedralCenterSemantics(
@@ -30,8 +31,24 @@ _STANDARD_ALPHA_CARBON_SEMANTICS = TetrahedralCenterSemantics(
 
 
 @dataclass(frozen=True, slots=True)
-class SidechainStereochemistryViolation:
-    """One violated tetrahedral side-chain stereochemistry expectation."""
+class TetrahedralViolation:
+    """A measured center with inverted or degenerate orientation.
+
+    Parameters
+    ----------
+    residue_id : ResidueId
+        Occurrence containing the center.
+    component_id : str
+        Component on this occurrence.
+    center_atom_name : str
+        Atom at the origin of the three bond vectors.
+    ordered_neighbor_atom_names : tuple[str, str, str]
+        Neighbors in the order defining the reference sign.
+    expected_orientation_sign : int
+        Sign of the expected scalar triple product.
+    observed_signed_volume : float
+        Scalar triple product in cubic angstroms.
+    """
 
     residue_id: ResidueId
     component_id: str
@@ -53,20 +70,20 @@ class SidechainStereochemistryViolation:
 
 
 @dataclass(frozen=True, slots=True)
-class StereochemistryReport:
-    """Side-chain center observations in residue and template order.
+class TetrahedralCenterReport:
+    """Center observations in residue and reference order.
 
     Parameters
     ----------
-    violations : tuple[SidechainStereochemistryViolation, ...]
-        Centers that failed the template orientation check.
+    violations : tuple[TetrahedralViolation, ...]
+        Centers that failed the orientation check.
     consistent_centers : tuple[AtomRef, ...]
         Centers with a measured orientation matching the template.
     unassessed_centers : tuple[AtomRef, ...]
         Declared centers missing at least one usable atom, possibly the center itself.
     """
 
-    violations: tuple[SidechainStereochemistryViolation, ...]
+    violations: tuple[TetrahedralViolation, ...]
     consistent_centers: tuple[AtomRef, ...] = ()
     unassessed_centers: tuple[AtomRef, ...] = ()
 
@@ -80,23 +97,174 @@ class StereochemistryReport:
 
         return not self.violations
 
+    @classmethod
+    def from_centers(
+        cls,
+        centers: Iterable[
+            tuple[ResidueSite, ResidueGeometry, TetrahedralCenterSemantics]
+        ],
+    ) -> Self:
+        """Check each supplied orientation independently.
+
+        Parameters
+        ----------
+        centers : iterable of (ResidueSite, ResidueGeometry, TetrahedralCenterSemantics)
+            Residue with usable sites only, its coordinates and one expectation.
+
+        Returns
+        -------
+        Self
+            Each applicable center in exactly one of the three collections.
+        """
+        violations: list[TetrahedralViolation] = []
+        consistent: list[AtomRef] = []
+        unassessed: list[AtomRef] = []
+        for residue, geometry, center in centers:
+            ref = AtomRef(residue.residue_id, center.center_atom_name)
+            if not residue_has_tetrahedral_center(residue, center):
+                unassessed.append(ref)
+                continue
+
+            volume = tetrahedral_signed_volume(geometry, center_semantics=center)
+            oriented = volume * center.expected_orientation_sign
+            if isfinite(volume) and oriented > STEREOCHEMISTRY_DEGENERACY_EPSILON:
+                consistent.append(ref)
+                continue
+
+            violations.append(
+                TetrahedralViolation(
+                    residue_id=residue.residue_id,
+                    component_id=residue.component_id,
+                    center_atom_name=center.center_atom_name,
+                    ordered_neighbor_atom_names=center.ordered_neighbor_atom_names,
+                    expected_orientation_sign=center.expected_orientation_sign,
+                    observed_signed_volume=volume,
+                )
+            )
+
+        return cls(tuple(violations), tuple(consistent), tuple(unassessed))
+
+
+@dataclass(frozen=True, slots=True)
+class StereochemistryReport(TetrahedralCenterReport):
+    """Declared side-chain centers with the workflow's warning projection."""
+
     def to_issues(self) -> tuple[ValidationIssue, ...]:
         """Project stereochemistry violations into validation issues."""
 
-        return tuple(
-            ValidationIssue.for_residue(
-                kind=ValidationIssueKind.INVALID_STEREOCHEMISTRY,
-                severity=IssueSeverity.WARNING,
-                message=(
-                    f"{violation.residue_id.display_token()} has inverted or "
-                    f"degenerate side-chain stereochemistry at "
-                    f"{violation.center_atom_name} "
-                    f"({violation.orientation_label()} orientation observed)"
-                ),
-                residue_id=violation.residue_id,
+        return sidechain_warnings(self.violations)
+
+    def correction_refusals(self, reason: str) -> tuple[ValidationIssue, ...]:
+        """Keep the evidence for a refused correction in the branch history.
+
+        Parameters
+        ----------
+        reason : str
+            Why the attempted edit could not be retained.
+
+        Returns
+        -------
+        tuple[ValidationIssue, ...]
+            Refusals keyed by the measurements that prompted the attempt.
+        """
+        refusals = []
+        for violation in self.violations:
+            warning = _sidechain_warning(violation)
+            refusals.append(
+                _SidechainCorrectionRefusal(
+                    violation=violation,
+                    kind=warning.kind,
+                    severity=warning.severity,
+                    message=f"{warning.message}; {reason}",
+                    scope=warning.scope,
+                    residue_impacts=warning.residue_impacts,
+                )
             )
-            for violation in self.violations
-        )
+        return tuple(refusals)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _SidechainCorrectionRefusal(ValidationIssue):
+    """Bind a correction's explanation to the measurement that prompted it."""
+
+    violation: TetrahedralViolation
+
+
+def _is_stereochemistry_warning(issue: ValidationIssue) -> bool:
+    return (
+        issue.kind is ValidationIssueKind.INVALID_STEREOCHEMISTRY and issue.is_warning()
+    )
+
+
+def without_stereochemistry_warnings(
+    issues: tuple[ValidationIssue, ...],
+) -> tuple[ValidationIssue, ...]:
+    """Separate side-chain orientation warnings from other diagnostics.
+
+    Parameters
+    ----------
+    issues : tuple[ValidationIssue, ...]
+        Accumulated diagnostics, possibly from earlier poses.
+
+    Returns
+    -------
+    tuple[ValidationIssue, ...]
+        All other issues in input order, including errors of any kind.
+    """
+    return tuple(issue for issue in issues if not _is_stereochemistry_warning(issue))
+
+
+def sidechain_warnings(
+    violations: tuple[TetrahedralViolation, ...],
+    *,
+    history: tuple[ValidationIssue, ...] = (),
+) -> tuple[ValidationIssue, ...]:
+    """Report each measured side-chain violation once in assessment order.
+
+    Parameters
+    ----------
+    violations : tuple[TetrahedralViolation, ...]
+        Side-chain measurements on the structure being reported.
+    history : tuple[ValidationIssue, ...]
+        Earlier corrections may explain why a matching violation remains.
+
+    Returns
+    -------
+    tuple[ValidationIssue, ...]
+        Current warnings, retaining the last refusal for an exact match.
+    """
+    refusals = {
+        issue.violation: issue
+        for issue in history
+        if isinstance(issue, _SidechainCorrectionRefusal)
+        and _is_stereochemistry_warning(issue)
+    }
+    return tuple(
+        _sidechain_warning(violation, refusals.get(violation))
+        for violation in violations
+    )
+
+
+def _sidechain_warning(
+    violation: TetrahedralViolation,
+    refusal: _SidechainCorrectionRefusal | None = None,
+) -> ValidationIssue:
+    return ValidationIssue.for_residue(
+        kind=ValidationIssueKind.INVALID_STEREOCHEMISTRY,
+        severity=IssueSeverity.WARNING,
+        message=refusal.message
+        if refusal is not None
+        else (
+            f"{violation.residue_id.display_token()} has inverted or "
+            f"degenerate side-chain stereochemistry at "
+            f"{violation.center_atom_name} "
+            f"({violation.orientation_label()} orientation observed)"
+        ),
+        residue_id=violation.residue_id,
+        component_id=violation.component_id,
+        atom_names=(violation.center_atom_name,),
+        provenance_origins=refusal.provenance_origins if refusal is not None else (),
+    )
 
 
 def detect_sidechain_stereochemistry(
@@ -112,19 +280,13 @@ def detect_sidechain_stereochemistry(
     ignored, matching a filtered whole-structure report.
     """
 
-    violations: list[SidechainStereochemistryViolation] = []
+    violations: list[TetrahedralViolation] = []
     consistent: list[AtomRef] = []
     unassessed: list[AtomRef] = []
-    residues = (
-        structure.constitution.iter_residues()
-        if residue_ids is None
-        else (
-            residue
-            for _, residue in _focused_polymer_residue_entries(structure, residue_ids)
-        )
-    )
     for report in residue_stereochemistry_reports(
-        structure, residues=residues, component_library=component_library
+        structure,
+        residues=_polymer_residues(structure, residue_ids),
+        component_library=component_library,
     ):
         violations.extend(report.violations)
         consistent.extend(report.consistent_centers)
@@ -163,11 +325,10 @@ def residue_stereochemistry_reports(
         if template is None or not template.has_tetrahedral_stereochemistry():
             continue
 
-        unknown = unresolved_atom_names(structure, residue.residue_id)
-        residue_index = structure.constitution.residue_index(residue.residue_id)
+        usable, geometry = _usable_sites_and_geometry(structure, residue)
         yield assess_residue_stereochemistry(
-            residue.without_atom_sites(unknown) if unknown else residue,
-            residue_geometry=structure.residue_geometry(residue_index),
+            usable,
+            residue_geometry=geometry,
             template=template,
         )
 
@@ -198,48 +359,64 @@ def detect_standard_alpha_carbon_chirality_violations(
         Invalid standard L residues in canonical structure order.
     """
 
-    standard_component_library = build_standard_component_library()
-    violations: list[ResidueId] = []
-    for residue_index, residue in _focused_polymer_residue_entries(
-        structure,
-        residue_ids,
-    ):
-        component_id = standard_component_library.normalize_component_id(
-            residue.component_id
-        )
-        unknown = unresolved_atom_names(structure, residue.residue_id)
-        if unknown:
-            residue = residue.without_atom_sites(unknown)
-        if (
-            component_id == "GLY"
-            or not standard_component_library.has(component_id)
-            or not residue_has_tetrahedral_center(
-                residue,
-                _STANDARD_ALPHA_CARBON_SEMANTICS,
-            )
-        ):
-            continue
-
-        signed_volume = tetrahedral_signed_volume(
-            structure.residue_geometry(residue_index),
-            center_semantics=_STANDARD_ALPHA_CARBON_SEMANTICS,
-        )
-        if (
-            not isfinite(signed_volume)
-            or signed_volume <= STEREOCHEMISTRY_DEGENERACY_EPSILON
-        ):
-            violations.append(residue.residue_id)
-
-    return tuple(violations)
+    report = assess_standard_alpha_carbon_chirality(structure, residue_ids=residue_ids)
+    return tuple(violation.residue_id for violation in report.violations)
 
 
-def _focused_polymer_residue_entries(
+def assess_standard_alpha_carbon_chirality(
     structure: ProteinStructure,
-    residue_ids: Collection[ResidueId],
-) -> tuple[tuple[ResidueIndex, ResidueSite], ...]:
+    *,
+    residue_ids: Collection[ResidueId] | None = None,
+) -> TetrahedralCenterReport:
+    """Check standard L alpha centers using the ordered neighbors N, C and CB.
+
+    Parameters
+    ----------
+    structure : ProteinStructure
+        Structure under the current coordinate availability rules.
+    residue_ids : Collection[ResidueId] or None
+        Polymer residues to inspect, or all when omitted.
+
+    Returns
+    -------
+    TetrahedralCenterReport
+        All qualifying centers, including those with unavailable atoms.
+        Glycine and components outside the standard library have no entry.
+    """
+    standard = build_standard_component_library()
+    return TetrahedralCenterReport.from_centers(
+        (
+            *_usable_sites_and_geometry(structure, residue),
+            _STANDARD_ALPHA_CARBON_SEMANTICS,
+        )
+        for residue in _polymer_residues(structure, residue_ids)
+        if standard.normalize_component_id(residue.component_id) != "GLY"
+        and standard.has(residue.component_id)
+    )
+
+
+def _usable_sites_and_geometry(
+    structure: ProteinStructure, residue: ResidueSite
+) -> tuple[ResidueSite, ResidueGeometry]:
+    unknown = unresolved_atom_names(structure, residue.residue_id)
+    index = structure.constitution.residue_index(residue.residue_id)
+    return (
+        residue.without_atom_sites(unknown) if unknown else residue,
+        structure.residue_geometry(index),
+    )
+
+
+def _polymer_residues(
+    structure: ProteinStructure,
+    residue_ids: Collection[ResidueId] | None,
+) -> Iterator[ResidueSite]:
     """Return selected polymer residues in canonical structure order."""
 
     constitution = structure.constitution
+    if residue_ids is None:
+        yield from constitution.iter_residues()
+        return
+
     indexed_residues = []
     for residue_id in frozenset(residue_ids):
         residue = constitution.residue_or_ligand(residue_id)
@@ -253,7 +430,8 @@ def _focused_polymer_residue_entries(
         indexed_residues.append((residue_index, residue))
 
     indexed_residues.sort(key=lambda indexed_residue: indexed_residue[0])
-    return tuple(indexed_residues)
+    for _, residue in indexed_residues:
+        yield residue
 
 
 def assess_residue_stereochemistry(
@@ -279,38 +457,8 @@ def assess_residue_stereochemistry(
         Passing, failing and skipped centers, with no entries for an empty template.
     """
 
-    violations: list[SidechainStereochemistryViolation] = []
-    consistent: list[AtomRef] = []
-    unassessed: list[AtomRef] = []
-    for center_semantics in template.tetrahedral_centers:
-        ref = AtomRef(residue.residue_id, center_semantics.center_atom_name)
-        if not residue_has_tetrahedral_center(residue, center_semantics):
-            unassessed.append(ref)
-            continue
-
-        signed_volume = tetrahedral_signed_volume(
-            residue_geometry,
-            center_semantics=center_semantics,
-        )
-        if isfinite(signed_volume) and signed_volume * (
-            center_semantics.expected_orientation_sign
-        ) > (STEREOCHEMISTRY_DEGENERACY_EPSILON):
-            consistent.append(ref)
-            continue
-
-        violations.append(
-            SidechainStereochemistryViolation(
-                residue_id=residue.residue_id,
-                component_id=residue.component_id,
-                center_atom_name=center_semantics.center_atom_name,
-                ordered_neighbor_atom_names=center_semantics.ordered_neighbor_atom_names,
-                expected_orientation_sign=center_semantics.expected_orientation_sign,
-                observed_signed_volume=signed_volume,
-            )
-        )
-
-    return StereochemistryReport(
-        tuple(violations), tuple(consistent), tuple(unassessed)
+    return StereochemistryReport.from_centers(
+        (residue, residue_geometry, center) for center in template.tetrahedral_centers
     )
 
 

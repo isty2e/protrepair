@@ -1,7 +1,5 @@
 """Localized side-chain stereochemistry correction over canonical residues."""
 
-from dataclasses import replace
-
 from protrepair.chemistry import (
     ComponentLibrary,
     build_default_component_library,
@@ -121,10 +119,7 @@ def _correct_eligible_residues(
         return TransformationResult(
             structure=structure,
             repairs=(),
-            issues=tuple(
-                replace(issue, message=f"{issue.message}; {reason}")
-                for issue in initial_report.to_issues()
-            ),
+            issues=initial_report.correction_refusals(reason),
         )
 
     # A lost placement identifies the affected backbone, not the edit that

@@ -6,8 +6,8 @@ from dataclasses import dataclass
 
 from protrepair.chemistry import ComponentLibrary
 from protrepair.diagnostics import (
-    SidechainStereochemistryViolation,
     StereochemistryReport,
+    TetrahedralViolation,
     detect_sidechain_stereochemistry,
 )
 from protrepair.diagnostics.events import RepairEvent, ValidationIssue
@@ -23,20 +23,16 @@ from protrepair.transformer.result import TransformationResult
 class StereochemistryCorrectionBatch:
     """Canonical batch of localized stereochemistry corrections."""
 
-    violations_by_residue: Mapping[
-        ResidueId, tuple[SidechainStereochemistryViolation, ...]
-    ]
+    violations_by_residue: Mapping[ResidueId, tuple[TetrahedralViolation, ...]]
 
     @classmethod
     def from_violations(
         cls,
-        violations: tuple[SidechainStereochemistryViolation, ...],
+        violations: tuple[TetrahedralViolation, ...],
     ) -> "StereochemistryCorrectionBatch":
         """Group stereochemistry violations into one canonical correction batch."""
 
-        grouped: dict[ResidueId, list[SidechainStereochemistryViolation]] = defaultdict(
-            list
-        )
+        grouped: dict[ResidueId, list[TetrahedralViolation]] = defaultdict(list)
         for violation in violations:
             grouped[violation.residue_id].append(violation)
 
@@ -280,7 +276,7 @@ class StereochemistryCorrectionBatch:
         residue: CompletionResiduePayload,
         *,
         component_library: ComponentLibrary,
-        violations: tuple[SidechainStereochemistryViolation, ...],
+        violations: tuple[TetrahedralViolation, ...],
     ) -> tuple[str, ...]:
         """Return subtree atoms that should be rebuilt for one corrected residue."""
 

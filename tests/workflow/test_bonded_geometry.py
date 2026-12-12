@@ -1,5 +1,6 @@
 """Public workflow contracts for residual bonded geometry."""
 
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -46,6 +47,8 @@ from protrepair.workflow.actions.context import TransformerExecutionContext
 from protrepair.workflow.contracts import (
     LigandPolicy,
     RequestedGoalStatus,
+    ResidueReferenceCoverage,
+    TetrahedralCenterReport,
     WorkflowPlanningContext,
     WorkflowTransformRequests,
     requested_process_goal,
@@ -112,9 +115,12 @@ def test_carbonyl_report_does_not_authorize_motion(request_hydrogens: bool) -> N
         )
         assert before.position == after.position
 
-    expected = detect_heavy_geometry(
+    geometry = detect_heavy_geometry(
         result.structure, component_library=build_default_component_library()
-    ).to_issues()
+    )
+    assert result.validation_report is not None
+    assert result.validation_report.heavy_geometry == geometry
+    expected = geometry.to_issues()
     assert any(issue.scope.residue_ids == (_LEU,) for issue in expected)
     actual = tuple(
         issue
@@ -122,6 +128,101 @@ def test_carbonyl_report_does_not_authorize_motion(request_hydrogens: bool) -> N
         if issue.kind is ValidationIssueKind.INVALID_GEOMETRY
     )
     assert actual == expected
+
+
+def test_validation_follows_the_returned_structure_only() -> None:
+    result = process_structure(_short_carbonyl())
+    report = result.validation_report
+    assert report is not None
+    assert report.structure is result.structure
+    assert result.with_appended_issues(result.issues).validation_report is report
+    assert "validation_report=" not in repr(result)
+
+    other = read_structure(_FIXTURES / "span-reconstruction" / "1ubq.pdb")
+    assert replace(result, structure=other).validation_report is None
+
+
+@pytest.mark.parametrize("reflect", [False, True])
+def test_alpha_chirality_can_change_without_a_geometry_warning(reflect: bool) -> None:
+    path = _FIXTURES / "span-reconstruction" / "1ubq.pdb"
+    rows = []
+    for row in path.read_text().splitlines():
+        if row.startswith("ATOM") and int(row[22:26]) == 8:
+            if reflect:
+                row = f"{row[:30]}{-float(row[30:38]):8.3f}{row[38:]}"
+            rows.append(row)
+    source = read_structure_string("\n".join([*rows, "END", ""]), FileFormat.PDB)
+    result = process_structure(source)
+    assert not result.issues and not result.repairs
+    report = result.validation_report
+    assert report is not None
+    assert not report.heavy_geometry.bond_length_outliers
+    assert not report.heavy_geometry.bond_angle_outliers
+    alpha = report.alpha_carbon_chirality
+    assert not alpha.unassessed_centers
+    assert [v.residue_id for v in alpha.violations] == ([_LEU] if reflect else [])
+    assert alpha.consistent_centers == (() if reflect else (AtomRef(_LEU, "CA"),))
+
+
+def test_final_validation_keeps_findings_and_measurement_gaps_together() -> None:
+    path = _FIXTURES / "span-reconstruction" / "1ubq.pdb"
+    rows = []
+    for row in path.read_text().splitlines():
+        if not row.startswith("ATOM"):
+            continue
+        number = int(row[22:26])
+        if number not in {3, 7, 8, 9, 10}:
+            continue
+        if number == 3 and row[12:16].strip() == "CG2":
+            continue
+        if number == 9:
+            row = row[:17] + "DTH" + row[20:]
+        rows.append(row)
+    source = read_structure_string("\n".join([*rows, "END", ""]), FileFormat.PDB)
+
+    # Invert the Leu alpha center and collapse C-O, leaving CA-C-O undefined.
+    leu = source.residue_geometry(source.constitution.residue_index(_LEU))
+    mirrored = Vec3.from_iterable(
+        2 * ca - cb
+        for ca, cb in zip(leu.position("CA"), leu.position("CB"), strict=True)
+    )
+    damaged = apply_position_updates(
+        source,
+        moved_positions={
+            source.constitution.atom_index(AtomRef(_LEU, "CB")): mirrored,
+            source.constitution.atom_index(AtomRef(_LEU, "O")): leu.position("C"),
+        },
+    )
+    result = process_structure(damaged)
+    report = result.validation_report
+    assert report is not None
+    assert not report.unavailable_atoms
+    assert report.residues_without_references == (ResidueId("A", 9),)
+    assert report.heavy_geometry.residues_without_templates == (ResidueId("A", 9),)
+
+    ile, thr = ResidueId("A", 3), ResidueId("A", 7)
+    assert report.sidechain_stereochemistry.unassessed_centers == (AtomRef(ile, "CB"),)
+    assert report.sidechain_stereochemistry.consistent_centers == (AtomRef(thr, "CB"),)
+    alpha: TetrahedralCenterReport = report.alpha_carbon_chirality
+    assert not alpha.unassessed_centers
+    assert alpha.consistent_centers == (AtomRef(ile, "CA"), AtomRef(thr, "CA"))
+    (inversion,) = alpha.violations
+    assert inversion.residue_id == _LEU
+    assert inversion.observed_signed_volume < 0
+
+    coverage: dict[ResidueId, ResidueReferenceCoverage] = {
+        row.residue_id: row for row in report.reference_coverage
+    }
+    assert coverage[_LEU].unmeasured_terms == (("CA", "C", "O"),)
+    assert ("CB", "CG2") in coverage[ile].unmeasured_terms
+    assert not coverage[thr].unmeasured_terms
+    geometry = report.heavy_geometry
+    assert any(
+        bond.residue_id == _LEU and bond.observed_distance_angstrom == 0
+        for bond in geometry.bond_length_outliers
+    )
+    assert sum(angle.residue_id == _LEU for angle in geometry.bond_angle_outliers) > 1
+    assert result.issues == geometry.to_issues()
 
 
 def test_geometry_goal_does_not_stage_missing_hydrogens() -> None:
@@ -177,6 +278,11 @@ def test_geometry_goal_repairs_a_readable_carbonyl_after_requested_hydrogenation
     hydrogenated = report.outcome_for(h_goal)
     assert repaired is not None and repaired.is_satisfied()
     assert hydrogenated is not None and hydrogenated.is_satisfied()
+    assert result.validation_report is not None
+    assert not any(
+        bond.residue_id == _LEU
+        for bond in result.validation_report.heavy_geometry.bond_length_outliers
+    )
     assert not any(
         issue.kind is ValidationIssueKind.INVALID_GEOMETRY
         and issue.scope.residue_ids == (_LEU,)

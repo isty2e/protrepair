@@ -16,10 +16,16 @@ from protrepair.analysis.results import (
     SecondaryStructureAssignment,
 )
 from protrepair.diagnostics.events import ValidationIssue
+from protrepair.diagnostics.geometry import (
+    HeavyGeometryReport,
+    ResidueReferenceCoverage,
+)
+from protrepair.diagnostics.stereochemistry import TetrahedralCenterReport
 from protrepair.scope import Scope
 from protrepair.state.scoped import ScopedState
 from protrepair.state.structure_interactions import PolymerLigandContactObservation
 from protrepair.structure.aggregate import ProteinStructure
+from protrepair.structure.labels import AtomRef, ResidueId
 from protrepair.transformer.continuous.execution import ContinuousRelaxationExecution
 from protrepair.transformer.refinement.result import RefinementTransformationResult
 from protrepair.transformer.refinement.speculative_planning import SpeculativeStopReason
@@ -466,7 +472,8 @@ class WorkflowBranchOutcome:
     branch_quality_score : WorkflowBranchQualityScore
         Policy-independent quality axes for selection.
     error_count, warning_count, issue_count : int
-        Diagnostic counts before post-selection final diagnostics.
+        Diagnostic counts used for branch selection. They exclude side-chain
+        stereochemistry warnings and diagnostics added after selection.
     status : WorkflowBranchStatus
         Planner-terminal or still on the frontier; neither implies goal attainment.
     ligand_contacts : PolymerLigandContactObservation or None
@@ -720,6 +727,52 @@ class WorkflowBranchReport:
 
 
 @dataclass(frozen=True, slots=True)
+class StructureValidationReport:
+    """Independent geometry checks on the returned polymer coordinates.
+
+    Parameters
+    ----------
+    structure : ProteinStructure
+        The exact structure assessed after the last workflow edit.
+    unavailable_atoms : frozenset[AtomRef]
+        Coordinates withheld by backbone repair, even if atom rows remain.
+    heavy_geometry : HeavyGeometryReport
+        Individual intra-residue length and angle outliers, including fallback checks.
+    reference_coverage : tuple[ResidueReferenceCoverage, ...]
+        Bound dictionary terms and their measurement coverage in polymer order.
+    sidechain_stereochemistry : TetrahedralCenterReport
+        Centers declared by the selected component templates.
+    alpha_carbon_chirality : TetrahedralCenterReport
+        Standard L alpha centers, excluding glycine.
+    """
+
+    structure: ProteinStructure = field(repr=False)
+    unavailable_atoms: frozenset[AtomRef]
+    heavy_geometry: HeavyGeometryReport
+    reference_coverage: tuple[ResidueReferenceCoverage, ...]
+    sidechain_stereochemistry: TetrahedralCenterReport
+    alpha_carbon_chirality: TetrahedralCenterReport
+
+    @property
+    def residues_without_references(self) -> tuple[ResidueId, ...]:
+        """Identify polymer residues outside dictionary coverage.
+
+        Returns
+        -------
+        tuple[ResidueId, ...]
+            Residues with no bound reference in polymer order, including
+            ``heavy_geometry.residues_without_templates``. Only residues with
+            a component template are eligible for fallback checks.
+        """
+        covered = {row.residue_id for row in self.reference_coverage}
+        return tuple(
+            residue.residue_id
+            for residue in self.structure.constitution.iter_residues()
+            if residue.residue_id not in covered
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class ProcessResult(TransformationResult):
     """Returned structure and observations, including exhausted workflow search.
 
@@ -751,6 +804,9 @@ class ProcessResult(TransformationResult):
     peptide_capping_report : PeptideCappingReport or None
         Per-port closure on the returned structure, including refusals and budget
         stops. Omitted unless peptide capping was requested.
+    validation_report : StructureValidationReport or None
+        Final polymer geometry observations. Absent before finalization or
+        when the assessed structure has been replaced.
 
     Notes
     -----
@@ -772,6 +828,15 @@ class ProcessResult(TransformationResult):
     peptide_capping_report: PeptideCappingReport | None = field(
         default=None, kw_only=True
     )
+    validation_report: StructureValidationReport | None = field(
+        default=None, kw_only=True, repr=False
+    )
+
+    def __post_init__(self) -> None:
+        TransformationResult.__post_init__(self)
+        report = self.validation_report
+        if report is not None and report.structure is not self.structure:
+            object.__setattr__(self, "validation_report", None)
 
     @property
     def relaxation_executions(self) -> tuple[ContinuousRelaxationExecution, ...]:
@@ -917,7 +982,7 @@ class ProcessResult(TransformationResult):
         return replace(self, analyses=analyses)
 
     def with_structure(self, structure: ProteinStructure) -> Self:
-        """Return a copy with an updated structure."""
+        """Discard final validation when replacing the assessed structure."""
 
         return replace(self, structure=structure)
 
@@ -934,6 +999,7 @@ __all__ = [
     "RequestedGoalStatus",
     "SecondaryStructureAnalysis",
     "SecondaryStructureAssignment",
+    "StructureValidationReport",
     "WorkflowBranchOutcome",
     "WorkflowBranchQualityScore",
     "WorkflowBranchReport",

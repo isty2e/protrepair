@@ -10,6 +10,8 @@ from protrepair.analysis.results import (
 from protrepair.chemistry.microstate.catalog import PolymerChemicalSite
 from protrepair.chemistry.microstate.resolution import SiteProtonationReason
 from protrepair.chemistry.microstate.selection import SiteProtonation
+from protrepair.diagnostics.geometry import ResidueReferenceCoverage
+from protrepair.diagnostics.stereochemistry import TetrahedralCenterReport
 from protrepair.sources.chemistry import RetainedNonPolymerChemistryOverride
 from protrepair.transformer.completion.hydrogen.protonation import (
     DEFAULT_PRAS_HISTIDINE_PROTONATION_RATIO,
@@ -64,6 +66,7 @@ from protrepair.workflow.contracts.result import (
     RequestedGoalOutcome,
     RequestedGoalReport,
     RequestedGoalStatus,
+    StructureValidationReport,
     WorkflowBranchOutcome,
     WorkflowBranchReport,
     WorkflowBranchStatus,
@@ -121,6 +124,7 @@ __all__ = [
     "RequestedGoalReport",
     "RequestedGoalSet",
     "RequestedGoalStatus",
+    "ResidueReferenceCoverage",
     "RetainedNonPolymerChemistryOverride",
     "SecondaryStructureAnalysis",
     "SecondaryStructureAssignment",
@@ -130,6 +134,8 @@ __all__ = [
     "SiteProtonationReport",
     "SiteProtonationStatus",
     "StructureIngressOptions",
+    "StructureValidationReport",
+    "TetrahedralCenterReport",
     "WorkflowBranchOutcome",
     "WorkflowBranchReport",
     "WorkflowBranchStatus",
