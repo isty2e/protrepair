@@ -55,6 +55,27 @@ uses the current atom inventory and chemistry, and can return an unmet goal
 when prerequisites or safe motion are unavailable. Final warnings cover the
 whole polymer regardless of scope; those warnings do not trigger motion.
 
+## Side-chain Stereochemistry
+
+`ProteinStructureObservation.stereochemistry_state` summarizes the
+side-chain centers declared by the selected residue templates. Both
+`ProteinStructureObservation` and `StereochemistryState` are available
+from `protrepair.state`. Code that handles every enum value should also
+handle `UNASSESSED`.
+
+| State | Meaning |
+| --- | --- |
+| `VIOLATED` | At least one center failed its orientation check, even if another could not be checked. |
+| `UNASSESSED` | No violation was found, but at least one declared center could not be checked. |
+| `CONSISTENT` | At least one center applies and all applicable centers passed. |
+| `NOT_APPLICABLE` | No template in the selection declares a side-chain center. |
+
+For example, isoleucine without CG2 lacks a neighbor needed to check CB.
+After heavy-atom completion, the workflow checks the new coordinates.
+Until then, the intrinsic geometry phase remains unresolved, but the missing
+measurement adds no stereochemistry penalty to the branch score. Glycine
+has no such center and does not by itself keep this phase open.
+
 ## Existing Hydrogen Lengths
 
 `process_structure()` reports the X-H lengths of existing H, D, and T in

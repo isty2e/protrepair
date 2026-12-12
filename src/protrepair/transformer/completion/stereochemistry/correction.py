@@ -53,17 +53,12 @@ def correct_sidechain_stereochemistry(
     repair_result = repair_heavy_atoms(
         prepared_structure,
         component_library=library,
-        target_residue_ids=target_residue_ids,
+        target_residue_ids=correction_batch.corrected_residue_ids(),
     )
-    completed_result = correction_batch.completed_result(
+    completed_result, corrected_residue_ids = correction_batch.completed_result(
         original_structure=structure,
         heavy_repair_result=repair_result,
         component_library=library,
-    )
-    corrected_residue_ids = (
-        correction_batch.corrected_residue_ids()
-        if target_residue_ids is None
-        else target_residue_ids
     )
     if not _residue_subset_contains_hydrogens(
         structure,

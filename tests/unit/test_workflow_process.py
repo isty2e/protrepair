@@ -849,6 +849,41 @@ def test_stereochemistry_correction_transformer_repairs_inverted_threonine() -> 
     )
 
 
+def test_failed_stereochemistry_correction_keeps_the_deposited_subtree() -> None:
+    rid = ResidueId("A", 30)
+    source = _focused_inverted_threonine_structure().without_atom_refs(
+        (AtomRef(rid, "N"),)
+    )
+    requests = WorkflowTransformRequests(
+        repair_refinement=RepairRefinementSpec(
+            scope_spec=LocalScopeSpec.from_residues((rid,)),
+            binding=ManualContinuousRelaxationBinding(
+                ContinuousRelaxationForceField.UFF
+            ),
+        )
+    )
+
+    current = source
+    for _ in range(2):
+        result = process_structure(current, transform_requests=requests)
+        assert result.structure.constitution == source.constitution
+        assert result.structure.geometry == source.geometry
+        assert result.structure.topology == source.topology
+        assert not any(
+            event.kind is RepairEventKind.STEREOCHEMISTRY_CORRECTED
+            for event in result.repairs
+        )
+        assert any(
+            issue.kind is ValidationIssueKind.INVALID_STEREOCHEMISTRY
+            and issue.residue_id == rid
+            for issue in result.issues
+        )
+        assert result.branch_report is not None
+        score = result.branch_report.preferred_outcome().branch_quality_score
+        assert score.stereochemistry_violation_count == 1
+        current = result.structure
+
+
 def test_process_structure_routes_stereochemistry_correction_before_refinement() -> (
     None
 ):

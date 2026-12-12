@@ -18,7 +18,7 @@ from protrepair.structure.aggregate import ProteinStructure
 from protrepair.structure.backbone_availability import unresolved_atom_names
 from protrepair.structure.constitution import ResidueRole, ResidueSite
 from protrepair.structure.geometry import ResidueGeometry
-from protrepair.structure.labels import ResidueId
+from protrepair.structure.labels import AtomRef, ResidueId
 from protrepair.structure.slots import ResidueIndex
 
 STEREOCHEMISTRY_DEGENERACY_EPSILON = 1.0e-6
@@ -54,15 +54,29 @@ class SidechainStereochemistryViolation:
 
 @dataclass(frozen=True, slots=True)
 class StereochemistryReport:
-    """Structured stereochemistry findings for a canonical structure."""
+    """Side-chain center observations in residue and template order.
+
+    Parameters
+    ----------
+    violations : tuple[SidechainStereochemistryViolation, ...]
+        Centers that failed the template orientation check.
+    consistent_centers : tuple[AtomRef, ...]
+        Centers with a measured orientation matching the template.
+    unassessed_centers : tuple[AtomRef, ...]
+        Declared centers missing at least one usable atom, possibly the center itself.
+    """
 
     violations: tuple[SidechainStereochemistryViolation, ...]
+    consistent_centers: tuple[AtomRef, ...] = ()
+    unassessed_centers: tuple[AtomRef, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "violations", tuple(self.violations))
+        object.__setattr__(self, "consistent_centers", tuple(self.consistent_centers))
+        object.__setattr__(self, "unassessed_centers", tuple(self.unassessed_centers))
 
     def is_empty(self) -> bool:
-        """Return whether the report contains no stereochemical problems."""
+        """Return whether no violations were found, even with incomplete coverage."""
 
         return not self.violations
 
@@ -91,7 +105,7 @@ def detect_sidechain_stereochemistry(
     component_library: ComponentLibrary,
     residue_ids: Collection[ResidueId] | None = None,
 ) -> StereochemistryReport:
-    """Return violations for all or selected canonical polymer residues.
+    """Assess side-chain centers for all or selected canonical polymer residues.
 
     Selected residue identifiers are deduplicated and evaluated in canonical
     structure order. Missing identifiers and retained non-polymer slots are
@@ -99,6 +113,8 @@ def detect_sidechain_stereochemistry(
     """
 
     violations: list[SidechainStereochemistryViolation] = []
+    consistent: list[AtomRef] = []
+    unassessed: list[AtomRef] = []
     if residue_ids is None:
         residues: Iterable[ResidueSite] = structure.constitution.iter_residues()
         focused_residue_index_by_id: dict[ResidueId, ResidueIndex] | None = None
@@ -126,16 +142,18 @@ def detect_sidechain_stereochemistry(
             if focused_residue_index_by_id is None
             else focused_residue_index_by_id[residue.residue_id]
         )
-        residue_geometry = structure.residue_geometry(residue_index)
-        violations.extend(
-            detect_residue_stereochemistry_violations(
-                residue,
-                residue_geometry=residue_geometry,
-                template=template,
-            )
+        report = assess_residue_stereochemistry(
+            residue,
+            residue_geometry=structure.residue_geometry(residue_index),
+            template=template,
         )
+        violations.extend(report.violations)
+        consistent.extend(report.consistent_centers)
+        unassessed.extend(report.unassessed_centers)
 
-    return StereochemistryReport(violations=tuple(violations))
+    return StereochemistryReport(
+        tuple(violations), tuple(consistent), tuple(unassessed)
+    )
 
 
 def detect_standard_alpha_carbon_chirality_violations(
@@ -222,17 +240,36 @@ def _focused_polymer_residue_entries(
     return tuple(indexed_residues)
 
 
-def detect_residue_stereochemistry_violations(
+def assess_residue_stereochemistry(
     residue: ResidueSite,
     *,
     residue_geometry: ResidueGeometry,
     template: ResidueTemplate,
-) -> tuple[SidechainStereochemistryViolation, ...]:
-    """Return tetrahedral side-chain violations for one supported residue."""
+) -> StereochemistryReport:
+    """Check each declared center independently on one residue.
+
+    Parameters
+    ----------
+    residue : ResidueSite
+        Sites with usable coordinates on this branch.
+    residue_geometry : ResidueGeometry
+        Coordinates for the selected residue.
+    template : ResidueTemplate
+        Expected orientations and ordered neighbor roles.
+
+    Returns
+    -------
+    StereochemistryReport
+        Passing, failing and skipped centers, with no entries for an empty template.
+    """
 
     violations: list[SidechainStereochemistryViolation] = []
+    consistent: list[AtomRef] = []
+    unassessed: list[AtomRef] = []
     for center_semantics in template.tetrahedral_centers:
+        ref = AtomRef(residue.residue_id, center_semantics.center_atom_name)
         if not residue_has_tetrahedral_center(residue, center_semantics):
+            unassessed.append(ref)
             continue
 
         signed_volume = tetrahedral_signed_volume(
@@ -242,6 +279,7 @@ def detect_residue_stereochemistry_violations(
         if isfinite(signed_volume) and signed_volume * (
             center_semantics.expected_orientation_sign
         ) > (STEREOCHEMISTRY_DEGENERACY_EPSILON):
+            consistent.append(ref)
             continue
 
         violations.append(
@@ -255,7 +293,9 @@ def detect_residue_stereochemistry_violations(
             )
         )
 
-    return tuple(violations)
+    return StereochemistryReport(
+        tuple(violations), tuple(consistent), tuple(unassessed)
+    )
 
 
 def residue_has_tetrahedral_center(

@@ -773,7 +773,7 @@ def _intrinsic_geometry_phase_outcome(
         or intrinsic_geometry_facts.orientation_correction_eligibility_state
         is not OrientationCorrectionEligibilityState.NOT_ELIGIBLE
         or intrinsic_geometry_facts.stereochemistry_state
-        is not StereochemistryState.CONSISTENT
+        is StereochemistryState.VIOLATED
     ):
         return WorkflowPhaseOutcome(
             phase=WorkflowPlanningPhase.INTRINSIC_GEOMETRY_CORRECTION,
@@ -800,6 +800,16 @@ def _intrinsic_geometry_phase_outcome(
             phase=WorkflowPlanningPhase.INTRINSIC_GEOMETRY_CORRECTION,
             status=WorkflowPhaseStatus.UNRESOLVED,
             details=("parser-visible proximity defects remain after terminal planning"),
+        )
+
+    if (
+        intrinsic_geometry_facts.stereochemistry_state
+        is StereochemistryState.UNASSESSED
+    ):
+        return WorkflowPhaseOutcome(
+            phase=WorkflowPlanningPhase.INTRINSIC_GEOMETRY_CORRECTION,
+            status=WorkflowPhaseStatus.UNRESOLVED,
+            details="side-chain stereochemistry could not be assessed at every declared center",
         )
 
     return WorkflowPhaseOutcome(
