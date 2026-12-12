@@ -1,5 +1,6 @@
 """Workflow reporting tests over narrow fact owners and phase reports."""
 
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -17,7 +18,9 @@ from tests.support.scenario_fixture_matrix import SCENARIO_FIXTURE_MATRIX
 
 from protrepair.api import process_structure
 from protrepair.chemistry import ComponentLibrary, build_default_component_library
+from protrepair.diagnostics import RepairEventKind
 from protrepair.geometry import Vec3
+from protrepair.io import read_structure_string
 from protrepair.scope import ResidueSetScope, WholeStructureScope
 from protrepair.state import (
     BackboneHeavyAtomCompletenessState,
@@ -27,6 +30,7 @@ from protrepair.state import (
     OrientationCorrectionEligibilityState,
     ParserCompatibilityProfile,
     ParserCompatibilityState,
+    ProteinStructureObservation,
     SidechainHeavyAtomCompletenessState,
     StereochemistryState,
     StructureChemistryReadinessFacts,
@@ -35,7 +39,7 @@ from protrepair.state import (
     chemistry_observation,
 )
 from protrepair.structure import ProteinStructure
-from protrepair.structure.labels import ResidueId
+from protrepair.structure.labels import AtomRef, ResidueId
 from protrepair.structure.provenance import FileFormat
 from protrepair.transformer.completion.hydrogen import add_hydrogens
 from protrepair.workflow.contracts import (
@@ -503,6 +507,94 @@ def test_terminal_branch_phase_report_distinguishes_matrix_failures() -> None:
     )
     assert interaction_only_phase is not None
     assert interaction_only_phase.status is WorkflowPhaseStatus.UNRESOLVED
+
+
+def _ubiquitin_residue(number: int) -> ProteinStructure:
+    pdb = Path("tests/fixtures/pdb/span-reconstruction/1ubq.pdb")
+    rows = [
+        row
+        for row in pdb.read_text().splitlines()
+        if row.startswith("ATOM  ") and int(row[22:26]) == number
+    ]
+    return read_structure_string("\n".join([*rows, "TER", "END", ""]), FileFormat.PDB)
+
+
+@pytest.mark.parametrize("complete_hydrogens", (False, True))
+def test_no_sidechain_center_does_not_imply_an_intrinsic_defect(
+    complete_hydrogens: bool,
+) -> None:
+    goals = (
+        (
+            requested_process_goal(
+                scope=WholeStructureScope(), value=HydrogenCoverageState.COMPLETE
+            ),
+        )
+        if complete_hydrogens
+        else ()
+    )
+    result = process_structure(_ubiquitin_residue(10), requested_goals=goals)
+
+    assert result.branch_report is not None
+    outcome = result.branch_report.preferred_outcome()
+    phase = outcome.phase_report.outcome_for(
+        WorkflowPlanningPhase.INTRINSIC_GEOMETRY_CORRECTION
+    )
+    assert phase is not None and phase.status is WorkflowPhaseStatus.CLEAR
+    assert outcome.branch_quality_score.stereochemistry_violation_count == 0
+    assert (
+        ProteinStructureObservation.from_structure(
+            result.structure
+        ).stereochemistry_state
+        is StereochemistryState.NOT_APPLICABLE
+    )
+
+
+def test_missing_center_is_reassessed_only_after_its_neighbor_returns() -> None:
+    missing = AtomRef(ResidueId("A", 3), "CG2")
+    source = _ubiquitin_residue(3).without_atom_refs((missing,))
+    initial = process_structure(source)
+    completed = process_structure(
+        initial.structure,
+        requested_goals=(
+            requested_process_goal(
+                scope=WholeStructureScope(),
+                value=SidechainHeavyAtomCompletenessState.COMPLETE,
+            ),
+        ),
+    )
+
+    assert completed.structure.constitution.resolve_atom_index(missing) is not None
+    assert initial.structure.constitution.resolve_atom_index(missing) is None
+    assert completed.branch_report is not None
+    assert initial.branch_report is not None
+    before = initial.branch_report.preferred_outcome()
+    after = completed.branch_report.preferred_outcome()
+    phase = WorkflowPlanningPhase.INTRINSIC_GEOMETRY_CORRECTION
+    # Read the earlier deferred report last: it must still describe its own input.
+    resolved = after.phase_report.outcome_for(phase)
+    unresolved = before.phase_report.outcome_for(phase)
+    assert resolved is not None and resolved.status is WorkflowPhaseStatus.CLEAR
+    assert (
+        unresolved is not None and unresolved.status is WorkflowPhaseStatus.UNRESOLVED
+    )
+    assert before.branch_quality_score.stereochemistry_violation_count == 0
+    assert after.branch_quality_score.stereochemistry_violation_count == 0
+    assert not any(
+        repair.kind is RepairEventKind.STEREOCHEMISTRY_CORRECTED
+        for repair in (*initial.repairs, *completed.repairs)
+    )
+    assert (
+        ProteinStructureObservation.from_structure(
+            initial.structure
+        ).stereochemistry_state
+        is StereochemistryState.UNASSESSED
+    )
+    assert (
+        ProteinStructureObservation.from_structure(
+            completed.structure
+        ).stereochemistry_state
+        is StereochemistryState.CONSISTENT
+    )
 
 
 def test_process_structure_defers_intrinsic_phase_report_for_hydrogen_complete_runs(

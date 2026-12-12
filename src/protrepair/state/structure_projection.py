@@ -24,7 +24,10 @@ from protrepair.state.structure_boundary import (
     TerminalBoundaryObservation,
     terminal_boundary_observation,
 )
-from protrepair.state.structure_observation_rules import projection_chain_count
+from protrepair.state.structure_observation_rules import (
+    combine_stereochemistry_states,
+    projection_chain_count,
+)
 from protrepair.state.structure_residue import (
     ResidueProjectionStateFacts,
 )
@@ -138,19 +141,9 @@ def derive_stereochemistry_state(
 ) -> StereochemistryState:
     """Derive stereochemistry over one coarse residue projection."""
 
-    if any(
-        residue_fact.stereochemistry_fact.value is StereochemistryState.VIOLATED
-        for residue_fact in residue_facts
-    ):
-        return StereochemistryState.VIOLATED
-
-    if any(
-        residue_fact.stereochemistry_fact.value is StereochemistryState.CONSISTENT
-        for residue_fact in residue_facts
-    ):
-        return StereochemistryState.CONSISTENT
-
-    return StereochemistryState.NOT_APPLICABLE
+    return combine_stereochemistry_states(
+        fact.stereochemistry_fact.value for fact in residue_facts
+    )
 
 
 @dataclass(frozen=True, slots=True)

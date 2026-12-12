@@ -4,7 +4,8 @@ from collections.abc import Iterable, Mapping
 
 from protrepair.chemistry import ComponentLibrary
 from protrepair.diagnostics.stereochemistry import (
-    detect_residue_stereochemistry_violations,
+    StereochemistryReport,
+    residue_stereochemistry_reports,
 )
 from protrepair.state.hydrogen_expectation import (
     StructureHydrogenExpectationModel,
@@ -18,7 +19,6 @@ from protrepair.state.structure_axes import (
     StereochemistryState,
 )
 from protrepair.structure.aggregate import ProteinStructure
-from protrepair.structure.backbone_availability import unresolved_backbone
 from protrepair.structure.constitution import ResidueSite
 from protrepair.structure.labels import ResidueId
 
@@ -208,38 +208,76 @@ def stereochemistry_state(
 ) -> StereochemistryState:
     """Return side-chain stereochemistry state over one residue collection."""
 
-    has_supported_tetrahedral_center = False
-    for residue in residues:
-        if unresolved_backbone(structure, residue.residue_id):
-            continue
-        template = component_library.get(residue.component_id)
-        if template is None or not template.has_tetrahedral_stereochemistry():
-            continue
+    reports = residue_stereochemistry_reports(
+        structure, residues=residues, component_library=component_library
+    )
+    return combine_stereochemistry_states(
+        stereochemistry_state_from_report(report) for report in reports
+    )
 
-        has_supported_tetrahedral_center = True
-        residue_geometry = structure.residue_geometry(
-            structure.constitution.residue_index(residue.residue_id)
-        )
-        if detect_residue_stereochemistry_violations(
-            residue,
-            residue_geometry=residue_geometry,
-            template=template,
-        ):
-            return StereochemistryState.VIOLATED
 
-    if has_supported_tetrahedral_center:
+def stereochemistry_state_from_report(
+    report: StereochemistryReport,
+) -> StereochemistryState:
+    """Summarize measured centers and gaps in one diagnostic scope.
+
+    Parameters
+    ----------
+    report : StereochemistryReport
+        All declared centers in the selected scope.
+
+    Returns
+    -------
+    StereochemistryState
+        A violation takes precedence over any gap. No centers means the
+        check does not apply.
+    """
+    if report.violations:
+        return StereochemistryState.VIOLATED
+    if report.unassessed_centers:
+        return StereochemistryState.UNASSESSED
+    if report.consistent_centers:
         return StereochemistryState.CONSISTENT
-
     return StereochemistryState.NOT_APPLICABLE
+
+
+def combine_stereochemistry_states(
+    states: Iterable[StereochemistryState],
+) -> StereochemistryState:
+    """Summarize a scope without losing a violation behind a coverage gap.
+
+    Parameters
+    ----------
+    states : Iterable[StereochemistryState]
+        Observations on members of the same scope.
+
+    Returns
+    -------
+    StereochemistryState
+        The strongest finding, or NOT_APPLICABLE when no center applies.
+    """
+
+    result = StereochemistryState.NOT_APPLICABLE
+    for state in states:
+        if state is StereochemistryState.VIOLATED:
+            return state
+        if (
+            state is StereochemistryState.UNASSESSED
+            or result is StereochemistryState.NOT_APPLICABLE
+        ):
+            result = state
+    return result
 
 
 __all__ = [
     "REQUIRED_BACKBONE_ATOM_NAMES",
     "backbone_heavy_atom_completeness_state",
+    "combine_stereochemistry_states",
     "component_support_state",
     "hydrogen_applicability_state",
     "hydrogen_coverage_state",
     "projection_chain_count",
     "sidechain_heavy_atom_completeness_state",
     "stereochemistry_state",
+    "stereochemistry_state_from_report",
 ]

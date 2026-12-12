@@ -1,10 +1,13 @@
 """Ligand-aware interaction facts for canonical structures."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from protrepair.chemistry import ComponentLibrary, build_default_component_library
-from protrepair.diagnostics import ClashPolicy
-from protrepair.diagnostics.clashes import detect_clashes
+from protrepair.diagnostics.clashes import ClashPolicy
+from protrepair.diagnostics.junction_geometry import (
+    Contact,
+    assess_junction_contacts,
+)
 from protrepair.state.structure_axes import (
     ClashObservationMode,
     ClashPresenceState,
@@ -13,19 +16,56 @@ from protrepair.state.structure_axes import (
 from protrepair.state.structure_clash_observation import (
     active_chemistry_readiness_facts,
     clash_state_from_count,
-    polymer_ligand_clashes,
+    is_polymer_ligand_clash,
     total_clash_overlap_angstrom,
     worst_clash_overlap_angstrom,
 )
 from protrepair.state.structure_readiness import StructureChemistryReadinessFacts
 from protrepair.structure.aggregate import ProteinStructure
+from protrepair.structure.labels import AtomRef
 
-__all__ = ["StructureInteractionFacts"]
+
+@dataclass(frozen=True, slots=True)
+class PolymerLigandContactObservation:
+    """Polymer-ligand hits and the projection selected for this snapshot.
+
+    Parameters
+    ----------
+    mode : ClashObservationMode
+        Projection selected by the polymer hydrogen inventory.
+    policy : ClashPolicy
+        Search settings, including overlap tolerances.
+    unavailable : frozenset of AtomRef
+        Atoms unavailable in the full search context, including those outside
+        the reported pairs.
+    hydrogen_inclusive_contacts : tuple of Contact
+        Hits with one polymer and one ligand endpoint, in search order.
+        Each carries its original path evidence. The search excludes H-H pairs.
+    heavy_atom_contacts : tuple of Contact
+        Rows from the same search whose endpoints are both heavy atoms.
+    """
+
+    mode: ClashObservationMode
+    policy: ClashPolicy
+    unavailable: frozenset[AtomRef]
+    hydrogen_inclusive_contacts: tuple[Contact, ...]
+    heavy_atom_contacts: tuple[Contact, ...]
+
+    @property
+    def selected_contacts(self) -> tuple[Contact, ...]:
+        """Return the raw hits counted by the interaction state and score."""
+        if self.mode.is_complete():
+            return self.hydrogen_inclusive_contacts
+        return self.heavy_atom_contacts
 
 
 @dataclass(frozen=True, slots=True)
 class StructureInteractionFacts:
-    """Whole-structure ligand-aware interaction truth without intrinsic axes."""
+    """Whole-structure polymer-ligand contacts and their numeric projections.
+
+    ``from_structure`` always retains the contact observation. Callers that
+    supply only aggregate values cannot reconstruct the supporting pairs.
+    """
 
     carrier: ProteinStructure
     ligand_aware_clash_state: ClashPresenceState
@@ -39,6 +79,9 @@ class StructureInteractionFacts:
     observed_hydrogen_inclusive_ligand_clash_count: int
     observed_hydrogen_inclusive_ligand_worst_overlap_angstrom: float
     observed_hydrogen_inclusive_ligand_total_overlap_angstrom: float
+    ligand_contacts: PolymerLigandContactObservation | None = field(
+        default=None, kw_only=True, repr=False
+    )
 
     @classmethod
     def from_structure(
@@ -60,61 +103,57 @@ class StructureInteractionFacts:
             component_library=library,
             chemistry_readiness_facts=chemistry_readiness_facts,
         )
-        ligand_aware_clashes = polymer_ligand_clashes(
-            detect_clashes(
-                structure,
-                component_library=library,
-                policy=ClashPolicy(
-                    include_hydrogens=False,
-                    include_ligands=True,
-                ),
-            ).clashes
+        _, assessed = assess_junction_contacts(
+            structure,
+            component_library=library,
+            focus_residue_ids=frozenset(
+                site.residue_id for site in structure.constitution.ligands
+            ),
         )
-        hydrogen_inclusive_ligand_clashes = polymer_ligand_clashes(
-            detect_clashes(
-                structure,
-                component_library=library,
-                policy=ClashPolicy(
-                    include_hydrogens=True,
-                    include_ligands=True,
-                ),
-            ).clashes
+        mixed = tuple(
+            row for row in assessed.contacts if is_polymer_ligand_clash(row.hit)
         )
-        canonical_ligand_clashes = ligand_aware_clashes
-        clash_observation_mode = ClashObservationMode.HEAVY_ATOM_LOWER_BOUND
-        if (
-            active_chemistry_facts.hydrogen_coverage_state
-            is HydrogenCoverageState.COMPLETE
-        ):
-            canonical_ligand_clashes = hydrogen_inclusive_ligand_clashes
-            clash_observation_mode = ClashObservationMode.ALL_ATOM_COMPLETE
+        contacts = PolymerLigandContactObservation(
+            mode=(
+                ClashObservationMode.ALL_ATOM_COMPLETE
+                if active_chemistry_facts.hydrogen_coverage_state
+                is HydrogenCoverageState.COMPLETE
+                else ClashObservationMode.HEAVY_ATOM_LOWER_BOUND
+            ),
+            policy=assessed.policy,
+            unavailable=assessed.unavailable,
+            hydrogen_inclusive_contacts=mixed,
+            heavy_atom_contacts=tuple(
+                row for row in mixed if row.hit.is_heavy_pair(structure.constitution)
+            ),
+        )
+
+        heavy = tuple(row.hit for row in contacts.heavy_atom_contacts)
+        inclusive = tuple(row.hit for row in mixed)
+        selected = tuple(row.hit for row in contacts.selected_contacts)
         return cls(
             carrier=structure,
-            ligand_aware_clash_state=clash_state_from_count(
-                len(canonical_ligand_clashes)
-            ),
-            ligand_aware_clash_count=len(canonical_ligand_clashes),
-            ligand_aware_worst_overlap_angstrom=worst_clash_overlap_angstrom(
-                canonical_ligand_clashes
-            ),
-            ligand_aware_total_overlap_angstrom=total_clash_overlap_angstrom(
-                canonical_ligand_clashes
-            ),
-            ligand_aware_clash_observation_mode=clash_observation_mode,
-            observed_heavy_atom_ligand_clash_count=len(ligand_aware_clashes),
+            ligand_contacts=contacts,
+            ligand_aware_clash_state=clash_state_from_count(len(selected)),
+            ligand_aware_clash_count=len(selected),
+            ligand_aware_worst_overlap_angstrom=worst_clash_overlap_angstrom(selected),
+            ligand_aware_total_overlap_angstrom=total_clash_overlap_angstrom(selected),
+            ligand_aware_clash_observation_mode=contacts.mode,
+            observed_heavy_atom_ligand_clash_count=len(heavy),
             observed_heavy_atom_ligand_worst_overlap_angstrom=(
-                worst_clash_overlap_angstrom(ligand_aware_clashes)
+                worst_clash_overlap_angstrom(heavy)
             ),
             observed_heavy_atom_ligand_total_overlap_angstrom=(
-                total_clash_overlap_angstrom(ligand_aware_clashes)
+                total_clash_overlap_angstrom(heavy)
             ),
-            observed_hydrogen_inclusive_ligand_clash_count=(
-                len(hydrogen_inclusive_ligand_clashes)
-            ),
+            observed_hydrogen_inclusive_ligand_clash_count=len(inclusive),
             observed_hydrogen_inclusive_ligand_worst_overlap_angstrom=(
-                worst_clash_overlap_angstrom(hydrogen_inclusive_ligand_clashes)
+                worst_clash_overlap_angstrom(inclusive)
             ),
             observed_hydrogen_inclusive_ligand_total_overlap_angstrom=(
-                total_clash_overlap_angstrom(hydrogen_inclusive_ligand_clashes)
+                total_clash_overlap_angstrom(inclusive)
             ),
         )
+
+
+__all__ = ["PolymerLigandContactObservation", "StructureInteractionFacts"]

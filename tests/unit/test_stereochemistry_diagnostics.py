@@ -16,8 +16,13 @@ from protrepair.diagnostics.stereochemistry import (
 )
 from protrepair.geometry import Vec3
 from protrepair.io import read_structure
+from protrepair.state import (
+    ProteinStructureObservation,
+    StereochemistryState,
+    StructureIntrinsicGeometryFacts,
+)
 from protrepair.structure import ProteinStructure, ResidueSite, StructureConstitution
-from protrepair.structure.labels import ResidueId
+from protrepair.structure.labels import AtomRef, ResidueId
 from protrepair.workflow.contracts import StructureIngressOptions
 
 
@@ -183,6 +188,62 @@ def test_detect_sidechain_stereochemistry_skips_missing_center_atoms() -> None:
     )
 
     assert report.is_empty()
+
+
+@pytest.mark.parametrize("inverted", (False, True))
+def test_stereochemistry_preserves_skipped_centers_beside_measured_ones(
+    inverted: bool,
+) -> None:
+    partial = ResidueId("A", 25)
+    measured = ResidueId("A", 30)
+    source = read_structure(
+        Path("tests/fixtures/corpus/pdb1afc.ent"),
+        policy=StructureIngressOptions().structure_normalization_policy(),
+    )
+    structure = focused_chain_structure(
+        source,
+        chain_id="A",
+        residue_ids={partial, measured},
+        source_name="mixed-centers",
+    ).without_atom_refs((AtomRef(partial, "CG2"),))
+    if inverted:
+        structure = _with_swapped_residue_atom_geometries(
+            structure,
+            residue_id=measured,
+            first_atom_name="OG1",
+            second_atom_name="CG2",
+        )
+
+    report = detect_sidechain_stereochemistry(
+        structure, component_library=build_standard_component_library()
+    )
+    assert report.unassessed_centers == (AtomRef(partial, "CB"),)
+    assert [v.residue_id for v in report.violations] == ([measured] if inverted else [])
+    assert len(report.to_issues()) == int(inverted)
+
+    expected = (
+        StereochemistryState.VIOLATED if inverted else StereochemistryState.UNASSESSED
+    )
+    assert (
+        StructureIntrinsicGeometryFacts.from_structure(structure).stereochemistry_state
+        is expected
+    )
+    assert (
+        ProteinStructureObservation.from_structure(structure).stereochemistry_state
+        is expected
+    )
+    for residue in structure.constitution.iter_residues():
+        scoped = ProteinStructureObservation.from_projection(
+            context_structure=structure, residues=(residue,)
+        )
+        if residue.residue_id == partial:
+            assert scoped.stereochemistry_state is StereochemistryState.UNASSESSED
+        else:
+            assert scoped.stereochemistry_state is (
+                StereochemistryState.VIOLATED
+                if inverted
+                else StereochemistryState.CONSISTENT
+            )
 
 
 def test_focused_stereochemistry_uses_direct_residue_lookup(

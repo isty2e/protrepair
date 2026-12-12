@@ -10,7 +10,6 @@ from protrepair.state import (
     OrientationCorrectionEligibilityState,
     ParserCompatibilityProfile,
     ParserCompatibilityState,
-    StereochemistryState,
     StructureChemistryReadinessFacts,
     StructureCoverageFacts,
     StructureInteractionFacts,
@@ -600,9 +599,8 @@ def _intrinsic_geometry_deficit(
             intrinsic_geometry_facts.orientation_correction_eligibility_state
             is OrientationCorrectionEligibilityState.ELIGIBLE
         ),
-        stereochemistry_violated=(
-            intrinsic_geometry_facts.stereochemistry_state
-            is StereochemistryState.VIOLATED
+        stereochemistry_violated=bool(
+            intrinsic_geometry_facts.stereochemistry_candidate_ids
         ),
         disposition=(
             WorkflowDeficitDisposition.REQUIRED

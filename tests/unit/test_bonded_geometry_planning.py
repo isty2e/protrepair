@@ -1,6 +1,16 @@
 """Bonded-geometry coverage, motion custody, and scope advancement."""
 
+from dataclasses import replace
 from pathlib import Path
+
+import pytest
+from tests.support.correction_state_fixtures import (
+    build_chain,
+    build_residue,
+    build_structure,
+    residue_bond_specs,
+    with_topology_bonds,
+)
 
 from protrepair.chemistry import build_default_component_library
 from protrepair.geometry import Vec3
@@ -19,9 +29,11 @@ from protrepair.workflow.actions.bonded_geometry import (
 from protrepair.workflow.actions.bonded_geometry_motion import BondedGeometryMotion
 from protrepair.workflow.contracts import (
     RequestedGoalSet,
+    RequestedGoalStatus,
     WorkflowTransformRequests,
     requested_process_goal,
 )
+from protrepair.workflow.engine.reporting import evaluate_requested_goal_report
 from protrepair.workflow.planning.action.attempt import WorkflowActionAttempt
 from protrepair.workflow.planning.default_action_registry.bonded_geometry_proposals import (
     next_bonded_geometry_transformer,
@@ -32,6 +44,73 @@ from protrepair.workflow.planning.planner import (
 )
 
 _FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "pdb"
+
+
+@pytest.mark.parametrize(
+    ("carbonyl_bond", "custom_component", "expected_terms", "expected_state"),
+    [
+        pytest.param(
+            True, False, 4, BondedGeometryState.OUTLIERS, id="undefined-angle"
+        ),
+        pytest.param(False, False, 3, None, id="unrealized-bond"),
+        pytest.param(True, True, 0, None, id="nonstock-component"),
+    ],
+)
+def test_zero_length_is_measurable_but_does_not_define_an_angle(
+    carbonyl_bond: bool,
+    custom_component: bool,
+    expected_terms: int,
+    expected_state: BondedGeometryState | None,
+) -> None:
+    rid = ResidueId("A", 10)
+    gly = build_residue("GLY", "A", 10, ("N", "CA", "C", "O"))
+    source = build_structure("glycine", (build_chain("A", (gly,)),))
+    bonds = (("N", "CA"), ("CA", "C"))
+    if carbonyl_bond:
+        bonds = (*bonds, ("C", "O"))
+    source = with_topology_bonds(source, *residue_bond_specs(rid, bonds))
+    carbon = source.constitution.atom_index(AtomRef(rid, "C"))
+    oxygen = source.constitution.atom_index(AtomRef(rid, "O"))
+    source = apply_position_updates(
+        source, moved_positions={oxygen: source.geometry.atom_geometry(carbon).position}
+    )
+    library = build_default_component_library()
+    if custom_component:
+        stock = library.require("GLY")
+        library = library.with_template(
+            replace(stock, definition=replace(stock.definition, aliases=("CUSTOM",)))
+        )
+
+    observation = StructureChemistryObservation(source, component_library=library)
+    report = observation.bonded_geometry.report
+    (outlier,) = report.bond_length_outliers
+    assert outlier.observed_distance_angstrom == 0.0
+    assert not report.bond_angle_outliers
+
+    scope = ResidueSetScope((rid,))
+    geometry = observation.bonded_geometry_for_scopes((scope,))
+    assert geometry.assessed_term_count == expected_terms
+    assert geometry.unassessed_residue_ids == (rid,)
+    missing, excess = geometry.branch_preference()
+    assert missing == 1
+    assert (excess > 0) is (expected_state is BondedGeometryState.OUTLIERS)
+
+    goal = requested_process_goal(
+        scope=scope, value=BondedGeometryState.WITHIN_TOLERANCE
+    )
+    plan = plan_workflow_actions(
+        source,
+        requested_goals=RequestedGoalSet((goal,)),
+        transform_requests=WorkflowTransformRequests(),
+        component_library=library,
+    )
+    assert not plan.transformers
+    outcome = evaluate_requested_goal_report(
+        source, requested_goals=(goal,), component_library=library
+    ).outcome_for(goal)
+    assert outcome is not None and outcome.status is RequestedGoalStatus.UNMET
+    assert outcome.observed_state is expected_state
+    assert outcome.blocking_scopes == (scope,)
 
 
 def test_unresolved_histidine_is_not_complete_bonded_geometry() -> None:
@@ -254,8 +333,12 @@ def test_rebinding_checks_coverage_on_the_current_snapshot() -> None:
     assert before.unassessed_residue_ids == (rid,)
     assert before.branch_preference() == (1, 0.0)
 
-    after = observation.for_structure(read_structure(path)).bonded_geometry_for_scopes(
-        (scope,)
-    )
+    rebound = observation.for_structure(read_structure(path))
+    empty = rebound.bonded_geometry_for_scopes(())
+    assert empty.assessed_term_count == 0
+    assert empty.observed_state() is None
+    assert empty.branch_preference() == (0, 0.0)
+
+    after = rebound.bonded_geometry_for_scopes((scope,))
     assert after.observed_state() is BondedGeometryState.WITHIN_TOLERANCE
     assert after.branch_preference() == (0, 0.0)

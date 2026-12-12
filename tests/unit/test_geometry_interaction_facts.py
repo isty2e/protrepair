@@ -1,5 +1,6 @@
 """Unit tests for intrinsic-geometry and interaction fact owners."""
 
+from dataclasses import replace
 from math import sqrt
 from pathlib import Path
 
@@ -16,26 +17,50 @@ from tests.support.refinement_benchmarks import load_case_structure
 from tests.support.refinement_cases import REFINEMENT_BENCHMARK_CASES
 from typing_extensions import assert_type
 
-from protrepair.chemistry import ComponentLibrary, build_default_component_library
+from protrepair import process_structure
+from protrepair.chemistry import (
+    ComponentLibrary,
+    UnknownElementRadiusError,
+    build_default_component_library,
+)
 from protrepair.diagnostics import ClashPolicy, ClashReport, detect_clashes
+from protrepair.diagnostics.clash_pair_generation import PreparedAtomSitePairIndex
 from protrepair.diagnostics.clash_topology_rules import ClashTopologyAtomSite
+from protrepair.diagnostics.clashes import ClashDetectionContext
 from protrepair.diagnostics.parser_readability import (
     RDKitNoConectSanitizeReadabilityMetrics,
 )
 from protrepair.geometry import Vec3
 from protrepair.io import FileFormat, read_structure
+from protrepair.scope import ResidueSetScope, WholeStructureScope
 from protrepair.state import (
     ClashObservationMode,
     ClashPresenceState,
+    ClashState,
+    HydrogenCoverageState,
     OrientationCorrectionEligibilityState,
     ParserCompatibilityProfile,
     ParserCompatibilityState,
+    PolymerLigandContactObservation,
     StereochemistryState,
+    StructureChemistryReadinessFacts,
     StructureInteractionFacts,
     StructureIntrinsicGeometryFacts,
     StructureParserCompatibilityFacts,
+    derive_projection_coverage_and_chemistry_readiness_facts,
 )
-from protrepair.structure import ProteinStructure
+from protrepair.state.chemistry_observation import StructureChemistryObservation
+from protrepair.state.structure_clash_observation import (
+    active_chemistry_readiness_facts,
+    polymer_ligand_clashes,
+)
+from protrepair.structure import AtomRef, ProteinStructure
+from protrepair.structure.backbone_availability import (
+    BackboneAvailability,
+    BackbonePlacement,
+    backbone_repair_run,
+)
+from protrepair.structure.bound_peptide_ports import BoundPeptidePorts, peptide_port_run
 from protrepair.structure.labels import ResidueId
 from protrepair.transformer.completion.hydrogen import add_hydrogens
 from protrepair.transformer.completion.hydrogen.rotatable import (
@@ -43,7 +68,31 @@ from protrepair.transformer.completion.hydrogen.rotatable import (
     rotatable_hydrogen_placement_spec,
 )
 from protrepair.transformer.completion.shared.domain import CompletionResiduePayload
+from protrepair.transformer.continuous.binding_policy import (
+    RecommendedContinuousRelaxationBinding,
+)
+from protrepair.transformer.local import LocalScopeSpec
+from protrepair.transformer.refinement.spec import RepairRefinementSpec
 from protrepair.workflow.contracts import StructureIngressOptions
+from protrepair.workflow.contracts.planning import (
+    WorkflowLigandContextMode,
+    WorkflowPlanningContext,
+    WorkflowPlanningPhase,
+)
+from protrepair.workflow.contracts.policies import LigandPolicy
+from protrepair.workflow.contracts.request import (
+    WorkflowTransformRequests,
+    requested_process_goal,
+)
+from protrepair.workflow.contracts.result import (
+    RequestedGoalStatus,
+    WorkflowBranchOutcome,
+    WorkflowBranchStatus,
+    WorkflowPhaseStatus,
+)
+from protrepair.workflow.planning.assessment.goal_support import (
+    observed_requested_goal_value,
+)
 from protrepair.workflow.planning.intrinsic_geometry import (
     derive_structure_intrinsic_geometry_facts,
 )
@@ -380,6 +429,413 @@ def test_interaction_facts_use_one_canonical_burden_with_observation_detail() ->
         hydrogen_facts.observed_hydrogen_inclusive_ligand_total_overlap_angstrom
         > hydrogen_facts.observed_heavy_atom_ligand_total_overlap_angstrom
     )
+
+
+@pytest.mark.parametrize("isotope", ["H", "D", "T"])
+def test_mixed_contacts_match_separate_searches_for_hydrogen_isotopes(
+    isotope: str,
+) -> None:
+    polymer = residue_payload(
+        component_id="GLY",
+        residue_id=ResidueId("A", 1),
+        atoms=(
+            atom_payload("CA", "C", Vec3(0, 0, 0)),
+            atom_payload("HA2", isotope, Vec3(1, 0, 0)),
+        ),
+    )
+    ligand = build_ligand_residue(
+        "L",
+        1,
+        (
+            atom_payload("C1", "C", Vec3(1, 1.5, 0)),
+            atom_payload("H1", isotope, Vec3(0, 1.5, 0)),
+        ),
+    )
+    source = build_structure(
+        chains=(chain_payload("A", (polymer,)),),
+        ligands=(ligand,),
+        source_format=FileFormat.PDB,
+        source_name="isotope-contacts",
+    )
+    library = build_default_component_library()
+    observed = StructureInteractionFacts.from_structure(
+        source, component_library=library
+    ).ligand_contacts
+    assert observed is not None
+    assert len(observed.hydrogen_inclusive_contacts) == 3
+    assert len(observed.heavy_atom_contacts) == 1
+    for include_h, contacts in (
+        (True, observed.hydrogen_inclusive_contacts),
+        (False, observed.heavy_atom_contacts),
+    ):
+        report = detect_clashes(
+            source,
+            component_library=library,
+            policy=ClashPolicy(include_ligands=True, include_hydrogens=include_h),
+        )
+        assert tuple(row.hit for row in contacts) == polymer_ligand_clashes(
+            report.clashes
+        )
+
+
+def _serine_contact(*, distant: bool = False, element: str = "C") -> ProteinStructure:
+    structure = add_hydrogens(_build_serine_window_structure()).structure
+    ser = structure.residue_geometry(
+        structure.constitution.residue_index(ResidueId("A", 17))
+    )
+    position = (
+        Vec3(35, 50, 35)
+        if distant
+        else Vec3.from_iterable(
+            h + 1.78 * (h - c)
+            for h, c in zip(ser.position("HB1"), ser.position("CB"), strict=True)
+        )
+    )
+    site, geometry, charges = build_ligand_residue(
+        "L", 1, (atom_payload("C1", element, position),)
+    )
+    return structure.with_ligand_facets(
+        ligand_sites=(site,),
+        ligand_geometries=(geometry,),
+        ligand_formal_charge_payloads=(charges,),
+    )
+
+
+def _branch(
+    structure: ProteinStructure,
+    mode: WorkflowLigandContextMode = WorkflowLigandContextMode.CONSIDER_IF_PRESENT,
+) -> WorkflowBranchOutcome:
+    result = process_structure(
+        structure,
+        ingress=StructureIngressOptions(ligand_policy=LigandPolicy.KEEP),
+        planning_context=WorkflowPlanningContext(ligand_context_mode=mode),
+    )
+    assert result.structure.geometry == structure.geometry
+    assert result.branch_report is not None
+    return result.branch_report.preferred_outcome()
+
+
+def test_branch_and_deferred_phase_share_one_ligand_search(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    structure = _serine_contact()
+    searches: list[tuple[bool, frozenset[ResidueId] | None]] = []
+    original = ClashDetectionContext.detect_clashes
+
+    def record(
+        self: ClashDetectionContext,
+        *,
+        focus_residue_ids: frozenset[ResidueId] | None = None,
+        prepared_pair_index: PreparedAtomSitePairIndex | None = None,
+    ) -> ClashReport:
+        if self.policy.include_ligands:
+            searches.append((self.policy.include_hydrogens, focus_residue_ids))
+        return original(
+            self,
+            focus_residue_ids=focus_residue_ids,
+            prepared_pair_index=prepared_pair_index,
+        )
+
+    monkeypatch.setattr(ClashDetectionContext, "detect_clashes", record)
+    outcome = _branch(structure)
+    assert outcome.branch_quality_score.ligand_aware_clash_count == 1
+    phase = outcome.phase_report.outcome_for(
+        WorkflowPlanningPhase.INTERACTION_AWARE_CORRECTION
+    )
+    assert phase is not None and phase.status is WorkflowPhaseStatus.UNRESOLVED
+    assert searches == [(True, frozenset({ResidueId("L", 1)}))]
+
+    ignored = _branch(structure, WorkflowLigandContextMode.IGNORE)
+    phase = ignored.phase_report.outcome_for(
+        WorkflowPlanningPhase.INTERACTION_AWARE_CORRECTION
+    )
+    assert phase is not None and phase.status is WorkflowPhaseStatus.NOT_APPLICABLE
+    assert len(searches) == 1
+    assert ignored.ligand_contacts is None
+    assert ignored.branch_quality_score.ligand_aware_clash_count == 0
+
+    # With a repair request, the planner needs the same contacts before scoring.
+    searches.clear()
+    limited = process_structure(
+        structure,
+        ingress=StructureIngressOptions(ligand_policy=LigandPolicy.KEEP),
+        planning_context=WorkflowPlanningContext(
+            ligand_context_mode=WorkflowLigandContextMode.CONSIDER_IF_PRESENT,
+            max_speculative_nodes=1,
+        ),
+        transform_requests=WorkflowTransformRequests(
+            repair_refinement=RepairRefinementSpec(
+                scope_spec=LocalScopeSpec.from_residues((ResidueId("A", 17),)),
+                binding=RecommendedContinuousRelaxationBinding(),
+            )
+        ),
+    )
+    assert limited.branch_report is not None
+    frontier = limited.branch_report.preferred_outcome()
+    assert frontier.status is WorkflowBranchStatus.FRONTIER
+    assert frontier.ligand_contacts == outcome.ligand_contacts
+    assert searches == [(True, frozenset({ResidueId("L", 1)}))]
+
+
+@pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize("distant", [False, True])
+def test_branch_preserves_hydrogen_hits_even_when_only_heavy_atoms_count(
+    partial: bool, distant: bool
+) -> None:
+    structure = _serine_contact(distant=distant)
+    if partial:
+        structure = structure.without_atom_refs((AtomRef(ResidueId("A", 16), "HA"),))
+    outcome = _branch(structure)
+    contacts = assert_type(
+        outcome.ligand_contacts, PolymerLigandContactObservation | None
+    )
+    assert contacts is not None
+    assert contacts.mode is (
+        ClashObservationMode.HEAVY_ATOM_LOWER_BOUND
+        if partial
+        else ClashObservationMode.ALL_ATOM_COMPLETE
+    )
+    assert contacts.heavy_atom_contacts == ()
+    assert contacts.unavailable == frozenset()
+    hits = contacts.hydrogen_inclusive_contacts
+    assert [(c.hit.left_atom_name, c.hit.right_atom_name) for c in hits] == (
+        [] if distant else [("HB1", "C1")]
+    )
+    assert contacts.selected_contacts == (() if partial else hits)
+    score = outcome.branch_quality_score
+    assert score.ligand_aware_clash_count == len(contacts.selected_contacts)
+    expected = hits[0].hit.overlap_angstrom if not (distant or partial) else 0.0
+    assert score.ligand_aware_worst_overlap_angstrom == expected
+    assert score.ligand_aware_total_overlap_angstrom == expected
+    phase = outcome.phase_report.outcome_for(
+        WorkflowPlanningPhase.INTERACTION_AWARE_CORRECTION
+    )
+    assert phase is not None
+    assert phase.status is (
+        WorkflowPhaseStatus.UNRESOLVED if expected else WorkflowPhaseStatus.CLEAR
+    )
+
+
+def _projection(
+    observation: StructureChemistryObservation, *ids: ResidueId
+) -> ClashState:
+    value, _, _ = observed_requested_goal_value(
+        observation,
+        snapshot=None,
+        boundary_facts=None,
+        goal=requested_process_goal(scope=ResidueSetScope(ids), value=ClashState.NONE),
+    )
+    assert isinstance(value, ClashState)
+    return value
+
+
+def test_whole_clashes_reuse_current_readiness_only_on_its_carrier() -> None:
+    source = _serine_contact()
+    library = build_default_component_library()
+    whole = StructureChemistryReadinessFacts.from_structure(
+        source, component_library=library
+    )
+    assert (
+        active_chemistry_readiness_facts(
+            source, component_library=library, chemistry_readiness_facts=whole
+        )
+        is whole
+    )
+    with pytest.raises(ValueError, match="same structure"):
+        StructureInteractionFacts.from_structure(
+            _serine_contact(distant=True), chemistry_readiness_facts=whole
+        )
+
+
+@pytest.mark.parametrize("hint", ("empty", "serine", "other_library", "edited"))
+def test_whole_clashes_do_not_use_incompatible_hydrogen_coverage(hint: str) -> None:
+    source = _serine_contact().without_atom_refs((AtomRef(ResidueId("A", 16), "HA"),))
+    if hint == "edited":
+        readiness = replace(
+            StructureChemistryReadinessFacts.from_structure(source),
+            hydrogen_coverage_state=HydrogenCoverageState.COMPLETE,
+        )
+    elif hint == "other_library":
+        readiness = StructureChemistryReadinessFacts.from_structure(
+            source, component_library=ComponentLibrary()
+        )
+    else:
+        ser = source.chain_site("A").residue(ResidueId("A", 17))
+        _, readiness = derive_projection_coverage_and_chemistry_readiness_facts(
+            context_structure=source, residues=() if hint == "empty" else (ser,)
+        )
+    assert readiness.hydrogen_coverage_state is HydrogenCoverageState.COMPLETE
+
+    mixed = StructureInteractionFacts.from_structure(
+        source, chemistry_readiness_facts=readiness
+    )
+    assert mixed.ligand_contacts is not None
+    assert mixed.ligand_contacts.mode is ClashObservationMode.HEAVY_ATOM_LOWER_BOUND
+    assert len(mixed.ligand_contacts.hydrogen_inclusive_contacts) == 1
+    assert not mixed.ligand_contacts.selected_contacts
+    assert mixed.ligand_aware_clash_count == 0
+    intrinsic = StructureIntrinsicGeometryFacts.from_structure(
+        source, chemistry_readiness_facts=readiness
+    )
+    assert (
+        intrinsic.protein_self_clash_observation_mode
+        is ClashObservationMode.HEAVY_ATOM_LOWER_BOUND
+    )
+
+
+def test_ligand_focus_differs_from_a_residue_projection() -> None:
+    source = _serine_contact()
+    observation = StructureChemistryObservation(source)
+    ser, ligand = ResidueId("A", 17), ResidueId("L", 1)
+    assert _projection(observation, ser) is ClashState.NONE
+    assert _projection(observation, ligand) is ClashState.NONE
+    assert _projection(observation, ser, ligand) is ClashState.PRESENT
+    assert observation.interaction_facts.ligand_aware_clash_count == 1
+
+    # A measurable projection does not add a workflow capability.
+    goal = requested_process_goal(
+        scope=ResidueSetScope((ser, ligand)), value=ClashState.NONE
+    )
+    result = process_structure(
+        source,
+        ingress=StructureIngressOptions(ligand_policy=LigandPolicy.KEEP),
+        requested_goals=(goal,),
+    )
+    assert result.requested_goal_report is not None
+    (reported,) = result.requested_goal_report.outcomes
+    assert reported.status is RequestedGoalStatus.UNSUPPORTED
+
+
+def test_unknown_ligand_radius_only_blocks_an_applicable_search() -> None:
+    source = _serine_contact(distant=True, element="X")
+    with pytest.raises(UnknownElementRadiusError):
+        _branch(source)
+    assert _branch(source, WorkflowLigandContextMode.IGNORE).ligand_contacts is None
+    dropped = process_structure(
+        source,
+        planning_context=WorkflowPlanningContext(
+            ligand_context_mode=WorkflowLigandContextMode.CONSIDER_IF_PRESENT
+        ),
+    )
+    assert not dropped.structure.constitution.ligands
+    assert dropped.branch_report is not None
+    assert dropped.branch_report.preferred_outcome().ligand_contacts is None
+
+    observation = StructureChemistryObservation(source)
+    assert _projection(observation, ResidueId("A", 17)) is ClashState.NONE
+    with pytest.raises(UnknownElementRadiusError):
+        _projection(observation, ResidueId("A", 17), ResidueId("L", 1))
+
+
+@pytest.fixture(scope="module")
+def capped_peptide() -> ProteinStructure:
+    path = Path(__file__).parents[1] / "fixtures/pdb/linked-caps/openmm-heavy.pdb"
+    return process_structure(
+        path,
+        ingress=StructureIngressOptions(ligand_policy=LigandPolicy.KEEP),
+        requested_goals=(
+            requested_process_goal(
+                scope=WholeStructureScope(), value=HydrogenCoverageState.COMPLETE
+            ),
+        ),
+    ).structure
+
+
+def test_interaction_cache_tracks_peptide_port_entry_and_exit(
+    capped_peptide: ProteinStructure,
+) -> None:
+    observation = StructureChemistryObservation(capped_peptide)
+    outside = observation.interaction_facts
+    assert outside.ligand_aware_clash_state is ClashPresenceState.PRESENT
+
+    with peptide_port_run(BoundPeptidePorts.bind(capped_peptide)):
+        inside = StructureInteractionFacts.from_structure(capped_peptide)
+        assert inside.ligand_aware_clash_state is ClashPresenceState.NONE
+        observed = observation.interaction_facts
+        assert observed == inside
+        assert observation.interaction_facts is observed
+
+    assert observation.interaction_facts == outside
+
+
+def test_interaction_mode_rechecks_hydrogen_requirements_when_a_link_is_lost(
+    capped_peptide: ProteinStructure,
+) -> None:
+    gly, ala = ResidueId("A", 2), ResidueId("A", 3)
+    source = capped_peptide.without_atom_refs((AtomRef(ala, "H"),))
+    observation = StructureChemistryObservation(source)
+    original = observation.hydrogen_expectation_model
+    _, outside = observation.whole_structure_facts()
+    before = observation.interaction_facts
+    assert (
+        before.ligand_aware_clash_observation_mode
+        is ClashObservationMode.HEAVY_ATOM_LOWER_BOUND
+    )
+
+    ca = AtomRef(gly, "CA")
+    refusal = BackbonePlacement("GLY", frozenset({"CA"}), {}, "unresolved", ca)
+    binding = BackboneAvailability(source, {gly: (refusal,)}, lambda _: {})
+    with backbone_repair_run(binding):
+        fresh = StructureInteractionFacts.from_structure(source)
+        assert (
+            fresh.ligand_aware_clash_observation_mode
+            is not before.ligand_aware_clash_observation_mode
+        )
+        assert observation.interaction_facts == fresh
+        assert (
+            StructureInteractionFacts.from_structure(
+                source, chemistry_readiness_facts=outside
+            )
+            == fresh
+        )
+        _, inside = observation.whole_structure_facts()
+        seeded = StructureChemistryObservation(
+            source, hydrogen_expectation_model=original
+        )
+        assert seeded.interaction_facts == fresh
+
+    assert observation.interaction_facts == before
+    assert (
+        StructureInteractionFacts.from_structure(
+            source, chemistry_readiness_facts=inside
+        )
+        == before
+    )
+
+
+def test_interaction_cache_tracks_pose_and_backbone_availability() -> None:
+    source = _serine_contact(distant=True)
+    original = StructureChemistryObservation(source)
+    assert original.interaction_facts.ligand_aware_clash_count == 0
+
+    ser, ligand = ResidueId("A", 17), ResidueId("L", 1)
+    point = source.residue_geometry(source.constitution.residue_index(ser)).position(
+        "CA"
+    )
+    geometry = source.residue_geometry(source.constitution.residue_index(ligand))
+    moved = geometry.with_atom_geometry(
+        "C1", geometry.atom_geometry("C1").with_position(point)
+    )
+    carrier = source.with_updated_residue_geometries(((ligand, moved),))
+    observation = original.for_structure(carrier)
+    positioned = observation.interaction_facts
+    assert positioned.ligand_contacts is not None
+    assert any(
+        c.hit.left_atom_name == "CA"
+        for c in positioned.ligand_contacts.selected_contacts
+    )
+
+    ca = AtomRef(ser, "CA")
+    refusal = BackbonePlacement("SER", frozenset({"CA"}), {}, "unresolved", ca)
+    binding = BackboneAvailability(carrier, {ser: (refusal,)}, lambda _: {})
+    with backbone_repair_run(binding):
+        partial = observation.interaction_facts.ligand_contacts
+        assert partial is not None
+        assert ca in partial.unavailable
+        assert not any(c.hit.left_atom_name == "CA" for c in partial.selected_contacts)
+
+    assert observation.interaction_facts.ligand_contacts == positioned.ligand_contacts
+    assert original.interaction_facts.ligand_aware_clash_count == 0
 
 
 def _focused_chain_structure(

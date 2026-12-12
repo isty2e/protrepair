@@ -6,15 +6,15 @@ from dataclasses import dataclass
 
 from protrepair.chemistry import ComponentLibrary
 from protrepair.diagnostics import (
-    SidechainStereochemistryViolation,
     StereochemistryReport,
+    TetrahedralViolation,
     detect_sidechain_stereochemistry,
 )
 from protrepair.diagnostics.events import RepairEvent, ValidationIssue
 from protrepair.diagnostics.kinds import RepairEventKind
 from protrepair.errors import ResidueNotFoundError
 from protrepair.structure.aggregate import ProteinStructure
-from protrepair.structure.labels import ResidueId
+from protrepair.structure.labels import AtomRef, ResidueId
 from protrepair.transformer.completion.shared.domain import CompletionResiduePayload
 from protrepair.transformer.result import TransformationResult
 
@@ -23,20 +23,16 @@ from protrepair.transformer.result import TransformationResult
 class StereochemistryCorrectionBatch:
     """Canonical batch of localized stereochemistry corrections."""
 
-    violations_by_residue: Mapping[
-        ResidueId, tuple[SidechainStereochemistryViolation, ...]
-    ]
+    violations_by_residue: Mapping[ResidueId, tuple[TetrahedralViolation, ...]]
 
     @classmethod
     def from_violations(
         cls,
-        violations: tuple[SidechainStereochemistryViolation, ...],
+        violations: tuple[TetrahedralViolation, ...],
     ) -> "StereochemistryCorrectionBatch":
         """Group stereochemistry violations into one canonical correction batch."""
 
-        grouped: dict[ResidueId, list[SidechainStereochemistryViolation]] = defaultdict(
-            list
-        )
+        grouped: dict[ResidueId, list[TetrahedralViolation]] = defaultdict(list)
         for violation in violations:
             grouped[violation.residue_id].append(violation)
 
@@ -143,29 +139,87 @@ class StereochemistryCorrectionBatch:
         original_structure: ProteinStructure,
         heavy_repair_result: TransformationResult,
         component_library: ComponentLibrary,
-    ) -> TransformationResult:
-        """Return the finalized stereochemistry-correction result."""
+    ) -> tuple[TransformationResult, frozenset[ResidueId]]:
+        """Publish only independently verified corrections.
 
-        merged_structure = self.merged_structure(
-            original_structure=original_structure,
-            corrected_heavy_structure=heavy_repair_result.structure,
+        Parameters
+        ----------
+        original_structure : ProteinStructure
+            Source of all residues whose correction is not retained.
+        heavy_repair_result : TransformationResult
+            Proposed heavy atoms after rebuilding the selected subtrees.
+        component_library : ComponentLibrary
+            The same templates used to identify the original violations.
+
+        Returns
+        -------
+        tuple[TransformationResult, frozenset[ResidueId]]
+            Verified structure and events, and the residues eligible for H restoration.
+        """
+
+        retained = self
+        targets = self.corrected_residue_ids()
+        while True:
+            merged = retained.merged_structure(
+                original_structure=original_structure,
+                corrected_heavy_structure=heavy_repair_result.structure,
+            )
+            report = detect_sidechain_stereochemistry(
+                merged, component_library=component_library, residue_ids=targets
+            )
+            confirmed = retained._confirmed_rebuilds(original_structure, merged, report)
+            if confirmed == retained:
+                break
+            # Restoring a neighbor can invalidate a modeled backbone on this branch.
+            # Each retry removes at least one residue and never proposes new atoms.
+            retained = confirmed
+
+        selected = retained.corrected_residue_ids()
+        heavy_repairs = tuple(
+            event
+            for event in heavy_repair_result.repairs
+            if event.residue_id in selected
         )
-        remaining_report = detect_sidechain_stereochemistry(
-            merged_structure,
+        correction_repairs = retained._correction_repairs(
+            corrected_heavy_structure=merged,
             component_library=component_library,
-            residue_ids=self.corrected_residue_ids(),
-        )
-        remaining_issues = self.remaining_issues(remaining_report)
-        correction_repairs = self.correction_repairs(
-            corrected_heavy_structure=heavy_repair_result.structure,
-            component_library=component_library,
-            remaining_issues=remaining_issues,
         )
         return TransformationResult(
-            structure=merged_structure,
-            repairs=(*heavy_repair_result.repairs, *correction_repairs),
-            issues=(*heavy_repair_result.issues, *remaining_issues),
+            structure=merged,
+            repairs=(*heavy_repairs, *correction_repairs),
+            issues=(*heavy_repair_result.issues, *self.remaining_issues(report)),
+        ), selected
+
+    def _confirmed_rebuilds(
+        self,
+        original: ProteinStructure,
+        merged: ProteinStructure,
+        report: StereochemistryReport,
+    ) -> "StereochemistryCorrectionBatch":
+        passed = frozenset(report.consistent_centers).difference(
+            report.unassessed_centers
         )
+        failed = {violation.residue_id for violation in report.violations}
+        confirmed = {}
+        for rid, violations in self.violations_by_residue.items():
+            if rid in failed or any(
+                AtomRef(rid, violation.center_atom_name) not in passed
+                for violation in violations
+            ):
+                continue
+            before = original.constitution.residue_site_at(
+                original.constitution.residue_index(rid)
+            )
+            after = merged.constitution.residue_site_at(
+                merged.constitution.residue_index(rid)
+            )
+            sites = frozenset(after.atom_sites)
+            if before.component_id == after.component_id and all(
+                atom.is_hydrogen() or atom in sites for atom in before.atom_sites
+            ):
+                confirmed[rid] = violations
+
+        return StereochemistryCorrectionBatch(confirmed)
 
     def remaining_issues(
         self,
@@ -180,25 +234,16 @@ class StereochemistryCorrectionBatch:
             if issue.residue_id in corrected_residue_ids
         )
 
-    def correction_repairs(
+    def _correction_repairs(
         self,
         *,
         corrected_heavy_structure: ProteinStructure,
         component_library: ComponentLibrary,
-        remaining_issues: tuple[ValidationIssue, ...],
     ) -> tuple[RepairEvent, ...]:
-        """Return successful stereochemistry correction events for this batch."""
+        """Record corrections only for the verified subset."""
 
-        failed_residue_ids = {
-            issue.residue_id
-            for issue in remaining_issues
-            if issue.residue_id is not None
-        }
         repairs: list[RepairEvent] = []
         for residue_id, violations in self.violations_by_residue.items():
-            if residue_id in failed_residue_ids:
-                continue
-
             corrected_residue = _completion_payload_for_structure(
                 corrected_heavy_structure,
                 residue_id,
@@ -231,7 +276,7 @@ class StereochemistryCorrectionBatch:
         residue: CompletionResiduePayload,
         *,
         component_library: ComponentLibrary,
-        violations: tuple[SidechainStereochemistryViolation, ...],
+        violations: tuple[TetrahedralViolation, ...],
     ) -> tuple[str, ...]:
         """Return subtree atoms that should be rebuilt for one corrected residue."""
 

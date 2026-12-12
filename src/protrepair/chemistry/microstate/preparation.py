@@ -9,7 +9,6 @@ from protrepair.chemistry.component.library import ComponentLibrary
 from protrepair.chemistry.component.semantics import HydrogenSemantics
 from protrepair.chemistry.component.template import ResidueTemplate
 from protrepair.chemistry.microstate.bound_protonation import (
-    BoundSiteProtonations,
     active_site_protonations,
     requested_site,
 )
@@ -20,6 +19,7 @@ from protrepair.chemistry.microstate.catalog import (
 )
 from protrepair.chemistry.microstate.context import (
     AminoAcidMicrostateContext,
+    PolymerChemistryBindings,
     PolymerMicrostateContext,
 )
 from protrepair.chemistry.microstate.graph import MicrostateGraph
@@ -51,10 +51,6 @@ from protrepair.chemistry.retained_non_polymer.template_binding import (
     RetainedTemplateBinding,
 )
 from protrepair.structure.aggregate import ProteinStructure
-from protrepair.structure.bound_peptide_ports import (
-    BoundPeptidePorts,
-    active_peptide_ports,
-)
 from protrepair.structure.constitution import AtomSite, ResidueSite
 from protrepair.structure.disulfide import (
     disulfide_atom_ref_pair,
@@ -513,8 +509,7 @@ class AminoAcidPreparation:
     component_library: ComponentLibrary
     _disulfides: frozenset[ResidueId]
     _coordinate_dependent: bool
-    _site_binding: BoundSiteProtonations | None
-    _peptide_ports: BoundPeptidePorts | None
+    _bindings: PolymerChemistryBindings
     _cysteine_adducts: Mapping[ResidueId, CysteineMichaelAdductBinding]
     _requests: Mapping[
         tuple[ResidueId, PolymerChemicalSite], MicrostateConstraints | None
@@ -542,9 +537,7 @@ class AminoAcidPreparation:
         requested = {} if requests is None else dict(requests)
         selections = MappingProxyType(dict(retained_selections or {}))
         excluded = frozenset(excluded_retained_residue_ids)
-        binding = active_site_protonations()
-        object.__setattr__(self, "_site_binding", binding)
-        object.__setattr__(self, "_peptide_ports", active_peptide_ports())
+        object.__setattr__(self, "_bindings", PolymerChemistryBindings())
         pending = dict(requested)
         adducts = {}
         coordinate_dependent_adducts = False
@@ -697,7 +690,8 @@ class AminoAcidPreparation:
         object.__setattr__(
             self,
             "_coordinate_dependent",
-            binding is not None
+            self._bindings.protonations is not None
+            or self._bindings.backbone is not None
             or bool(unresolved_histidines)
             or coordinate_dependent_adducts
             or coordinate_dependent_retained
@@ -791,8 +785,7 @@ class AminoAcidPreparation:
             and self.component_library is component_library
             and self._requests == requested
             and self._retained_selections == selections
-            and self._site_binding is active_site_protonations()
-            and self._peptide_ports is active_peptide_ports()
+            and self._bindings.is_current()
         ):
             return self
         return AminoAcidPreparation(
@@ -814,10 +807,9 @@ class AminoAcidPreparation:
         """
         source = self.context.source
         return (
-            self._site_binding is active_site_protonations()
-            and self._peptide_ports is active_peptide_ports()
+            self._bindings.is_current()
             and (
-                self._site_binding is None
+                self._bindings.protonations is None
                 or source.polymer_blueprint == structure.polymer_blueprint
             )
             and source.constitution == structure.constitution
@@ -1173,7 +1165,7 @@ class AminoAcidPreparation:
             Targets not reserved for a caller's site-specific write.
         """
         targets = self.targets_for(residue_id)
-        if self._site_binding is None:
+        if self._bindings.protonations is None:
             return targets
         return tuple(target for target in targets if not target.is_requested())
 

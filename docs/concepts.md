@@ -77,8 +77,17 @@ no state-independent closure target. If the observed anchors cannot accommodate
 a closure, completion leaves those atoms absent and reports a placement warning
 rather than moving the anchors. The workflow may keep the unchanged source
 instead; a complete-atom goal then remains unmet, with no automatic packing rescue.
-Explicit orphan-fragment rebuilding and later packing or refinement are separate
-operations that may change existing coordinates.
+
+When a missing atom disconnects part of a residue, heavy-atom completion may
+temporarily remove that fragment to rebuild it. If the rebuild fails, the
+residue keeps its original heavy atoms and the workflow discards any additions
+from that attempt, including atoms copied from a reference. For example, a
+missing carbonyl C can prevent repair, but the original O stays in place.
+The failed attempt does not undo earlier repairs to other residues.
+
+If no fragment was removed, completion can keep atoms it placed before a later
+placement failed. A successful fragment rebuild, packing or refinement can
+change existing coordinates.
 
 The workflow may evaluate more than one candidate result. Candidate preference
 considers requested-goal satisfaction together with hard errors, parser
@@ -119,9 +128,12 @@ Local candidate comparison puts confirmed parser failure first, then observed
 noncanonical parser bonds, steric clashes and overlap, and soft contact proxies.
 Unknown parser status is not evidence of success or failure. Equal quality is
 not regression, and a local improvement need not fix a remote parser failure.
-Existing checks for new stereo violations and severe restraint-backed bond
-distortion still apply. This is endpoint assessment, not selection of additional
-intermediate optimization frames.
+An increase in the number of stereo violations or severe restraint-backed
+bond length outliers vetoes the candidate even if it ranks better. On
+rejection, the diagnostic also identifies an example of a severe bond
+with no matching severe finding in the parent or a larger deviation from
+the same target, if present. The checks apply to endpoints, not intermediate
+optimization frames.
 
 When preparation moves atoms but no assessed prepared or seeded endpoint strictly
 improves the parent under the common quality order, local refinement retries

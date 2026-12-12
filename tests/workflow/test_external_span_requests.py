@@ -21,6 +21,9 @@ from protrepair.scope import AbsentResidueSpanScope, WholeStructureScope
 from protrepair.state import BackboneHeavyAtomCompletenessState
 from protrepair.structure import AtomRef, ProteinStructure, ResidueId
 from protrepair.structure.peptide import are_peptide_adjacent
+from protrepair.workflow.actions.external_span_reconstruction import (
+    ExternalSpanReconstructionTransformer,
+)
 from protrepair.workflow.contracts import (
     ExternalSpanReconstructionReport,
     ExternalSpanReconstructionSpec,
@@ -97,6 +100,55 @@ def _report(result: ProcessResult) -> ExternalSpanReconstructionReport:
     report = result.external_span_reconstruction_report
     assert report is not None
     return report
+
+
+def test_later_stereo_violation_on_a_graft_keeps_the_span_origins(
+    donor_rows: tuple[str, ...], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fragment = tuple(row for row in donor_rows if 5 <= int(row[22:26]) <= 9)
+    thr = ResidueId("A", 7)
+    source = _read_rows(tuple(row for row in fragment if int(row[22:26]) != 7))
+    request = _span_request(_read_rows(fragment), thr)
+    graft = ExternalSpanReconstructionTransformer.execute
+
+    def invert_after_graft(self, carrier, *, context):
+        # Inverted donors are rejected, so perturb only the accepted graft.
+        accepted = graft(self, carrier, context=context)
+        structure = accepted.structure
+        geometry = structure.residue_geometry(structure.constitution.residue_index(thr))
+        inverted = geometry.with_atom_geometries(
+            (
+                ("OG1", geometry.atom_geometry("CG2")),
+                ("CG2", geometry.atom_geometry("OG1")),
+            )
+        )
+        return accepted.with_structure(
+            structure.with_updated_residue_geometries(((thr, inverted),))
+        )
+
+    monkeypatch.setattr(
+        ExternalSpanReconstructionTransformer, "execute", invert_after_graft
+    )
+    result = process_structure(
+        source,
+        transform_requests=WorkflowTransformRequests(
+            external_span_reconstructions=(request,)
+        ),
+    )
+    (span,) = (
+        event
+        for event in result.repairs
+        if event.kind is RepairEventKind.ABSENT_RESIDUE_SPAN_RECONSTRUCTED
+    )
+    assert span.provenance_origins
+
+    (warning,) = (
+        issue
+        for issue in result.issues
+        if issue.kind is ValidationIssueKind.INVALID_STEREOCHEMISTRY
+    )
+    assert warning.residue_id == thr
+    assert warning.provenance_origins == span.provenance_origins
 
 
 def test_a_site_absent_at_input_does_not_attach_to_a_successful_graft(donor_rows):

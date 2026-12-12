@@ -7,6 +7,7 @@ from tests.support.canonical_builders import (
     CanonicalAtomPayload,
     CanonicalResiduePayload,
     atom_payload,
+    build_bonded_structure,
     chain_payload,
     residue_payload,
 )
@@ -768,6 +769,78 @@ def test_repair_heavy_atoms_skips_degenerate_terminal_oxt_frame() -> None:
         and issue.atom_names == ("OXT",)
         for issue in result.issues
     )
+
+
+@pytest.mark.parametrize("supported", (True, False))
+@pytest.mark.parametrize(
+    "policy", (OrphanFragmentPolicy.REBUILD, OrphanFragmentPolicy.SALVAGE_WHEN_SAFE)
+)
+def test_refused_fragment_preserves_charged_atoms_and_bonds_after_neighbor_repair(
+    supported: bool,
+    policy: OrphanFragmentPolicy,
+) -> None:
+    alanine = residue_entry(
+        component_id="ALA",
+        seq_num=1,
+        atoms=(
+            atom_entry("N", "N", Vec3(-4.0, 0.0, 0.0)),
+            atom_entry("CA", "C", Vec3(-2.55, 0.0, 0.0)),
+            atom_entry("C", "C", Vec3(-1.60, 1.20, 0.0)),
+            atom_entry("O", "O", Vec3(-1.90, 2.35, 0.0)),
+        ),
+    )
+    # Missing CG disconnects CD and both oxygens. Coincident CA and CB prevent
+    # rebuilding CG even though the backbone O can be placed first.
+    glutamate = residue_entry(
+        component_id="GLU",
+        seq_num=2,
+        atoms=(
+            atom_entry("N", "N", Vec3(0.0, 0.0, 0.0)),
+            atom_entry("CA", "C", Vec3(1.45, 0.0, 0.0)),
+            atom_entry("C", "C", Vec3(2.40, 1.20, 0.0)),
+            atom_entry("CB", "C", Vec3(1.45, 0.0, 0.0)),
+            atom_entry("CD", "C", Vec3(4.0, -1.0, 0.0)),
+            atom_entry("OE1", "O", Vec3(5.0, -1.75, 0.0), formal_charge=-1),
+            atom_entry("OE2", "O", Vec3(4.0, 0.25, 0.0)),
+        ),
+    )
+    source = build_bonded_structure(
+        chains=(chain_payload("A", (alanine, glutamate)),), source_format=FileFormat.PDB
+    )
+    library = build_standard_component_library()
+    if not supported:
+        library = library.with_template(
+            replace(library.require("GLU"), heavy_atom_semantics=None)
+        )
+
+    result = repair_heavy_atoms(
+        source,
+        component_library=library,
+        augment_c_terminal_oxt=False,
+        orphan_fragment_policy=policy,
+    )
+
+    first = ResidueId("A", 1)
+    second = ResidueId("A", 2)
+    assert [(event.residue_id, event.atom_names) for event in result.repairs] == [
+        (first, ("CB",))
+    ]
+    assert has_template_topology_bond(result.structure, first, "CA", "CB")
+    assert result.structure.chain_site("A").residues[1] == glutamate[0]
+    index = result.structure.constitution.residue_index(second)
+    assert result.structure.residue_geometry(index) == glutamate[1]
+    assert result.structure.residue_formal_charge_by_atom_name(index) == (("OE1", -1),)
+    for oxygen in ("OE1", "OE2"):
+        assert has_template_topology_bond(source, second, "CD", oxygen)
+        assert has_template_topology_bond(result.structure, second, "CD", oxygen)
+
+    (issue,) = result.issues
+    assert issue.residue_id == second
+    if supported:
+        assert issue.kind is ValidationIssueKind.GEOMETRY_PLACEMENT_SKIPPED
+        assert set(issue.atom_names) == {"CG", "O"}
+    else:
+        assert issue.kind is ValidationIssueKind.UNSUPPORTED_TEMPLATE_REPAIR
 
 
 def test_repair_heavy_atoms_keeps_backbone_o_when_sidechain_placement_fails() -> None:

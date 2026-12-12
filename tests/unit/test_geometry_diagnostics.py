@@ -99,6 +99,45 @@ def test_angle_fallback_custom_target_preserves_center_identity(target_center):
         assert not outlier.restraint_backed
 
 
+def test_missing_template_is_distinct_from_fallback_with_or_without_outliers() -> None:
+    skipped, clean, stretched = (ResidueId("A", n) for n in (1, 2, 3))
+    structure = build_structure(
+        tuple(
+            build_residue(
+                component_id=component,
+                residue_id=rid,
+                atoms=(
+                    atom_payload("CA", "C", Vec3(0, 0, 0)),
+                    atom_payload("C", "C", Vec3(length, 0, 0)),
+                ),
+            )
+            for rid, component, length in (
+                (skipped, "ZZZ", 4.0),
+                (clean, "ALA", 1.52),
+                (stretched, "ALA", 4.0),
+            )
+        )
+    )
+    components = build_standard_component_library()
+    restraints = RestraintLibrary()
+    report = detect_heavy_geometry(
+        structure, component_library=components, restraint_library=restraints
+    )
+    assert report.residues_without_templates == (skipped,)
+    (outlier,) = report.bond_length_outliers
+    assert outlier.residue_id == stretched and not outlier.restraint_backed
+    assert [issue.scope.residue_ids for issue in report.to_issues()] == [(stretched,)]
+
+    focused = detect_heavy_geometry(
+        structure,
+        component_library=components,
+        restraint_library=restraints,
+        residue_ids=(clean,),
+    )
+    assert focused.is_empty()
+    assert not focused.residues_without_templates
+
+
 def test_detect_heavy_geometry_accepts_repaired_standard_sidechain() -> None:
     """Standard heavy-atom repair should not trip broad geometry plausibility checks."""
 

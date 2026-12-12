@@ -16,8 +16,8 @@ from protrepair.chemistry.standard.restraints import STANDARD_RESTRAINT_TEMPLATE
 from protrepair.diagnostics.kinds import IssueSeverity, ValidationIssueKind
 from protrepair.geometry import InternalCoordinateFrame
 from protrepair.io import read_structure, read_structure_string
-from protrepair.scope import ResidueSetScope
-from protrepair.state import SidechainHeavyAtomCompletenessState
+from protrepair.scope import ResidueSetScope, WholeStructureScope
+from protrepair.state import HydrogenCoverageState, SidechainHeavyAtomCompletenessState
 from protrepair.structure.labels import ResidueId
 from protrepair.structure.provenance import FileFormat
 from protrepair.transformer.completion.atom.internal_coordinates import (
@@ -103,6 +103,38 @@ def test_heavy_repair_pipeline_preserves_connected_tyr_source_prefix() -> None:
     assert (
         len(result.structure.constitution.residue_site_at(after_index).atom_sites) == 12
     )
+
+
+def test_hydrogen_goal_keeps_the_carbonyl_oxygen_when_carbon_is_missing() -> None:
+    records = [
+        line
+        for line in UBIQUITIN.read_text().splitlines()
+        if line.startswith("ATOM  ")
+        and line[21] == "A"
+        and int(line[22:26]) == 3
+        and line[12:16].strip() != "C"
+    ]
+    source = read_structure_string("\n".join(records) + "\nEND\n", FileFormat.PDB)
+    rid = ResidueId("A", 3)
+    assert source.chain_site("A").residues[0].has_atom_site("O")
+    goal = requested_process_goal(
+        scope=WholeStructureScope(), value=HydrogenCoverageState.COMPLETE
+    )
+
+    current = source
+    for _ in range(2):
+        result = process_structure(current, requested_goals=(goal,))
+        assert result.structure.constitution == source.constitution
+        assert result.structure.geometry == source.geometry
+        assert result.structure.topology == source.topology
+        assert not result.repairs
+        assert not result.requested_goals_fully_satisfied()
+        assert any(
+            issue.kind is ValidationIssueKind.INVALID_BACKBONE
+            and issue.residue_id == rid
+            for issue in result.issues
+        )
+        current = result.structure
 
 
 @pytest.mark.parametrize("workflow", (False, True))

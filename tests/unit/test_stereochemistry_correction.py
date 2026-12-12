@@ -18,16 +18,22 @@ from protrepair.chemistry import ComponentLibrary
 from protrepair.chemistry.standard.components import build_standard_component_library
 from protrepair.diagnostics import (
     RepairEventKind,
-    SidechainStereochemistryViolation,
     StereochemistryReport,
+    TetrahedralViolation,
     detect_sidechain_stereochemistry,
 )
 from protrepair.diagnostics.events import ValidationIssue
 from protrepair.diagnostics.kinds import IssueSeverity, ValidationIssueKind
 from protrepair.io import read_structure
 from protrepair.structure import ProteinStructure
-from protrepair.structure.labels import ResidueId
+from protrepair.structure.backbone_availability import (
+    BackboneAvailability,
+    BackbonePlacement,
+    backbone_repair_run,
+)
+from protrepair.structure.labels import AtomRef, ResidueId
 from protrepair.structure.provenance import FileFormat
+from protrepair.transformer.completion.hydrogen import add_hydrogens
 from protrepair.transformer.completion.stereochemistry import (
     correct_sidechain_stereochemistry,
 )
@@ -113,6 +119,79 @@ def test_correct_sidechain_stereochemistry_repairs_multiple_residues() -> None:
             result.structure.constitution.residue_index(ResidueId("A", 30))
         ).atom_site_names()
     ) >= {"OG1", "CG2"}
+
+
+@pytest.mark.parametrize("with_hydrogens", (False, True))
+def test_incomplete_rebuild_keeps_the_original_residue_and_corrects_its_peer(
+    with_hydrogens: bool,
+) -> None:
+    failed = ResidueId("A", 25)
+    repaired = ResidueId("A", 30)
+    source = focused_structure_for_residues(
+        ((25, invert_isoleucine_residue), (30, invert_threonine_residue))
+    )
+    if with_hydrogens:
+        source = add_hydrogens(source, prepare_heavy_atoms=False).structure
+        assert source.constitution.resolve_atom_index(AtomRef(failed, "HB")) is not None
+    source = source.without_atom_refs((AtomRef(failed, "N"),))
+
+    result = correct_sidechain_stereochemistry(source)
+
+    before = source.constitution.residue_index(failed)
+    after = result.structure.constitution.residue_index(failed)
+    assert result.structure.constitution.residue_site_at(
+        after
+    ) == source.constitution.residue_site_at(before)
+    assert result.structure.residue_geometry(after) == source.residue_geometry(before)
+    assert not any(event.residue_id == failed for event in result.repairs)
+    assert {
+        event.residue_id
+        for event in result.repairs
+        if event.kind is RepairEventKind.STEREOCHEMISTRY_CORRECTED
+    } == {repaired}
+    assert [v.residue_id for v in stereochemistry_report(result).violations] == [failed]
+    assert any(issue.residue_id == failed for issue in result.issues)
+
+
+def test_restoring_a_neighbor_can_revoke_an_initially_verified_correction() -> None:
+    ile = ResidueId("A", 25)
+    thr = ResidueId("A", 30)
+    source = focused_structure_for_residues(
+        ((25, invert_isoleucine_residue), (30, invert_threonine_residue))
+    ).without_atom_refs((AtomRef(ile, "N"),))
+    modeled = AtomRef(thr, "CA")
+    original_oxygen = source.geometry.atom_geometry(
+        source.constitution.atom_index(AtomRef(thr, "OG1"))
+    )
+
+    def recheck(branch: ProteinStructure) -> dict[AtomRef, str]:
+        # Simulate a contact with the restored Ile subtree only at the new Thr pose.
+        ile_present = branch.constitution.resolve_atom_index(AtomRef(ile, "CG2"))
+        oxygen = branch.constitution.resolve_atom_index(AtomRef(thr, "OG1"))
+        if (
+            ile_present is not None
+            and oxygen is not None
+            and branch.geometry.atom_geometry(oxygen) != original_oxygen
+        ):
+            return {modeled: "restored contact"}
+        return {}
+
+    binding = BackboneAvailability(
+        source=source,
+        placements={
+            thr: (BackbonePlacement("THR", frozenset({"CA"}), {}, None, modeled),)
+        },
+        branch_refusals=recheck,
+    )
+    with backbone_repair_run(binding):
+        result = correct_sidechain_stereochemistry(source)
+
+    assert result.structure == source
+    assert not result.repairs
+    assert {v.residue_id for v in stereochemistry_report(result).violations} == {
+        ile,
+        thr,
+    }
 
 
 def test_stereochemistry_batch_updates_multiple_residue_facets_once(
@@ -449,8 +528,8 @@ def stereochemistry_report(result: TransformationResult):
 
 def _stereochemistry_violation(
     residue_id: ResidueId,
-) -> SidechainStereochemistryViolation:
-    return SidechainStereochemistryViolation(
+) -> TetrahedralViolation:
+    return TetrahedralViolation(
         residue_id=residue_id,
         component_id="THR",
         center_atom_name="CB",

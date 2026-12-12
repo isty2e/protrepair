@@ -3,6 +3,9 @@ from itertools import product
 
 import pytest
 
+from protrepair.diagnostics.geometry import BondLengthOutlier
+from protrepair.scope import ResidueSetScope
+from protrepair.structure import ResidueId
 from protrepair.transformer.refinement.acceptance import (
     FocusRefinementQualityMetrics,
     RefinementAcceptanceMetrics,
@@ -10,6 +13,12 @@ from protrepair.transformer.refinement.acceptance import (
     refinement_metrics_order_key,
     refinement_metrics_regressed,
     refinement_metrics_rejected,
+    refinement_rejected_issue,
+    severe_bond_regressions,
+)
+
+_CE_NZ = BondLengthOutlier(
+    ResidueId("A", 1), "LYS", "CE", "NZ", 1.8, 1.49, 0.08, restraint_backed=True
 )
 
 
@@ -21,12 +30,17 @@ def _metrics(
     proxy_overlap: float = 0.1852622871,
     extra: int = 1,
     heavy: int = 1,
+    severe_bonds: tuple[BondLengthOutlier, ...] = (),
+    stereo: int = 0,
 ) -> RefinementAcceptanceMetrics:
     return RefinementAcceptanceMetrics(
         focus_quality=FocusRefinementQualityMetrics(
             clash_count=clashes,
             clash_overlap_sum_angstrom=overlap,
-            geometry_outlier_count=0,
+            geometry_outlier_count=len(severe_bonds),
+            restraint_backed_geometry_outlier_count=len(severe_bonds),
+            severe_bond_length_outliers=severe_bonds,
+            stereochemistry_violation_count=stereo,
             near_covalent_contact_count=1,
             worst_near_covalent_overlap_angstrom=proxy_overlap,
             total_near_covalent_overlap_angstrom=proxy_overlap,
@@ -119,23 +133,52 @@ def test_readable_hydrogen_attachment_relief_precedes_clashes() -> None:
 
 
 @pytest.mark.parametrize(
-    "field",
-    [
-        "stereochemistry_violation_count",
-        "severe_restraint_backed_bond_length_outlier_count",
-    ],
+    "stereo,bonds",
+    [(1, ()), (0, (_CE_NZ,))],
+    ids=["stereo", "severe-bond"],
 )
-def test_parser_recovery_does_not_bypass_chemical_vetoes(field: str) -> None:
+def test_parser_recovery_does_not_bypass_chemical_vetoes(
+    stereo: int, bonds: tuple[BondLengthOutlier, ...]
+) -> None:
     parent = _metrics()
-    candidate = _metrics(readable=True, clashes=0, extra=0, heavy=0)
-    candidate = replace(
-        candidate, focus_quality=replace(candidate.focus_quality, **{field: 1})
+    candidate = _metrics(
+        readable=True, clashes=0, extra=0, heavy=0, stereo=stereo, severe_bonds=bonds
     )
 
     assert refinement_metrics_order_key(candidate) < refinement_metrics_order_key(
         parent
     )
     assert refinement_metrics_rejected(parent, candidate)
+
+
+def test_severe_bond_comparison_matches_the_reference_and_unordered_endpoints() -> None:
+    parent = _metrics(severe_bonds=(_CE_NZ,))
+    shorter = replace(
+        _CE_NZ, atom_name_1="NZ", atom_name_2="CE", observed_distance_angstrom=1.1
+    )
+    assert severe_bond_regressions(parent, _metrics(severe_bonds=(shorter,))) == (
+        (_CE_NZ, shorter),
+    )
+    for different in (
+        replace(shorter, residue_id=ResidueId("A", 1, "B")),
+        replace(shorter, expected_distance_angstrom=1.48),
+        replace(shorter, tolerance_angstrom=0.09),
+    ):
+        assert severe_bond_regressions(parent, _metrics(severe_bonds=(different,))) == (
+            (None, different),
+        )
+
+
+def test_rejection_identifies_the_changed_bond_even_when_the_count_is_flat() -> None:
+    scope = ResidueSetScope((_CE_NZ.residue_id,))
+    parent = _metrics(clashes=0, severe_bonds=(_CE_NZ,))
+    worse = _metrics(
+        clashes=1, severe_bonds=(replace(_CE_NZ, observed_distance_angstrom=1.9),)
+    )
+    assert refinement_metrics_rejected(parent, worse)
+    issue = refinement_rejected_issue(scope, before_metrics=parent, after_metrics=worse)
+    assert "A:1.CE-NZ" in issue.message
+    assert "1.800" in issue.message and "1.900" in issue.message
 
 
 def test_acceptance_and_ranking_share_one_order_without_chemical_vetoes() -> None:

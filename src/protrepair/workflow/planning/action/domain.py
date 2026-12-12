@@ -9,7 +9,6 @@ from protrepair.scope.relations import scopes_overlap
 from protrepair.state import (
     ResidueChemistryReadinessFacts,
     ResidueCoverageFacts,
-    StereochemistryState,
     StructureBoundaryStateFacts,
     StructureChemistryReadinessFacts,
     StructureCoverageFacts,
@@ -232,8 +231,7 @@ class WorkflowExplicitRepairReadView:
             return ()
         if (
             self.intrinsic_geometry_facts is not None
-            and self.intrinsic_geometry_facts.stereochemistry_state
-            is StereochemistryState.VIOLATED
+            and self.intrinsic_geometry_facts.stereochemistry_candidate_ids
         ):
             return ()
 

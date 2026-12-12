@@ -138,11 +138,16 @@ class OxtPresenceState(str, Enum):
 
 
 class StereochemistryState(str, Enum):
-    """Observed side-chain stereochemistry state over one canonical residue set."""
+    """Side-chain stereochemistry over template-defined centers.
+
+    A measured violation takes precedence over an unassessed center.
+    Consistency requires at least one applicable center and complete evidence.
+    """
 
     NOT_APPLICABLE = "not_applicable"
     CONSISTENT = "consistent"
     VIOLATED = "violated"
+    UNASSESSED = "unassessed"
 
 
 class OrientationCorrectionEligibilityState(str, Enum):

@@ -530,12 +530,40 @@ def test_repair_heavy_atoms_leaves_mse_unsupported_without_reference_or_salvage(
     repaired_residue = result.structure.chain_site("A").residues[0]
 
     assert not repaired_residue.has_atom_site("SE")
-    assert not repaired_residue.has_atom_site("CE")
+    assert repaired_residue.has_atom_site("CE")
+    index = result.structure.constitution.residue_index(residue.residue_id)
+    assert result.structure.residue_geometry(index).atom_geometry("CE") == (
+        residue.atom_geometry("CE")
+    )
     assert any(
         issue.kind is ValidationIssueKind.UNSUPPORTED_TEMPLATE_REPAIR
         and issue.residue_id == residue.residue_id
         for issue in result.issues
     )
+
+
+@pytest.mark.parametrize(
+    ("missing", "reference_missing"),
+    ((("SE", "CE"), ("CE",)), (("CG", "SE"), ("SE", "CE"))),
+)
+def test_unsupported_mse_does_not_commit_a_partial_reference_graft(
+    missing: tuple[str, ...],
+    reference_missing: tuple[str, ...],
+) -> None:
+    source = structure_from_payloads((build_mse_residue(missing_atom_names=missing),))
+    reference = structure_from_payloads(
+        (build_mse_residue(missing_atom_names=reference_missing),)
+    )
+
+    result = repair_heavy_atoms(
+        source, reference_structure=reference, augment_c_terminal_oxt=False
+    )
+
+    assert result.structure == source
+    assert not result.repairs
+    assert [issue.kind for issue in result.issues] == [
+        ValidationIssueKind.UNSUPPORTED_TEMPLATE_REPAIR
+    ]
 
 
 def require_record(component_id: str) -> NonstandardComponentRecord:

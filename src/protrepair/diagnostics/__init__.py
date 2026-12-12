@@ -29,8 +29,8 @@ from protrepair.diagnostics.kinds import (
     ValidationIssueKind,
 )
 from protrepair.diagnostics.stereochemistry import (
-    SidechainStereochemistryViolation,
     StereochemistryReport,
+    TetrahedralViolation,
     detect_sidechain_stereochemistry,
 )
 from protrepair.diagnostics.topology import (
@@ -57,9 +57,9 @@ __all__ = [
     "RepairEvent",
     "RepairEventKind",
     "ResidueAtomImpact",
-    "SidechainStereochemistryViolation",
     "StereochemistryReport",
     "StericClash",
+    "TetrahedralViolation",
     "TopologyReport",
     "ValidationIssue",
     "ValidationIssueKind",

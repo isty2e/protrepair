@@ -19,7 +19,8 @@ from protrepair.diagnostics.kinds import ValidationIssueKind
 from protrepair.geometry import GeometryPlacementError
 from protrepair.io import read_structure_string, write_structure_string
 from protrepair.scope import WholeStructureScope
-from protrepair.state import HydrogenCoverageState
+from protrepair.state import ClashObservationMode, HydrogenCoverageState
+from protrepair.state.chemistry_observation import StructureChemistryObservation
 from protrepair.structure.labels import AtomRef, ResidueId
 from protrepair.structure.provenance import FileFormat
 from protrepair.transformer.completion.hydrogen.protonation import (
@@ -252,6 +253,27 @@ def test_global_h_goal_leaves_the_node_budget_for_eight_site_writes():
     assert result.requested_goal_report.satisfied_count() == 1
     for request in requests:
         assert {"HD1", "HE2"} <= _atoms(result.structure, request.residue_id)
+
+
+def test_site_request_changes_the_hydrogen_inventory_used_for_contacts():
+    source = process_structure(_his(), requested_goals=H_GOAL).structure
+    observation = StructureChemistryObservation(source)
+    before = observation.interaction_facts
+    assert (
+        before.ligand_aware_clash_observation_mode
+        is ClashObservationMode.ALL_ATOM_COMPLETE
+    )
+
+    request = SiteProtonation(HIS, SIDE, site_charge=1)
+    with site_protonation_run(BoundSiteProtonations.bind(source, (request,))):
+        charged = observation.interaction_facts
+        assert (
+            charged.ligand_aware_clash_observation_mode
+            is ClashObservationMode.HEAVY_ATOM_LOWER_BOUND
+        )
+        assert charged == StructureChemistryObservation(source).interaction_facts
+
+    assert observation.interaction_facts == before
 
 
 @pytest.mark.parametrize("whole_structure", (True, False), ids=("goal", "prerequisite"))

@@ -55,6 +55,91 @@ uses the current atom inventory and chemistry, and can return an unmet goal
 when prerequisites or safe motion are unavailable. Final warnings cover the
 whole polymer regardless of scope; those warnings do not trigger motion.
 
+## Side-chain Stereochemistry
+
+`ProteinStructureObservation.stereochemistry_state` summarizes the
+side-chain centers declared by the selected residue templates. Both
+`ProteinStructureObservation` and `StereochemistryState` are available
+from `protrepair.state`. Code that handles every enum value should also
+handle `UNASSESSED`.
+
+| State | Meaning |
+| --- | --- |
+| `VIOLATED` | At least one center failed its orientation check, even if another could not be checked. |
+| `UNASSESSED` | No violation was found, but at least one declared center could not be checked. |
+| `CONSISTENT` | At least one center applies and all applicable centers passed. |
+| `NOT_APPLICABLE` | No template in the selection declares a side-chain center. |
+
+For example, isoleucine without CG2 lacks a neighbor needed to check CB.
+After heavy-atom completion, the workflow checks the new coordinates.
+Until then, the intrinsic geometry phase remains unresolved, but the missing
+measurement adds no stereochemistry penalty to the branch score. Glycine
+has no such center and does not by itself keep this phase open.
+
+During a backbone rebuild, only the atoms needed for each center determine
+whether it can be checked. For example, a failed carbonyl O placement does
+not prevent measuring CB in isoleucine. An inversion there still gives
+`VIOLATED`. While the residue has an unresolved backbone placement, the
+workflow excludes it from automatic side-chain correction and from the
+binary stereochemistry penalty.
+
+After branch selection, `result.issues` includes one `INVALID_STEREOCHEMISTRY`
+warning per measured side-chain violation on the returned structure, even
+if no correction was attempted. A missing measurement or a violation that
+was corrected produces no such warning. These warnings do not contribute
+to the branch's warning or issue counts. Alpha-carbon chirality is reported
+separately in `validation_report`.
+
+## Final Geometry Checks
+
+`process_structure()` returns a `validation_report` for the whole polymer,
+even when no goals were requested. It describes the coordinates in
+`result.structure` after the last edit. Check it even when `result.issues`
+is empty. Reflecting an isolated leucine, for example, reverses its alpha
+chirality while preserving every bond length and angle.
+
+```python
+from protrepair import process_structure
+
+result = process_structure("input.pdb")
+report = result.validation_report
+assert report is not None
+for finding in report.sidechain_stereochemistry.violations:
+    print(finding.residue_id, finding.center_atom_name, finding.observed_signed_volume)
+for row in report.reference_coverage:
+    if missing := row.unmeasured_terms:
+        print(row.residue_id, "unmeasured:", missing)
+```
+
+- `heavy_geometry.bond_length_outliers` and `heavy_geometry.bond_angle_outliers`
+  list individual intra-residue heavy-atom findings. `restraint_backed`
+  distinguishes dictionary targets from broader fallback checks. The
+  corresponding warnings in `result.issues` group findings by residue.
+- `reference_coverage` records each residue's bound dictionary targets.
+  Compare `len(row.measured_targets)` with `row.expected_count`. In
+  `unmeasured_terms`, pairs name bonds and triples put the angle vertex in
+  the middle. `row.unresolved_atoms` identifies uncertainty about which
+  chemical reference applies. `report.residues_without_references` lists
+  polymer residues with no bound dictionary. This list includes
+  `report.heavy_geometry.residues_without_templates`, which the length and
+  angle checks skip entirely. For residues with a template but no dictionary,
+  the checks use fallback limits on available bonds and angles. The bonded
+  geometry goal additionally checks reference eligibility and the actual bonds.
+- `sidechain_stereochemistry` checks template-defined centers.
+  `alpha_carbon_chirality` checks standard L residues using N, C and CB
+  in that order. Glycine has no applicable alpha center. Each check lists
+  `violations`, `consistent_centers` and `unassessed_centers` separately.
+
+Missing or unusable coordinates can leave gaps even when there are no
+outliers. `report.unavailable_atoms` identifies coordinates excluded by
+backbone repair. These checks do not cover clashes or inter-residue bonds.
+Passing a different structure to `result.with_structure(other)` clears the
+report.
+
+Import `StructureValidationReport`, `ResidueReferenceCoverage` (one row of
+`reference_coverage`) and `TetrahedralCenterReport` (the result of either
+chirality check) from `protrepair.workflow.contracts`.
+
 ## Existing Hydrogen Lengths
 
 `process_structure()` reports the X-H lengths of existing H, D, and T in
@@ -369,6 +454,7 @@ Such requests report `UNSUPPORTED`; use a whole-structure H goal instead.
 | `structure` | Preferred final canonical structure |
 | `repairs` | Ordered repair events applied to the selected result |
 | `issues` | Structured warnings and errors |
+| `validation_report` | [Final polymer geometry checks](#final-geometry-checks), including measurement gaps |
 | `analyses` | Optional `AnalysisBundle` |
 | `requested_goal_report` | Per-goal outcomes; `process_structure()` returns an empty report when no goals were requested |
 | `external_span_reconstruction_report` | Per-donor request outcomes, or `None` when no spans were requested |
@@ -392,6 +478,34 @@ When terminal and frontier candidates remain together, the same configured
 quality ordering compares them all. A frontier candidate can therefore win
 despite pending preparation, including missing H. Any unmet requested goals
 remain visible in its goal report; the exhaustion warning is not a success verdict.
+
+To interpret a zero ligand clash count, check
+`result.branch_report.preferred_outcome().ligand_contacts`. Each retained
+branch records its own observation at scoring time:
+
+| Observation | What the score counts |
+| --- | --- |
+| `None` | The branch ignored ligand context or had no retained ligands. Its ligand score is zero. |
+| `HEAVY_ATOM_LOWER_BOUND` mode | Only heavy-atom pairs, because polymer H coverage was incomplete. |
+| `ALL_ATOM_COMPLETE` mode | Heavy-atom pairs and pairs with one available H. The mode describes polymer H coverage, not ligand completeness. |
+
+This field describes branch scoring. A separate clash query can inspect
+ligands even when the field is `None`.
+
+When present, `protrepair.state.PolymerLigandContactObservation` reports
+only pairs between a polymer and a retained ligand. For instance, a clash
+between two sugars in a glycan does not appear in these tuples:
+
+- `hydrogen_inclusive_contacts` contains all such hits on positioned atoms,
+  including pairs with one H.
+- `heavy_atom_contacts` contains the subset with two heavy atoms.
+- `selected_contacts` gives the hits counted by the score. With incomplete
+  polymer H coverage, it can be empty even when the first tuple contains
+  an H contact.
+
+Each row retains the raw `hit` and any bonded `paths` that explain it.
+The score still counts those hits. The observation also records the search
+`policy` and the set of `unavailable` atoms across the full structure.
 
 The span report has one outcome per normalized request, in order, with a
 zero-based `request_index`. Exact duplicate specifications share one outcome.

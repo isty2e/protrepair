@@ -1,11 +1,18 @@
 """Public workflow contracts for residual bonded geometry."""
 
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from protrepair import RepairRefinementSpec, StructureIngressOptions, process_structure
 from protrepair.chemistry import build_default_component_library
+from protrepair.diagnostics.clash_pair_generation import ContactDomain
+from protrepair.diagnostics.clashes import (
+    ClashDetectionContext,
+    ClashReport,
+    StericClash,
+)
 from protrepair.diagnostics.geometry import detect_heavy_geometry
 from protrepair.diagnostics.kinds import ValidationIssueKind
 from protrepair.geometry import Vec3
@@ -19,15 +26,29 @@ from protrepair.scope import (
 )
 from protrepair.state import BondedGeometryState, HydrogenCoverageState
 from protrepair.structure import ProteinStructure
+from protrepair.structure.backbone_availability import (
+    BackboneAvailability,
+    BackbonePlacement,
+    backbone_repair_run,
+)
 from protrepair.structure.labels import AtomRef, ResidueId
+from protrepair.transformer.completion.policies import OrphanFragmentPolicy
 from protrepair.transformer.continuous.binding import (
     RecommendedContinuousRelaxationBinding,
 )
 from protrepair.transformer.continuous.shared import apply_position_updates
 from protrepair.transformer.local.models import LocalScopeSpec
+from protrepair.transformer.result import TransformationResult
+from protrepair.workflow.actions.bonded_geometry import (
+    BondedGeometryAttemptResult,
+    BondedGeometryRepairTransformer,
+)
+from protrepair.workflow.actions.context import TransformerExecutionContext
 from protrepair.workflow.contracts import (
     LigandPolicy,
     RequestedGoalStatus,
+    ResidueReferenceCoverage,
+    TetrahedralCenterReport,
     WorkflowPlanningContext,
     WorkflowTransformRequests,
     requested_process_goal,
@@ -94,9 +115,12 @@ def test_carbonyl_report_does_not_authorize_motion(request_hydrogens: bool) -> N
         )
         assert before.position == after.position
 
-    expected = detect_heavy_geometry(
+    geometry = detect_heavy_geometry(
         result.structure, component_library=build_default_component_library()
-    ).to_issues()
+    )
+    assert result.validation_report is not None
+    assert result.validation_report.heavy_geometry == geometry
+    expected = geometry.to_issues()
     assert any(issue.scope.residue_ids == (_LEU,) for issue in expected)
     actual = tuple(
         issue
@@ -104,6 +128,101 @@ def test_carbonyl_report_does_not_authorize_motion(request_hydrogens: bool) -> N
         if issue.kind is ValidationIssueKind.INVALID_GEOMETRY
     )
     assert actual == expected
+
+
+def test_validation_follows_the_returned_structure_only() -> None:
+    result = process_structure(_short_carbonyl())
+    report = result.validation_report
+    assert report is not None
+    assert report.structure is result.structure
+    assert result.with_appended_issues(result.issues).validation_report is report
+    assert "validation_report=" not in repr(result)
+
+    other = read_structure(_FIXTURES / "span-reconstruction" / "1ubq.pdb")
+    assert replace(result, structure=other).validation_report is None
+
+
+@pytest.mark.parametrize("reflect", [False, True])
+def test_alpha_chirality_can_change_without_a_geometry_warning(reflect: bool) -> None:
+    path = _FIXTURES / "span-reconstruction" / "1ubq.pdb"
+    rows = []
+    for row in path.read_text().splitlines():
+        if row.startswith("ATOM") and int(row[22:26]) == 8:
+            if reflect:
+                row = f"{row[:30]}{-float(row[30:38]):8.3f}{row[38:]}"
+            rows.append(row)
+    source = read_structure_string("\n".join([*rows, "END", ""]), FileFormat.PDB)
+    result = process_structure(source)
+    assert not result.issues and not result.repairs
+    report = result.validation_report
+    assert report is not None
+    assert not report.heavy_geometry.bond_length_outliers
+    assert not report.heavy_geometry.bond_angle_outliers
+    alpha = report.alpha_carbon_chirality
+    assert not alpha.unassessed_centers
+    assert [v.residue_id for v in alpha.violations] == ([_LEU] if reflect else [])
+    assert alpha.consistent_centers == (() if reflect else (AtomRef(_LEU, "CA"),))
+
+
+def test_final_validation_keeps_findings_and_measurement_gaps_together() -> None:
+    path = _FIXTURES / "span-reconstruction" / "1ubq.pdb"
+    rows = []
+    for row in path.read_text().splitlines():
+        if not row.startswith("ATOM"):
+            continue
+        number = int(row[22:26])
+        if number not in {3, 7, 8, 9, 10}:
+            continue
+        if number == 3 and row[12:16].strip() == "CG2":
+            continue
+        if number == 9:
+            row = row[:17] + "DTH" + row[20:]
+        rows.append(row)
+    source = read_structure_string("\n".join([*rows, "END", ""]), FileFormat.PDB)
+
+    # Invert the Leu alpha center and collapse C-O, leaving CA-C-O undefined.
+    leu = source.residue_geometry(source.constitution.residue_index(_LEU))
+    mirrored = Vec3.from_iterable(
+        2 * ca - cb
+        for ca, cb in zip(leu.position("CA"), leu.position("CB"), strict=True)
+    )
+    damaged = apply_position_updates(
+        source,
+        moved_positions={
+            source.constitution.atom_index(AtomRef(_LEU, "CB")): mirrored,
+            source.constitution.atom_index(AtomRef(_LEU, "O")): leu.position("C"),
+        },
+    )
+    result = process_structure(damaged)
+    report = result.validation_report
+    assert report is not None
+    assert not report.unavailable_atoms
+    assert report.residues_without_references == (ResidueId("A", 9),)
+    assert report.heavy_geometry.residues_without_templates == (ResidueId("A", 9),)
+
+    ile, thr = ResidueId("A", 3), ResidueId("A", 7)
+    assert report.sidechain_stereochemistry.unassessed_centers == (AtomRef(ile, "CB"),)
+    assert report.sidechain_stereochemistry.consistent_centers == (AtomRef(thr, "CB"),)
+    alpha: TetrahedralCenterReport = report.alpha_carbon_chirality
+    assert not alpha.unassessed_centers
+    assert alpha.consistent_centers == (AtomRef(ile, "CA"), AtomRef(thr, "CA"))
+    (inversion,) = alpha.violations
+    assert inversion.residue_id == _LEU
+    assert inversion.observed_signed_volume < 0
+
+    coverage: dict[ResidueId, ResidueReferenceCoverage] = {
+        row.residue_id: row for row in report.reference_coverage
+    }
+    assert coverage[_LEU].unmeasured_terms == (("CA", "C", "O"),)
+    assert ("CB", "CG2") in coverage[ile].unmeasured_terms
+    assert not coverage[thr].unmeasured_terms
+    geometry = report.heavy_geometry
+    assert any(
+        bond.residue_id == _LEU and bond.observed_distance_angstrom == 0
+        for bond in geometry.bond_length_outliers
+    )
+    assert sum(angle.residue_id == _LEU for angle in geometry.bond_angle_outliers) > 1
+    assert result.issues == geometry.to_issues()
 
 
 def test_geometry_goal_does_not_stage_missing_hydrogens() -> None:
@@ -159,6 +278,11 @@ def test_geometry_goal_repairs_a_readable_carbonyl_after_requested_hydrogenation
     hydrogenated = report.outcome_for(h_goal)
     assert repaired is not None and repaired.is_satisfied()
     assert hydrogenated is not None and hydrogenated.is_satisfied()
+    assert result.validation_report is not None
+    assert not any(
+        bond.residue_id == _LEU
+        for bond in result.validation_report.heavy_geometry.bond_length_outliers
+    )
     assert not any(
         issue.kind is ValidationIssueKind.INVALID_GEOMETRY
         and issue.scope.residue_ids == (_LEU,)
@@ -306,6 +430,93 @@ def test_overlapping_geometry_goals_share_attempts_and_excess() -> None:
         assert (
             outcome.details and f"{count} bonded-geometry attempt(s)" in outcome.details
         )
+
+
+def _prepared_carbonyl_trial() -> tuple[
+    BondedGeometryRepairTransformer, TransformationResult, TransformerExecutionContext
+]:
+    goal = requested_process_goal(
+        scope=WholeStructureScope(), value=HydrogenCoverageState.COMPLETE
+    )
+    parent = process_structure(_short_carbonyl(), requested_goals=(goal,)).structure
+    focus = (AtomRef(_LEU, "C"), AtomRef(_LEU, "O"))
+    trial = BondedGeometryRepairTransformer(focus, AtomSetScope(focus))
+    carrier = TransformationResult(parent, (), ())
+    context = TransformerExecutionContext(
+        component_library=build_default_component_library(),
+        original_structure=parent,
+        orphan_fragment_policy=OrphanFragmentPolicy.REBUILD,
+    )
+    return trial, carrier, context
+
+
+def test_rejected_trial_reports_only_new_and_deeper_crossing_pairs(monkeypatch) -> None:
+    trial, carrier, context = _prepared_carbonyl_trial()
+    initial = carrier.structure
+    detect = ClashDetectionContext.detect_clashes
+
+    def hit(number: int, overlap: float) -> StericClash:
+        rid = ResidueId("A", number)
+        return StericClash(
+            _LEU,
+            "LEU",
+            "O",
+            ContactDomain.POLYMER,
+            rid,
+            initial.chain_site("A").residue(rid).component_id,
+            "CA",
+            ContactDomain.POLYMER,
+            distance_angstrom=3.22 - overlap,
+            allowed_distance_angstrom=2.62,
+            overlap_angstrom=overlap,
+        )
+
+    # The count stays at three. One partner stays, one gets closer, one changes.
+    before = ClashReport((hit(34, 0.8), hit(35, 0.8), hit(36, 0.9)))
+    after = ClashReport((hit(34, 0.8), hit(35, 1.2), hit(37, 0.9)))
+
+    def contacts(self, *, focus_residue_ids=None, prepared_pair_index=None):
+        if focus_residue_ids == frozenset({_LEU}):
+            return before if self.geometry == initial.geometry else after
+        return detect(
+            self,
+            focus_residue_ids=focus_residue_ids,
+            prepared_pair_index=prepared_pair_index,
+        )
+
+    monkeypatch.setattr(ClashDetectionContext, "detect_clashes", contacts)
+    outcome = trial.execute(carrier, context=context)
+    assert isinstance(outcome, BondedGeometryAttemptResult)
+    assert outcome.structure == initial
+    assert outcome.feedback.coupled_atoms == (
+        AtomRef(ResidueId("A", 35), "CA"),
+        AtomRef(ResidueId("A", 37), "CA"),
+    )
+
+
+def test_bonded_trial_losing_pocket_evidence_cannot_expand_or_commit() -> None:
+    trial, carrier, context = _prepared_carbonyl_trial()
+    parent = carrier.structure
+    assert trial.execute(carrier, context=context).structure != parent
+
+    # Simulate a lost placement outside the residues with assessed bonded terms.
+    ref = AtomRef(ResidueId("A", 39), "C")
+    placement = BackbonePlacement("ASP", frozenset({"C"}), {}, None, ref)
+    binding = BackboneAvailability(
+        parent,
+        {ref.residue_id: (placement,)},
+        lambda pose: (
+            {ref: "lost placement"} if pose.geometry != parent.geometry else {}
+        ),
+    )
+    with backbone_repair_run(binding):
+        outcome = trial.execute(carrier, context=context)
+    assert isinstance(outcome, BondedGeometryAttemptResult)
+    assert outcome.relaxation_executions
+    assert outcome.structure == parent
+    assert outcome.feedback.failure and ref.display_token() in outcome.feedback.failure
+    assert not outcome.feedback.coupled_atoms
+    assert not outcome.feedback.residual_focus
 
 
 def test_rejected_geometry_attempt_uses_a_single_workflow_node() -> None:

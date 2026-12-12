@@ -39,6 +39,7 @@ from protrepair.workflow.contracts import (
     RequestedGoalStatus,
     StructureIngressOptions,
     WorkflowPlanningContext,
+    WorkflowTransformRequests,
     requested_process_goal,
 )
 from protrepair.workflow.engine.hydrogen_lengths import WorkflowHydrogenLengthPlan
@@ -395,6 +396,9 @@ def test_shorten_a_long_bond_and_recover_its_assigned_parent_in_the_parser():
     assert before.neighbors == ()
     result = process_structure(source, hydrogen_lengths=nuclear_repair())
     assert repair_row(result).status is HydrogenLengthRepairStatus.REPAIRED
+    assert result.validation_report is not None
+    assert result.validation_report.structure is result.structure
+    assert result.with_structure(source).validation_report is None
     (after,) = probe_rdkit_no_conect_parser_readability(
         result.structure, assigned_hydrogen_parents={HG: THIOL}
     ).projected_hydrogen_attachments
@@ -454,6 +458,45 @@ def test_new_ligand_or_hydrogen_clash_rejects_a_length_improvement(obstacle):
     assert row.status is HydrogenLengthRepairStatus.REJECTED
     assert row.detail is not None and "new or worsened steric clash" in row.detail
     assert fixed.structure.geometry == source.geometry
+
+
+def test_length_repair_cannot_hide_a_clash_by_invalidating_a_rebuilt_neighbor():
+    # The carbon fits at (3.20, 0, 0). Extending HG from 1.00 to 1.34 A
+    # puts it inside the carbon's contact cutoff on the other chain.
+    source = structure_with_thiol(
+        1.0,
+        suffix="""TER
+ATOM     60  N   ALA B   8       3.257  -2.469  -0.342  1.00  9.84           N
+ATOM     61  CA  ALA B   8       2.732  -1.358   0.483  1.00 14.15           C
+ATOM     62  C   ALA B   8      13.200  10.000  10.000  0.00 17.37           C
+ATOM     63  O   ALA B   8       2.711   1.032   0.499  1.00 17.01           O
+ATOM     64  CB  ALA B   8       3.044  -1.648   1.954  1.00 16.63           C
+ATOM     68  N   GLY B   9       4.116   0.033  -0.986  1.00 18.33           N
+ATOM     69  CA  GLY B   9       4.547   1.402  -1.431  1.00 19.24           C
+TER
+""",
+    )
+    result = process_structure(
+        source,
+        transform_requests=WorkflowTransformRequests(
+            rebuild_zero_occupancy_backbone=True
+        ),
+        hydrogen_lengths=nuclear_repair(scope=AtomSetScope((HG,))),
+    )
+    carbon = AtomRef(ResidueId("B", 8), "C")
+    structure = result.structure
+    position = structure.geometry.position(structure.constitution.atom_index(carbon))
+    assert position.distance_to(Vec3(3.2, 0, 0)) < 0.02
+    row = repair_row(result)
+    assert row.status is HydrogenLengthRepairStatus.REJECTED
+    assert row.detail is not None and carbon.display_token() in row.detail
+    assert structure.geometry.position(structure.constitution.atom_index(HG)) == Vec3(
+        1, 0, 0
+    )
+    assert not any(
+        issue.kind is ValidationIssueKind.BACKBONE_REBUILD_REFUSED
+        for issue in result.issues
+    )
 
 
 def test_only_selected_atoms_move_and_a_refused_batch_is_atomic():
