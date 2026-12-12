@@ -240,6 +240,32 @@ def unresolved_backbone(structure: "ProteinStructure", rid: ResidueId) -> bool:
     return binding is not None and binding.unresolved(structure, rid)
 
 
+def usable_backbone_targets(structure: "ProteinStructure") -> frozenset[AtomRef]:
+    """Return the modeled backbone targets still usable on this branch.
+
+    Parameters
+    ----------
+    structure : ProteinStructure
+        Carrier on which to revalidate the active placements.
+
+    Returns
+    -------
+    frozenset[AtomRef]
+        Accepted targets, including the usable part of a partial fit. Excludes
+        supporting anchors and is empty outside a backbone repair run.
+    """
+    binding = _ACTIVE.get()
+    if binding is None:
+        return frozenset()
+    return frozenset(
+        AtomRef(rid, name)
+        for rid in binding.placements
+        for placement in binding.placements_for(structure, rid)
+        if not binding.placement_unresolved(structure, placement)
+        for name in placement.targets
+    )
+
+
 def unresolved_atom_names(
     structure: "ProteinStructure", rid: ResidueId
 ) -> frozenset[str]:

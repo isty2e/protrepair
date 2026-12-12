@@ -3,11 +3,13 @@
 from dataclasses import dataclass, replace
 from functools import cache
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
 from protrepair import process_structure
 from protrepair.chemistry import build_default_component_library
+from protrepair.diagnostics import detect_sidechain_stereochemistry
 from protrepair.diagnostics.kinds import RepairEventKind, ValidationIssueKind
 from protrepair.errors import RefinementError
 from protrepair.geometry import Vec3
@@ -18,7 +20,10 @@ from protrepair.state import (
     BondedGeometryState,
     ClashState,
     HydrogenCoverageState,
+    ProteinStructureObservation,
     SidechainHeavyAtomCompletenessState,
+    StereochemistryState,
+    StructureIntrinsicGeometryFacts,
 )
 from protrepair.state.bonded_geometry import BondedGeometryObservation
 from protrepair.structure import AtomRef, FileFormat, ResidueId
@@ -28,6 +33,7 @@ from protrepair.structure.backbone_availability import (
     backbone_repair_run,
     unresolved_atom_names,
     unresolved_backbone,
+    usable_backbone_targets,
 )
 from protrepair.structure.geometry import AtomGeometry
 from protrepair.structure.snapshot import ProteinStructureSnapshot
@@ -35,13 +41,29 @@ from protrepair.structure.topology import BondRelationshipType
 from protrepair.transformer.completion.backbone_rebuild import (
     rebuild_selected_backbones,
 )
+from protrepair.transformer.completion.hydrogen import add_hydrogens
+from protrepair.transformer.completion.stereochemistry import (
+    correct_sidechain_stereochemistry,
+)
+from protrepair.transformer.completion.stereochemistry import (
+    correction as stereo_correction,
+)
+from protrepair.transformer.continuous.binding_policy import (
+    ManualContinuousRelaxationBinding,
+)
 from protrepair.transformer.continuous.readiness import (
     derive_atom_scope_continuous_relaxation_facts,
 )
+from protrepair.transformer.continuous.settings import ContinuousRelaxationForceField
+from protrepair.transformer.local import LocalScopeSpec
 from protrepair.transformer.packing import PackingSpec
 from protrepair.transformer.packing.faspr import backend as faspr_backend
+from protrepair.transformer.refinement.spec import RepairRefinementSpec
+from protrepair.workflow.actions import stereochemistry as stereo_action
 from protrepair.workflow.contracts import (
     RequestedGoalStatus,
+    WorkflowPhaseStatus,
+    WorkflowPlanningPhase,
     WorkflowTransformRequests,
     requested_process_goal,
 )
@@ -235,6 +257,314 @@ def _unresolved(
         return unresolved_atom_names(structure, rid)
 
 
+_CG2_CONTACT = (-7.702, -6.194, -9.764)
+_METHYL_H_CONTACT = (-8.876, -8.117, -7.438)
+
+
+def _stereo_rows(
+    chain: str,
+    number: int,
+    shift: tuple[float, float, float],
+    *,
+    masked: tuple[str, ...] = (),
+    inverted: bool = False,
+) -> list[str]:
+    """Select Ile3 or Thr7 and optionally invert CB by exchanging two positions."""
+    atoms = {
+        row[12:16].strip(): row
+        for row in _rows(chain, shift)
+        if row.startswith("ATOM") and int(row[22:26]) == number
+    }
+    first, second = ("CG1" if number == 3 else "OG1"), "CG2"
+    rows = []
+    for name, row in atoms.items():
+        if inverted and name in (first, second):
+            other = atoms[second if name == first else first]
+            row = row[:30] + other[30:54] + row[54:]
+        rows.append(_zeroed(row, 9.0) if name in masked else row)
+    return [*rows, "TER"]
+
+
+def _stereo_pocket(
+    offset: tuple[float, float, float],
+    *,
+    peer_offset: tuple[float, float, float] | None = None,
+) -> ProteinStructure:
+    """Put inverted Thr7 beside a modeled Ile3 CA on another chain."""
+    rows = _stereo_rows("A", 3, (0.0, 0.0, 0.0), masked=("CA",))
+    rows.extend(_stereo_rows("B", 7, offset, inverted=True))
+    if peer_offset is not None:
+        rows.extend(_stereo_rows("C", 7, peer_offset, inverted=True))
+        rows.extend(_stereo_rows("D", 3, (-80.0, 0.0, 0.0), masked=("O",)))
+    return read_structure_string("\n".join([*rows, "END", ""]), FileFormat.PDB)
+
+
+def _masked_ile(
+    masked: tuple[str, ...], *, inverted: bool, with_thr: bool = False
+) -> ProteinStructure:
+    """Isolate Ile3, optionally adding an independently inverted Thr7."""
+    rows = _stereo_rows("A", 3, (0.0, 0.0, 0.0), masked=masked, inverted=inverted)
+    if with_thr:
+        rows.extend(_stereo_rows("B", 7, _REMOTE, inverted=True))
+    return read_structure_string("\n".join([*rows, "END", ""]), FileFormat.PDB)
+
+
+@pytest.mark.parametrize("masked", [("O",), ("C",), ("N",), ("CA", "O")])
+@pytest.mark.parametrize("inverted", [False, True])
+def test_sidechain_measurement_uses_its_own_atoms_on_a_refused_backbone(
+    masked, inverted
+):
+    source = _masked_ile(masked, inverted=inverted)
+    ile = ResidueId("A", 3)
+    carrier, binding = _staged(source)
+    expected = (
+        StereochemistryState.VIOLATED if inverted else StereochemistryState.CONSISTENT
+    )
+
+    with backbone_repair_run(binding):
+        assert unresolved_atom_names(carrier, ile) == set(masked) - {"CA"}
+        if "CA" in masked:
+            assert _ref(3, "CA") in usable_backbone_targets(carrier)
+        report = detect_sidechain_stereochemistry(carrier, component_library=_LIBRARY)
+        assert not report.unassessed_centers
+        assert bool(report.violations) == inverted
+        assert bool(report.consistent_centers) != inverted
+        assert (
+            ProteinStructureObservation.from_structure(carrier).stereochemistry_state
+            is expected
+        )
+        assert (
+            StructureIntrinsicGeometryFacts.from_structure(
+                carrier
+            ).stereochemistry_state
+            is expected
+        )
+
+        direct = correct_sidechain_stereochemistry(carrier)
+        assert direct.structure == carrier and not direct.repairs
+        assert direct.issues == report.to_issues()
+
+    result = process_structure(source, transform_requests=_REQUEST)
+    assert result.branch_report is not None
+    outcome = result.branch_report.preferred_outcome()
+    assert outcome.branch_quality_score.stereochemistry_violation_count == 0
+    phase = outcome.phase_report.outcome_for(
+        WorkflowPlanningPhase.INTRINSIC_GEOMETRY_CORRECTION
+    )
+    assert phase is not None
+    if inverted:
+        assert phase.status is WorkflowPhaseStatus.UNRESOLVED
+        assert phase.details and "violation" in phase.details
+    else:
+        assert phase.status is WorkflowPhaseStatus.CLEAR
+
+
+def test_unusable_alpha_carbon_leaves_sidechain_orientation_unknown():
+    source = _masked_ile(("N", "CA", "C", "O"), inverted=True)
+    carrier, binding = _staged(source)
+    with backbone_repair_run(binding):
+        assert "CA" in unresolved_atom_names(carrier, ResidueId("A", 3))
+        report = detect_sidechain_stereochemistry(carrier, component_library=_LIBRARY)
+        assert report.unassessed_centers == (_ref(3, "CB"),)
+        assert (
+            ProteinStructureObservation.from_structure(carrier).stereochemistry_state
+            is StereochemistryState.UNASSESSED
+        )
+        assert (
+            StructureIntrinsicGeometryFacts.from_structure(
+                carrier
+            ).stereochemistry_state
+            is StereochemistryState.UNASSESSED
+        )
+
+    result = process_structure(source, transform_requests=_REQUEST)
+    assert result.branch_report is not None
+    outcome = result.branch_report.preferred_outcome()
+    assert outcome.branch_quality_score.stereochemistry_violation_count == 0
+    phase = outcome.phase_report.outcome_for(
+        WorkflowPlanningPhase.INTRINSIC_GEOMETRY_CORRECTION
+    )
+    assert phase is not None and phase.status is WorkflowPhaseStatus.UNRESOLVED
+    assert phase.details and "could not be assessed" in phase.details
+
+
+def test_blocked_inversion_does_not_join_or_suppress_an_independent_correction():
+    source = _masked_ile(("O",), inverted=True, with_thr=True)
+    ile, thr = ResidueId("A", 3), ResidueId("B", 7)
+    carrier, binding = _staged(source)
+    with backbone_repair_run(binding):
+        report = detect_sidechain_stereochemistry(carrier, component_library=_LIBRARY)
+        assert [v.residue_id for v in report.violations] == [ile, thr]
+        for residue in carrier.constitution.iter_residues():
+            observed = ProteinStructureObservation.from_projection(
+                context_structure=carrier, residues=(residue,)
+            )
+            assert observed.stereochemistry_state is StereochemistryState.VIOLATED
+
+    before = process_structure(source, transform_requests=_REQUEST)
+    assert before.branch_report is not None
+    assert (
+        before.branch_report.preferred_outcome().branch_quality_score.stereochemistry_violation_count
+        == 1
+    )
+    requests = _thr_refinement(thr)
+    with patch.object(
+        stereo_action,
+        "correct_sidechain_stereochemistry",
+        wraps=correct_sidechain_stereochemistry,
+    ) as correct:
+        result = process_structure(source, transform_requests=requests)
+    assert correct.called
+    assert all(
+        call.kwargs["target_residue_ids"] == {thr} for call in correct.call_args_list
+    )
+    assert {
+        event.residue_id
+        for event in result.repairs
+        if event.kind is RepairEventKind.STEREOCHEMISTRY_CORRECTED
+    } == {thr}
+    assert any(
+        event.kind is RepairEventKind.LOCAL_REFINEMENT_APPLIED
+        for event in result.repairs
+    )
+    assert not any(event.residue_id == ile for event in result.repairs)
+    assert result.branch_report is not None
+    outcome = result.branch_report.preferred_outcome()
+    assert outcome.branch_quality_score.stereochemistry_violation_count == 0
+    phase = outcome.phase_report.outcome_for(
+        WorkflowPlanningPhase.INTRINSIC_GEOMETRY_CORRECTION
+    )
+    assert phase is not None and phase.status is WorkflowPhaseStatus.UNRESOLVED
+    assert phase.details and "violation" in phase.details
+
+
+def test_direct_correction_excludes_blocked_residues_before_subtree_removal():
+    source = _masked_ile(("O",), inverted=True, with_thr=True)
+    ile, thr = ResidueId("A", 3), ResidueId("B", 7)
+    carrier, binding = _staged(source)
+    with (
+        backbone_repair_run(binding),
+        patch.object(
+            stereo_correction,
+            "repair_heavy_atoms",
+            wraps=stereo_correction.repair_heavy_atoms,
+        ) as rebuild,
+    ):
+        blocked = correct_sidechain_stereochemistry(
+            carrier, target_residue_ids=frozenset({ile})
+        )
+        assert blocked.structure == carrier and not blocked.repairs
+        assert not rebuild.called
+        mixed = correct_sidechain_stereochemistry(carrier)
+        rebuild.assert_called_once()
+        assert rebuild.call_args.kwargs["target_residue_ids"] == {thr}
+        prepared = rebuild.call_args.args[0]
+        assert prepared.constitution.resolve_atom_index(_ref(3, "CG2")) is not None
+
+    assert {event.residue_id for event in mixed.repairs} == {thr}
+    assert mixed.issues == blocked.issues
+    assert {issue.residue_id for issue in mixed.issues} == {ile}
+
+
+def _thr_refinement(thr: ResidueId) -> WorkflowTransformRequests:
+    return WorkflowTransformRequests(
+        rebuild_zero_occupancy_backbone=True,
+        repair_refinement=RepairRefinementSpec(
+            scope_spec=LocalScopeSpec.from_residues((thr,)),
+            binding=ManualContinuousRelaxationBinding(
+                ContinuousRelaxationForceField.UFF
+            ),
+        ),
+    )
+
+
+@pytest.mark.parametrize("contact", (True, False))
+def test_stereo_refinement_keeps_the_other_chain_backbone_usable(contact):
+    source = _stereo_pocket(_CG2_CONTACT if contact else (0.0, 0.0, 0.0))
+    thr = ResidueId("B", 7)
+    requests = _thr_refinement(thr)
+    result = process_structure(source, transform_requests=requests)
+
+    assert _rebuilt(result) == {ResidueId("A", 3): {"CA"}}
+    assert not _refused(result)
+    events = {event.kind for event in result.repairs if event.residue_id == thr}
+    if contact:
+        assert RepairEventKind.STEREOCHEMISTRY_CORRECTED not in events
+        assert any(
+            issue.kind is ValidationIssueKind.INVALID_STEREOCHEMISTRY
+            and issue.residue_id == thr
+            for issue in result.issues
+        )
+    else:
+        assert RepairEventKind.STEREOCHEMISTRY_CORRECTED in events
+        assert any(
+            event.kind is RepairEventKind.LOCAL_REFINEMENT_APPLIED
+            for event in result.repairs
+        )
+
+
+def test_stereo_correction_rechecks_restored_hydrogens():
+    carrier, binding = _staged(_stereo_pocket(_METHYL_H_CONTACT))
+    ile, thr = ResidueId("A", 3), ResidueId("B", 7)
+
+    def hydrogenated(structure: ProteinStructure) -> ProteinStructure:
+        return add_hydrogens(
+            structure, prepare_heavy_atoms=False, target_residue_ids=frozenset({thr})
+        ).structure
+
+    with backbone_repair_run(binding):
+        heavy = correct_sidechain_stereochemistry(carrier)
+        assert any(
+            event.kind is RepairEventKind.STEREOCHEMISTRY_CORRECTED
+            for event in heavy.repairs
+        )
+        assert not unresolved_backbone(heavy.structure, ile)
+
+        source = hydrogenated(carrier)
+        assert not unresolved_backbone(source, ile)
+        assert unresolved_backbone(hydrogenated(heavy.structure), ile)
+
+        result = correct_sidechain_stereochemistry(source)
+        assert result.structure == source
+        assert not result.repairs
+        assert any(
+            issue.kind is ValidationIssueKind.INVALID_STEREOCHEMISTRY
+            and issue.residue_id == thr
+            for issue in result.issues
+        )
+
+
+@pytest.mark.parametrize("near_first", (True, False))
+def test_stereo_batch_keeps_independent_corrections_beside_an_existing_gap(near_first):
+    offsets = (_CG2_CONTACT, _REMOTE) if near_first else (_REMOTE, _CG2_CONTACT)
+    carrier, binding = _staged(_stereo_pocket(offsets[0], peer_offset=offsets[1]))
+    ile, gap = ResidueId("A", 3), ResidueId("D", 3)
+    near, far = (ResidueId(chain, 7) for chain in ("BC" if near_first else "CB"))
+    with backbone_repair_run(binding):
+        assert not unresolved_backbone(carrier, ile)
+        assert unresolved_atom_names(carrier, gap) == {"O"}
+        result = correct_sidechain_stereochemistry(carrier)
+        assert not unresolved_backbone(result.structure, ile)
+        assert unresolved_atom_names(result.structure, gap) == {"O"}
+        independent = correct_sidechain_stereochemistry(
+            carrier, target_residue_ids=frozenset({far})
+        )
+
+    assert {
+        event.residue_id
+        for event in result.repairs
+        if event.kind is RepairEventKind.STEREOCHEMISTRY_CORRECTED
+    } == {far}
+    assert not any(event.residue_id == near for event in result.repairs)
+    assert {
+        issue.residue_id
+        for issue in result.issues
+        if issue.kind is ValidationIssueKind.INVALID_STEREOCHEMISTRY
+    } == {near}
+    assert result.structure == independent.structure
+    assert result.repairs == independent.repairs
+
+
 @pytest.mark.parametrize("case", _CASES)
 @pytest.mark.parametrize("fmt", (FileFormat.PDB, FileFormat.MMCIF))
 def test_reread_preserves_the_partial_placement(case, fmt):
@@ -334,6 +664,7 @@ def test_only_the_locatable_atom_of_an_underdetermined_group_is_published(case):
     assert _geometry(carrier, case.selected) == after
     with backbone_repair_run(binding):
         assert unresolved_backbone(carrier, rid)
+        assert usable_backbone_targets(carrier) == {case.selected}
     names = _unresolved(binding, carrier, rid)
     assert case.unknown.atom_name in names
     assert case.selected.atom_name not in names
@@ -551,3 +882,5 @@ def test_a_changed_carrier_does_not_inherit_stale_partial_credit(case, branch):
     ref, geometry = changes[branch]
     changed = _with_atom(carrier, ref, geometry)
     assert case.selected.atom_name in _unresolved(binding, changed, rid)
+    with backbone_repair_run(binding):
+        assert not usable_backbone_targets(changed)

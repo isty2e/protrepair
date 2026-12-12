@@ -1,6 +1,6 @@
 """Tetrahedral stereochemistry diagnostics over canonical structures."""
 
-from collections.abc import Collection, Iterable
+from collections.abc import Collection, Iterable, Iterator
 from dataclasses import dataclass
 from math import isfinite
 
@@ -115,38 +115,17 @@ def detect_sidechain_stereochemistry(
     violations: list[SidechainStereochemistryViolation] = []
     consistent: list[AtomRef] = []
     unassessed: list[AtomRef] = []
-    if residue_ids is None:
-        residues: Iterable[ResidueSite] = structure.constitution.iter_residues()
-        focused_residue_index_by_id: dict[ResidueId, ResidueIndex] | None = None
-    else:
-        focused_residue_entries = _focused_polymer_residue_entries(
-            structure,
-            residue_ids,
+    residues = (
+        structure.constitution.iter_residues()
+        if residue_ids is None
+        else (
+            residue
+            for _, residue in _focused_polymer_residue_entries(structure, residue_ids)
         )
-        residues = (residue for _, residue in focused_residue_entries)
-        focused_residue_index_by_id = {
-            residue.residue_id: residue_index
-            for residue_index, residue in focused_residue_entries
-        }
-
-    for residue in residues:
-        unknown = unresolved_atom_names(structure, residue.residue_id)
-        if unknown:
-            residue = residue.without_atom_sites(unknown)
-        template = component_library.get(residue.component_id)
-        if template is None or not template.has_tetrahedral_stereochemistry():
-            continue
-
-        residue_index = (
-            structure.constitution.residue_index(residue.residue_id)
-            if focused_residue_index_by_id is None
-            else focused_residue_index_by_id[residue.residue_id]
-        )
-        report = assess_residue_stereochemistry(
-            residue,
-            residue_geometry=structure.residue_geometry(residue_index),
-            template=template,
-        )
+    )
+    for report in residue_stereochemistry_reports(
+        structure, residues=residues, component_library=component_library
+    ):
         violations.extend(report.violations)
         consistent.extend(report.consistent_centers)
         unassessed.extend(report.unassessed_centers)
@@ -154,6 +133,43 @@ def detect_sidechain_stereochemistry(
     return StereochemistryReport(
         tuple(violations), tuple(consistent), tuple(unassessed)
     )
+
+
+def residue_stereochemistry_reports(
+    structure: ProteinStructure,
+    *,
+    residues: Iterable[ResidueSite],
+    component_library: ComponentLibrary,
+) -> Iterator[StereochemistryReport]:
+    """Assess declared centers on the coordinates usable in this branch.
+
+    Parameters
+    ----------
+    structure : ProteinStructure
+        Carrier for the selected sites and their backbone placements.
+    residues : Iterable[ResidueSite]
+        Polymer sites from the carrier, in evaluation order.
+    component_library : ComponentLibrary
+        Source of the ordered neighbors for each center.
+
+    Yields
+    ------
+    StereochemistryReport
+        One report per residue with at least one declared center, including
+        residues for which no center could be measured.
+    """
+    for residue in residues:
+        template = component_library.get(residue.component_id)
+        if template is None or not template.has_tetrahedral_stereochemistry():
+            continue
+
+        unknown = unresolved_atom_names(structure, residue.residue_id)
+        residue_index = structure.constitution.residue_index(residue.residue_id)
+        yield assess_residue_stereochemistry(
+            residue.without_atom_sites(unknown) if unknown else residue,
+            residue_geometry=structure.residue_geometry(residue_index),
+            template=template,
+        )
 
 
 def detect_standard_alpha_carbon_chirality_violations(

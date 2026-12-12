@@ -6,7 +6,6 @@ from protrepair.chemistry import ComponentLibrary
 from protrepair.state import (
     ClashPresenceState,
     OrientationCorrectionEligibilityState,
-    StereochemistryState,
     StructureChemistryReadinessFacts,
     StructureInteractionFacts,
     StructureIntrinsicGeometryFacts,
@@ -118,8 +117,7 @@ def _requires_intrinsic_geometry_correction(
         intrinsic_geometry_facts.protein_self_clash_state is ClashPresenceState.PRESENT
         or intrinsic_geometry_facts.orientation_correction_eligibility_state
         is OrientationCorrectionEligibilityState.ELIGIBLE
-        or intrinsic_geometry_facts.stereochemistry_state
-        is StereochemistryState.VIOLATED
+        or bool(intrinsic_geometry_facts.stereochemistry_candidate_ids)
         or (
             parser_compatibility_facts is not None
             and parser_compatibility_facts.has_parser_visible_proximity_burden()

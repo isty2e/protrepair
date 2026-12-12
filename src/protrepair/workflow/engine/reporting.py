@@ -639,11 +639,8 @@ def evaluate_workflow_branch_quality_score(
             if interaction_facts is None
             else interaction_facts.ligand_aware_total_overlap_angstrom
         ),
-        stereochemistry_violation_count=(
-            0
-            if intrinsic_facts.stereochemistry_state
-            is not StereochemistryState.VIOLATED
-            else 1
+        stereochemistry_violation_count=int(
+            bool(intrinsic_facts.stereochemistry_candidate_ids)
         ),
         severe_geometry_residue_count=severe_geometry_residue_count,
         search_depth=search_depth,
@@ -768,12 +765,20 @@ def _intrinsic_geometry_phase_outcome(
             blocking_scopes=blocking_scopes,
             details="intrinsic geometry correction is blocked",
         )
+    if intrinsic_geometry_facts.stereochemistry_state is StereochemistryState.VIOLATED:
+        return WorkflowPhaseOutcome(
+            phase=WorkflowPlanningPhase.INTRINSIC_GEOMETRY_CORRECTION,
+            status=WorkflowPhaseStatus.UNRESOLVED,
+            details=(
+                "side-chain stereochemistry violations remain"
+                if intrinsic_geometry_facts.stereochemistry_candidate_ids
+                else "side-chain stereochemistry violations remain on residues with unresolved backbone placements"
+            ),
+        )
     if (
         intrinsic_geometry_facts.protein_self_clash_state is ClashPresenceState.PRESENT
         or intrinsic_geometry_facts.orientation_correction_eligibility_state
         is not OrientationCorrectionEligibilityState.NOT_ELIGIBLE
-        or intrinsic_geometry_facts.stereochemistry_state
-        is StereochemistryState.VIOLATED
     ):
         return WorkflowPhaseOutcome(
             phase=WorkflowPlanningPhase.INTRINSIC_GEOMETRY_CORRECTION,

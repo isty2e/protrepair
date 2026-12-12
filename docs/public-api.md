@@ -76,6 +76,13 @@ Until then, the intrinsic geometry phase remains unresolved, but the missing
 measurement adds no stereochemistry penalty to the branch score. Glycine
 has no such center and does not by itself keep this phase open.
 
+During a backbone rebuild, only the atoms needed for each center determine
+whether it can be checked. For example, a failed carbonyl O placement does
+not prevent measuring CB in isoleucine. An inversion there still gives
+`VIOLATED`. While the residue has an unresolved backbone placement, the
+workflow excludes it from automatic side-chain correction and from the
+binary stereochemistry penalty.
+
 ## Existing Hydrogen Lengths
 
 `process_structure()` reports the X-H lengths of existing H, D, and T in

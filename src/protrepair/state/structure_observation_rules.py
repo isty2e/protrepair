@@ -3,7 +3,10 @@
 from collections.abc import Iterable, Mapping
 
 from protrepair.chemistry import ComponentLibrary
-from protrepair.diagnostics.stereochemistry import assess_residue_stereochemistry
+from protrepair.diagnostics.stereochemistry import (
+    StereochemistryReport,
+    residue_stereochemistry_reports,
+)
 from protrepair.state.hydrogen_expectation import (
     StructureHydrogenExpectationModel,
 )
@@ -16,7 +19,6 @@ from protrepair.state.structure_axes import (
     StereochemistryState,
 )
 from protrepair.structure.aggregate import ProteinStructure
-from protrepair.structure.backbone_availability import unresolved_backbone
 from protrepair.structure.constitution import ResidueSite
 from protrepair.structure.labels import ResidueId
 
@@ -206,37 +208,37 @@ def stereochemistry_state(
 ) -> StereochemistryState:
     """Return side-chain stereochemistry state over one residue collection."""
 
+    reports = residue_stereochemistry_reports(
+        structure, residues=residues, component_library=component_library
+    )
     return combine_stereochemistry_states(
-        _residue_stereochemistry_states(structure, residues, component_library)
+        stereochemistry_state_from_report(report) for report in reports
     )
 
 
-def _residue_stereochemistry_states(
-    structure: ProteinStructure,
-    residues: Iterable[ResidueSite],
-    component_library: ComponentLibrary,
-) -> Iterable[StereochemistryState]:
-    for residue in residues:
-        template = component_library.get(residue.component_id)
-        if template is None or not template.has_tetrahedral_stereochemistry():
-            continue
-        if unresolved_backbone(structure, residue.residue_id):
-            yield StereochemistryState.UNASSESSED
-            continue
+def stereochemistry_state_from_report(
+    report: StereochemistryReport,
+) -> StereochemistryState:
+    """Summarize measured centers and gaps in one diagnostic scope.
 
-        report = assess_residue_stereochemistry(
-            residue,
-            residue_geometry=structure.residue_geometry(
-                structure.constitution.residue_index(residue.residue_id)
-            ),
-            template=template,
-        )
-        if report.violations:
-            yield StereochemistryState.VIOLATED
-        elif report.unassessed_centers:
-            yield StereochemistryState.UNASSESSED
-        else:
-            yield StereochemistryState.CONSISTENT
+    Parameters
+    ----------
+    report : StereochemistryReport
+        All declared centers in the selected scope.
+
+    Returns
+    -------
+    StereochemistryState
+        A violation takes precedence over any gap. No centers means the
+        check does not apply.
+    """
+    if report.violations:
+        return StereochemistryState.VIOLATED
+    if report.unassessed_centers:
+        return StereochemistryState.UNASSESSED
+    if report.consistent_centers:
+        return StereochemistryState.CONSISTENT
+    return StereochemistryState.NOT_APPLICABLE
 
 
 def combine_stereochemistry_states(
@@ -277,4 +279,5 @@ __all__ = [
     "projection_chain_count",
     "sidechain_heavy_atom_completeness_state",
     "stereochemistry_state",
+    "stereochemistry_state_from_report",
 ]

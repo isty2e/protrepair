@@ -1,6 +1,5 @@
 """Local and backbone-window refinement workflow proposal adapters."""
 
-from protrepair.state import StereochemistryState
 from protrepair.structure.snapshot import ProteinStructureSnapshot
 from protrepair.transformer.atom_input import AtomInput
 from protrepair.transformer.continuous.domain import ContinuousRelaxationRegion
@@ -38,8 +37,7 @@ def local_refinement_is_admissible(domain: WorkflowActionDomain) -> bool:
         return True
     if (
         domain.intrinsic_geometry_facts is not None
-        and domain.intrinsic_geometry_facts.stereochemistry_state
-        is StereochemistryState.VIOLATED
+        and domain.intrinsic_geometry_facts.stereochemistry_candidate_ids
     ):
         return False
 
