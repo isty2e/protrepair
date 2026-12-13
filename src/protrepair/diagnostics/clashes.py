@@ -3,6 +3,7 @@
 from collections import defaultdict
 from collections.abc import Iterator, Mapping
 from dataclasses import InitVar, dataclass, field
+from itertools import groupby
 from math import floor, isfinite, sqrt
 from types import MappingProxyType
 from typing import cast
@@ -226,6 +227,17 @@ class ResidueContext:
             self.domain is ContactDomain.POLYMER
             and other.domain is ContactDomain.POLYMER
             and other.residue_id in self.peptide_neighbor_residue_ids
+        )
+
+    def _same_binding(self, other: Self) -> bool:
+        # A stationary contact endpoint can depend on a moved donor in its residue.
+        return (
+            self.polar_chemistry is other.polar_chemistry
+            and all(
+                other.residue_geometry.atoms_by_name.get(name) is geometry
+                for name, geometry in self.residue_geometry.atoms_by_name.items()
+            )
+            and self == other
         )
 
 
@@ -645,6 +657,17 @@ class ClashDetectionBasis:
             The graph or library changed, or the cell size cannot cover the cutoff.
         """
 
+        return self._bind_context(
+            structure, component_library, candidate_cell_size_angstrom, None
+        )
+
+    def _bind_context(
+        self,
+        structure: ProteinStructure,
+        component_library: ComponentLibrary | None,
+        candidate_cell_size_angstrom: float | None,
+        reference: "_ReferenceSites | None",
+    ) -> ClashDetectionContext:
         if not self.is_compatible_with(structure):
             raise ValueError(
                 "clash detection basis requires its compatible immutable constitution "
@@ -674,24 +697,12 @@ class ClashDetectionBasis:
             structure,
             self._residue_context_bases,
         )
-        atom_sites = tuple(
-            AtomSite(
-                atom_name=atom_site_basis.atom_name,
-                element=atom_site_basis.element,
-                geometry=(
-                    residue_contexts[
-                        atom_site_basis.residue_context_index
-                    ].residue_geometry.atom_geometry(atom_site_basis.atom_name)
-                ),
-                context=residue_contexts[atom_site_basis.residue_context_index],
-                grid_cell_size_angstrom=candidate_cell_size_angstrom,
+        if reference is None or reference.cell_size != candidate_cell_size_angstrom:
+            atom_sites = _position_sites(
+                self._atom_site_bases, residue_contexts, candidate_cell_size_angstrom
             )
-            for atom_site_basis in self._atom_site_bases
-            if atom_site_basis.atom_name
-            not in residue_contexts[
-                atom_site_basis.residue_context_index
-            ].unusable_atoms
-        )
+        else:
+            atom_sites = reference.rebind(residue_contexts)
 
         return ClashDetectionContext(
             atom_sites=atom_sites,
@@ -707,6 +718,114 @@ class ClashDetectionBasis:
             candidate_cell_size_angstrom=candidate_cell_size_angstrom,
             _construction_token=_PREPARED_CLASH_ARTIFACT_TOKEN,
         )
+
+
+def _position_sites(
+    bases: tuple[_AtomSiteBasis, ...],
+    contexts: tuple[ResidueContext, ...],
+    cell_size: float,
+) -> tuple[AtomSite, ...]:
+    sites = []
+    for base in bases:
+        context = contexts[base.residue_context_index]
+        if base.atom_name in context.unusable_atoms:
+            continue
+        sites.append(
+            AtomSite(
+                atom_name=base.atom_name,
+                element=base.element,
+                geometry=context.residue_geometry.atom_geometry(base.atom_name),
+                context=context,
+                grid_cell_size_angstrom=cell_size,
+            )
+        )
+    return tuple(sites)
+
+
+class _ReferenceSites:
+    def __init__(
+        self, basis: ClashDetectionBasis, context: ClashDetectionContext
+    ) -> None:
+        self.cell_size = context.candidate_cell_size_angstrom
+        sites = {
+            rid: tuple(group)
+            for rid, group in groupby(context.atom_sites, lambda site: site.residue_id)
+        }
+        # Group the complete inventory: the first pose can omit an entire residue.
+        self._groups = tuple(
+            (i, tuple(group), sites.get(basis._residue_context_bases[i].residue_id, ()))
+            for i, group in groupby(
+                basis._atom_site_bases, lambda b: b.residue_context_index
+            )
+        )
+
+    def rebind(self, contexts: tuple[ResidueContext, ...]) -> tuple[AtomSite, ...]:
+        result: list[AtomSite] = []
+        for i, bases, sites in self._groups:
+            if sites and contexts[i]._same_binding(sites[0].context):
+                result.extend(sites)
+            else:
+                result.extend(_position_sites(bases, contexts, self.cell_size))
+        return tuple(result)
+
+
+@dataclass(frozen=True, slots=True)
+class ClashPoseSeries:
+    """Reuse positioned sites from the first pose of one candidate scan.
+
+    Create a series per scan. It retains the first pose's sites and residue
+    contexts until the series is released. The basis can outlive the scan.
+
+    Parameters
+    ----------
+    basis : ClashDetectionBasis
+        Graph and policy shared by all poses in this scan.
+    """
+
+    basis: ClashDetectionBasis
+    _reference: _ReferenceSites | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    @property
+    def candidate_cell_size_angstrom(self) -> float:
+        """Return the smallest grid cell width the basis accepts, in angstroms."""
+        return self.basis.candidate_cell_size_angstrom
+
+    def bind_context(
+        self,
+        structure: ProteinStructure,
+        *,
+        component_library: ComponentLibrary,
+        candidate_cell_size_angstrom: float,
+    ) -> ClashDetectionContext:
+        """Bind a pose with the same checks as the underlying basis.
+
+        Parameters
+        ----------
+        structure : ProteinStructure
+            Current coordinates on the prepared graph.
+        component_library : ComponentLibrary
+            Definitions used to prepare the basis.
+        candidate_cell_size_angstrom : float
+            Grid spacing for this search.
+
+        Returns
+        -------
+        ClashDetectionContext
+            Current sites in canonical order, including any availability changes.
+
+        Raises
+        ------
+        ValueError
+            The graph, library or grid spacing is incompatible with the basis.
+        """
+        context = self.basis._bind_context(
+            structure, component_library, candidate_cell_size_angstrom, self._reference
+        )
+        if self._reference is None:
+            object.__setattr__(self, "_reference", _ReferenceSites(self.basis, context))
+        return context
 
 
 @dataclass(frozen=True, slots=True)

@@ -5,7 +5,7 @@ from dataclasses import InitVar, dataclass, field
 from protrepair.chemistry import ComponentLibrary, build_default_component_library
 from protrepair.chemistry.microstate.context import PolymerChemistryBindings
 from protrepair.diagnostics.clashes import (
-    ClashDetectionBasis,
+    ClashPoseSeries,
     prepare_clash_detection_basis,
 )
 from protrepair.scope import ResidueSetScope
@@ -108,7 +108,7 @@ def derive_orientation_correction_eligibility_state(
     """Return whether one structure admits a discrete orientation correction."""
 
     snapshot = ProteinStructureSnapshot.from_structure(structure)
-    clash_basis: ClashDetectionBasis | None = None
+    poses: ClashPoseSeries | None = None
     for residue in structure.constitution.iter_residues(include_ligands=False):
         atom_input = AtomInput(
             atom_indices=structure.constitution.atom_indices_for_residue(
@@ -122,9 +122,11 @@ def derive_orientation_correction_eligibility_state(
         ):
             continue
 
-        if clash_basis is None:
-            clash_basis = prepare_clash_detection_basis(
-                structure, component_library=component_library
+        if poses is None:
+            poses = ClashPoseSeries(
+                prepare_clash_detection_basis(
+                    structure, component_library=component_library
+                )
             )
 
         if (
@@ -134,7 +136,7 @@ def derive_orientation_correction_eligibility_state(
                 structure=structure,
                 residue_id=residue.residue_id,
                 component_library=component_library,
-                clash_basis=clash_basis,
+                clash_basis=poses,
             )
             is not None
         ):

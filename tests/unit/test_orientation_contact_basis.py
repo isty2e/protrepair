@@ -1,4 +1,4 @@
-"""Orientation observation reuses graph facts, not coordinate scores."""
+"""Orientation scans reuse unchanged sites and rescore every pose."""
 
 from unittest.mock import patch
 
@@ -15,7 +15,11 @@ from tests.support.refinement_contract import build_refinement_inputs
 
 from protrepair.chemistry import build_default_component_library
 from protrepair.chemistry.polar_contacts import PolarContactChemistry
-from protrepair.diagnostics.clashes import prepare_clash_detection_basis
+from protrepair.diagnostics.clashes import (
+    ClashDetectionContext,
+    ClashPoseSeries,
+    prepare_clash_detection_basis,
+)
 from protrepair.geometry import Vec3
 from protrepair.state import OrientationCorrectionEligibilityState
 from protrepair.structure.labels import ResidueId
@@ -46,6 +50,30 @@ def test_orientation_observation_constructs_polar_chemistry_once() -> None:
     assert state is OrientationCorrectionEligibilityState.ELIGIBLE
     assert derive.call_count == 1
     assert source.geometry is before
+
+
+def test_orientation_scan_reuses_only_unchanged_residue_sites() -> None:
+    source = load_case_structure(REFINEMENT_BENCHMARK_CASES["3g8l-asn182"])
+    library = build_default_component_library()
+    with patch.object(
+        ClashDetectionContext,
+        "detect_clashes",
+        autospec=True,
+        side_effect=ClashDetectionContext.detect_clashes,
+    ) as search:
+        derive_orientation_correction_eligibility_state(
+            source, component_library=library
+        )
+
+    original, rotated = search.call_args_list[:2]
+    before, after = original.args[0], rotated.args[0]
+    assert before.geometry is source.geometry
+    assert after.geometry is not before.geometry
+    assert original.kwargs["focus_residue_ids"] == rotated.kwargs["focus_residue_ids"]
+    (focus,) = original.kwargs["focus_residue_ids"]
+    assert any(site.residue_id != focus for site in before.atom_sites)
+    for old, new in zip(before.atom_sites, after.atom_sites, strict=True):
+        assert (old is new) == (old.residue_id != focus)
 
 
 @pytest.mark.parametrize("empty", [False, True])
@@ -81,9 +109,11 @@ def test_no_applicable_orientation_does_not_prepare_contacts(empty: bool) -> Non
 
 @pytest.mark.parametrize("case_id", ["3g8l-asn182", "1bkr-his42", "1xgo-leu253"])
 @pytest.mark.parametrize("hydrogenated", [False, True])
+@pytest.mark.parametrize("share_sites", [False, True])
 def test_bound_orientation_score_and_selection_equal_fresh(
     case_id: str,
     hydrogenated: bool,
+    share_sites: bool,
 ) -> None:
     case = REFINEMENT_BENCHMARK_CASES[case_id]
     source = load_case_structure(case)
@@ -96,6 +126,7 @@ def test_bound_orientation_score_and_selection_equal_fresh(
         context_radius_angstrom=4.0,
     )
     basis = prepare_clash_detection_basis(source, component_library=library)
+    poses = ClashPoseSeries(basis) if share_sites else basis
     for residue_id in case.focus_residue_ids:
         fresh = select_best_discrete_correction_candidate(
             snapshot=snapshot,
@@ -110,7 +141,7 @@ def test_bound_orientation_score_and_selection_equal_fresh(
             structure=source,
             residue_id=residue_id,
             component_library=library,
-            clash_basis=basis,
+            clash_basis=poses,
         )
 
         assert reused == fresh

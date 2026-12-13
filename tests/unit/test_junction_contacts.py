@@ -25,6 +25,7 @@ from protrepair.diagnostics.clash_pair_generation import PreparedAtomSitePairInd
 from protrepair.diagnostics.clashes import (
     ClashDetectionContext,
     ClashPolicy,
+    ClashPoseSeries,
     ClashReport,
     StericClash,
 )
@@ -41,6 +42,7 @@ from protrepair.diagnostics.junction_geometry import (
 )
 from protrepair.diagnostics.near_covalent import NearCovalentContactPolicy
 from protrepair.diagnostics.parser_readability import RDKitProximityBondCluster
+from protrepair.geometry import Vec3
 from protrepair.io import FileFormat, read_structure_string
 from protrepair.state.chemistry_observation import StructureChemistryObservation
 from protrepair.structure import AtomRef, ProteinStructure, ResidueId
@@ -162,14 +164,16 @@ def test_a_local_template_cannot_replace_a_missing_support_arm(
 
 
 @pytest.mark.parametrize("all_sugar", [False, True])
+@pytest.mark.parametrize("share_sites", [False, True])
 def test_a_view_retains_the_availability_of_its_binding(
-    monkeypatch: pytest.MonkeyPatch, all_sugar: bool
+    monkeypatch: pytest.MonkeyPatch, all_sugar: bool, share_sites: bool
 ) -> None:
     deposit = deposited_glycan(SER)
     source = deposit.read()
     basis = clashes.prepare_clash_detection_basis(
         source, component_library=_LIBRARY, policy=ClashPolicy(include_ligands=True)
     )
+    binding = ClashPoseSeries(basis) if share_sites else basis
     names = (
         frozenset(ref.atom_name for ref in deposit.atoms if ref.residue_id == ROOT)
         if all_sugar
@@ -187,7 +191,7 @@ def test_a_view_retains_the_availability_of_its_binding(
         snapshot = assess_focused_contacts(
             source,
             component_library=_LIBRARY,
-            clash_basis=basis,
+            clash_basis=binding,
             focus_residue_ids=_FOCUS,
         )
         assert snapshot.junctions == geometry.touching(_FOCUS)
@@ -205,7 +209,10 @@ def test_a_view_retains_the_availability_of_its_binding(
 
     _, rebound = assess_junction_contacts(source, component_library=_LIBRARY)
     assert assess_focused_contacts(
-        source, component_library=_LIBRARY, clash_basis=basis, focus_residue_ids=_FOCUS
+        source,
+        component_library=_LIBRARY,
+        clash_basis=binding,
+        focus_residue_ids=_FOCUS,
     ).steric == rebound.touching(_FOCUS)
     assert rebound.touching(_FOCUS).disposition_counts() == {
         ContactDisposition.BONDED_NEIGHBOR: 4
@@ -458,6 +465,40 @@ def test_prepared_contacts_refuse_a_different_chemical_interpretation() -> None:
         )
 
 
+def test_pose_series_keeps_graph_and_grid_checks_after_binding() -> None:
+    source = deposited_glycan(SER).read()
+    basis = clashes.prepare_clash_detection_basis(
+        source, component_library=_LIBRARY, policy=ClashPolicy(include_ligands=True)
+    )
+    series = ClashPoseSeries(basis)
+    size = basis.candidate_cell_size_angstrom
+
+    def bind(structure: ProteinStructure, spacing: float) -> ClashDetectionContext:
+        return series.bind_context(
+            structure, component_library=_LIBRARY, candidate_cell_size_angstrom=spacing
+        )
+
+    original = bind(source, size)
+    with pytest.raises(ValueError, match="immutable constitution and topology"):
+        bind(_edit_edge(source, SER.ref, _C1, None, None), size)
+    with pytest.raises(ValueError, match="candidate cell size"):
+        bind(source, size / 2)
+    with pytest.raises(ValueError, match="component library"):
+        series.bind_context(
+            source,
+            component_library=ComponentLibrary(),
+            candidate_cell_size_angstrom=size,
+        )
+
+    wider = bind(source, size + 1)
+    assert wider == basis.bind_context(source, candidate_cell_size_angstrom=size + 1)
+    assert (
+        wider.detect_clashes()
+        == original.detect_clashes()
+        == bind(source, size).detect_clashes()
+    )
+
+
 def test_an_excluded_hydrogen_is_not_a_missing_junction_arm(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -495,11 +536,8 @@ def test_an_excluded_hydrogen_is_not_a_missing_junction_arm(
         )
 
 
-@pytest.mark.parametrize("donor_x", [3.0, 13.0])
-def test_unavailable_donor_cannot_exempt_an_observed_hydrogen_contact(
-    donor_x: float,
-) -> None:
-    source = read_structure_string(
+def _donor_source(donor_x: float) -> ProteinStructure:
+    return read_structure_string(
         f"""ATOM      1  C   GLY A   1      -1.200   0.000   0.000  1.00 20.00           C
 ATOM      2  O   GLY A   1       0.000   0.000   0.000  1.00 20.00           O
 TER
@@ -510,12 +548,55 @@ END
 """,
         FileFormat.PDB,
     )
-    stage, availability = rebuild_selected_backbones(source, _LIBRARY)
+
+
+@pytest.mark.parametrize("donor_x", [3.0, 13.0])
+def test_unavailable_donor_cannot_exempt_an_observed_hydrogen_contact(
+    donor_x: float,
+) -> None:
+    stage, availability = rebuild_selected_backbones(_donor_source(donor_x), _LIBRARY)
     with backbone_repair_run(availability):
         _, view = assess_junction_contacts(stage.structure, component_library=_LIBRARY)
     assert view.unavailable == {AtomRef(ResidueId("B", 1), "N")}
     (hit,) = view.raw_report().clashes
     assert (hit.left_atom_name, hit.right_atom_name) == ("O", "H")
+
+
+def test_pose_series_rechecks_a_donor_outside_the_focused_pair() -> None:
+    stage, availability = rebuild_selected_backbones(_donor_source(3.0), _LIBRARY)
+    source = stage.structure
+    basis = clashes.prepare_clash_detection_basis(source, component_library=_LIBRARY)
+    poses = ClashPoseSeries(basis)
+    focus = frozenset({ResidueId("A", 1)})
+    donor = ResidueId("B", 1)
+
+    def has_hit(structure: ProteinStructure) -> bool:
+        actual = assess_focused_contacts(
+            structure,
+            component_library=_LIBRARY,
+            clash_basis=poses,
+            focus_residue_ids=focus,
+        )
+        assert actual == assess_focused_contacts(
+            structure,
+            component_library=_LIBRARY,
+            clash_basis=basis,
+            focus_residue_ids=focus,
+        )
+        return any(
+            (row.hit.left_atom_name, row.hit.right_atom_name) == ("O", "H")
+            for row in actual.steric.contacts
+        )
+
+    assert not has_hit(source)
+    geometry = source.residue_geometry(source.constitution.residue_index(donor))
+    tilted = geometry.with_atom_geometry(
+        "N", geometry.atom_geometry("N").with_position(Vec3(1.8, 1.2, 0.0))
+    )
+    assert has_hit(source.with_updated_residue_geometries([(donor, tilted)]))
+    with backbone_repair_run(availability):
+        assert has_hit(source)
+    assert not has_hit(source)
 
 
 def test_hit_identity_order_and_multiplicity_survive_attribution(

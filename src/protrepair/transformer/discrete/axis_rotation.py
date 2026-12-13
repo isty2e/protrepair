@@ -6,6 +6,7 @@ from math import pi
 from protrepair.chemistry.component.library import ComponentLibrary
 from protrepair.diagnostics.clashes import (
     ClashDetectionBasis,
+    ClashPoseSeries,
     StericClash,
     prepare_clash_detection_basis,
 )
@@ -60,7 +61,7 @@ def select_best_discrete_correction_candidate(
     structure: ProteinStructure,
     residue_id: ResidueId,
     component_library: ComponentLibrary,
-    clash_basis: ClashDetectionBasis | None = None,
+    clash_basis: ClashDetectionBasis | ClashPoseSeries | None = None,
 ) -> DiscreteCorrectionCandidate | None:
     """Return one improved residue-local discrete correction candidate if any."""
 
@@ -189,7 +190,7 @@ def build_rotated_axis_correction_candidate(
     formal_charge_by_atom_name: tuple[tuple[str, int | None], ...],
     definition: AxisRotationCorrectionDefinition,
     component_library: ComponentLibrary,
-    clash_basis: ClashDetectionBasis | None = None,
+    clash_basis: ClashDetectionBasis | ClashPoseSeries | None = None,
 ) -> DiscreteCorrectionCandidate:
     """Return one 180-degree axis-rotated residue candidate."""
 
@@ -238,7 +239,7 @@ def score_discrete_correction_candidate(
     residue_id: ResidueId,
     component_library: ComponentLibrary,
     moved_atom_indices: tuple[AtomIndex, ...],
-    clash_basis: ClashDetectionBasis | None = None,
+    clash_basis: ClashDetectionBasis | ClashPoseSeries | None = None,
 ) -> DiscreteCorrectionCandidate:
     """Return one scored residue-local discrete correction candidate."""
 
