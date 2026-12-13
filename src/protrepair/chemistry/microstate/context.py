@@ -1,7 +1,8 @@
 """Read amino-acid chemistry without confusing selection with realization."""
 
 from collections import Counter, defaultdict
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 
@@ -10,6 +11,7 @@ from protrepair.chemistry.microstate.bound_protonation import (
     BoundSiteProtonations,
     active_site_protonations,
     requested_site,
+    site_protonation_run,
 )
 from protrepair.chemistry.microstate.catalog import (
     PeptideLinkage,
@@ -36,11 +38,13 @@ from protrepair.structure.aggregate import ProteinStructure
 from protrepair.structure.backbone_availability import (
     BackboneAvailability,
     active_backbone_availability,
+    backbone_repair_run,
     unresolved_backbone,
 )
 from protrepair.structure.bound_peptide_ports import (
     BoundPeptidePorts,
     active_peptide_ports,
+    peptide_port_run,
 )
 from protrepair.structure.constitution import (
     AtomSite,
@@ -79,6 +83,16 @@ class PolymerChemistryBindings:
             and self.ports is active_peptide_ports()
             and self.protonations is active_site_protonations()
         )
+
+    @contextmanager
+    def activate(self) -> Iterator[None]:
+        """Use the captured bindings for a deferred read, then restore the caller's."""
+        with (
+            site_protonation_run(self.protonations),
+            peptide_port_run(self.ports),
+            backbone_repair_run(self.backbone),
+        ):
+            yield
 
 
 def _hydrogen_parent(

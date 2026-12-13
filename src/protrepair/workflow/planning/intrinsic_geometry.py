@@ -1,6 +1,9 @@
 """Decision-owned intrinsic geometry facts with action eligibility overlays."""
 
+from dataclasses import InitVar, dataclass, field
+
 from protrepair.chemistry import ComponentLibrary, build_default_component_library
+from protrepair.chemistry.microstate.context import PolymerChemistryBindings
 from protrepair.diagnostics.clashes import (
     ClashDetectionBasis,
     prepare_clash_detection_basis,
@@ -11,13 +14,64 @@ from protrepair.state import (
     StructureChemistryReadinessFacts,
     StructureIntrinsicGeometryFacts,
 )
+from protrepair.state.structure_geometry import IntrinsicGeometryMeasurements
 from protrepair.structure.aggregate import ProteinStructure
+from protrepair.structure.labels import ResidueId
 from protrepair.structure.snapshot import ProteinStructureSnapshot
 from protrepair.transformer.atom_input import AtomInput, AtomInputBasis
 from protrepair.transformer.discrete.axis_rotation import (
     select_best_discrete_correction_candidate,
     snapshot_has_applicable_axis_rotation_correction,
 )
+
+
+@dataclass(frozen=True, slots=True)
+class PlanningIntrinsicGeometry:
+    """Measure the actual structure now and evaluate hypothetical rotations on demand."""
+
+    carrier: ProteinStructure
+    component_library: ComponentLibrary = field(repr=False)
+    chemistry_readiness_facts: InitVar[StructureChemistryReadinessFacts]
+    _bindings: PolymerChemistryBindings = field(
+        init=False, default_factory=PolymerChemistryBindings, repr=False
+    )
+    _measured: IntrinsicGeometryMeasurements = field(init=False, repr=False)
+    _resolved: StructureIntrinsicGeometryFacts | None = field(
+        init=False, default=None, compare=False, repr=False
+    )
+
+    def __post_init__(
+        self, chemistry_readiness_facts: StructureChemistryReadinessFacts
+    ) -> None:
+        measured = IntrinsicGeometryMeasurements.from_structure(
+            self.carrier,
+            component_library=self.component_library,
+            chemistry_readiness_facts=chemistry_readiness_facts,
+        )
+        object.__setattr__(self, "_measured", measured)
+
+    @property
+    def stereochemistry_candidate_ids(self) -> tuple[ResidueId, ...]:
+        return self._measured.stereochemistry_candidate_ids
+
+    @property
+    def protein_self_clash_count(self) -> int:
+        return self._measured.protein_self_clash_count
+
+    @property
+    def facts(self) -> StructureIntrinsicGeometryFacts:
+        """Return full facts only after the orientation search has succeeded."""
+        resolved = self._resolved
+        if resolved is None:
+            with self._bindings.activate():
+                eligibility = derive_orientation_correction_eligibility_state(
+                    self.carrier, component_library=self.component_library
+                )
+            resolved = StructureIntrinsicGeometryFacts.from_measurements(
+                self._measured, eligibility
+            )
+            object.__setattr__(self, "_resolved", resolved)
+        return resolved
 
 
 def derive_structure_intrinsic_geometry_facts(

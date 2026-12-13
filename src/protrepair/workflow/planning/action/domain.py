@@ -40,6 +40,7 @@ from protrepair.workflow.planning.action.proposals import WorkflowExecutableActi
 from protrepair.workflow.planning.action.registry import WorkflowActionAdoption
 from protrepair.workflow.planning.assessment.deficits import (
     WorkflowDeficitDisposition,
+    WorkflowDeficitObservation,
     WorkflowStateDeficit,
 )
 from protrepair.workflow.planning.capability import (
@@ -50,6 +51,7 @@ from protrepair.workflow.planning.completion import transformer_candidates
 from protrepair.workflow.planning.context_projection import (
     planning_context_is_holo_for_structure,
 )
+from protrepair.workflow.planning.intrinsic_geometry import PlanningIntrinsicGeometry
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,8 +135,13 @@ class WorkflowExplicitRepairReadView:
     transform_requests: WorkflowTransformRequests
     coverage_facts: StructureCoverageFacts
     chemistry_readiness_facts: StructureChemistryReadinessFacts
-    intrinsic_geometry_facts: StructureIntrinsicGeometryFacts | None = None
+    geometry: PlanningIntrinsicGeometry | None = None
     execution_projection: LocalContinuousExecutionResidueProjection | None = None
+
+    @property
+    def intrinsic_geometry_facts(self) -> StructureIntrinsicGeometryFacts | None:
+        """Include the orientation answer when the caller requests all facts."""
+        return None if self.geometry is None else self.geometry.facts
 
     def __post_init__(self) -> None:
         if self.execution_projection is not None and not isinstance(
@@ -229,10 +236,7 @@ class WorkflowExplicitRepairReadView:
         prerequisite_residue_ids = self.prerequisite_residue_ids()
         if not prerequisite_residue_ids:
             return ()
-        if (
-            self.intrinsic_geometry_facts is not None
-            and self.intrinsic_geometry_facts.stereochemistry_candidate_ids
-        ):
+        if self.geometry is not None and self.geometry.stereochemistry_candidate_ids:
             return ()
 
         coverage_by_residue_id = {
@@ -267,9 +271,13 @@ class WorkflowCompletionReadView:
     """Completion-family read view over coverage and chemistry deficits."""
 
     requested_goals: RequestedGoalSet
-    state_deficit: WorkflowStateDeficit
+    deficits: WorkflowDeficitObservation
     chemistry_readiness_facts: StructureChemistryReadinessFacts
     explicit_repair: WorkflowExplicitRepairReadView
+
+    @property
+    def state_deficit(self) -> WorkflowStateDeficit:
+        return self.deficits.resolved
 
     def requires_atom_completion(self) -> bool:
         """Return whether unblocked required atom coverage remains."""
@@ -277,7 +285,7 @@ class WorkflowCompletionReadView:
         return any(
             atom_deficit.disposition is WorkflowDeficitDisposition.REQUIRED
             and not atom_deficit.blocked_by_component_support
-            for atom_deficit in self.state_deficit.coverage.atom_deficits
+            for atom_deficit in self.deficits.non_geometry.coverage.atom_deficits
         ) or bool(self.explicit_repair.atom_completion_residue_ids())
 
     def requires_retained_non_polymer_hydrogen_completion(self) -> bool:
@@ -300,24 +308,27 @@ class WorkflowBurdenReadView:
 
     structure: ProteinStructure
     planning_context: WorkflowPlanningContext
-    state_deficit: WorkflowStateDeficit
+    deficits: WorkflowDeficitObservation
+
+    @property
+    def state_deficit(self) -> WorkflowStateDeficit:
+        return self.deficits.resolved
 
     def has_intrinsic_geometry_burden(self) -> bool:
         """Return whether intrinsic geometry burden is present."""
 
-        intrinsic_geometry = self.state_deficit.intrinsic_geometry
-        return intrinsic_geometry is not None and intrinsic_geometry.has_burden()
+        return self.deficits.intrinsic_geometry_disposition is not None
 
     def has_parser_compatibility_burden(self) -> bool:
         """Return whether parser-profile compatibility burden is present."""
 
-        parser_compatibility = self.state_deficit.parser_compatibility
+        parser_compatibility = self.deficits.non_geometry.parser_compatibility
         return parser_compatibility is not None and parser_compatibility.has_burden()
 
     def has_interaction_burden(self) -> bool:
         """Return whether ligand-aware interaction burden is present."""
 
-        interaction = self.state_deficit.interaction
+        interaction = self.deficits.non_geometry.interaction
         return interaction is not None and interaction.has_burden()
 
     def is_holo_context(self) -> bool:
@@ -368,11 +379,10 @@ class WorkflowActionDomain:
     requested_goals: RequestedGoalSet
     transform_requests: WorkflowTransformRequests
     planning_context: WorkflowPlanningContext
-    state_deficit: WorkflowStateDeficit
+    deficits: WorkflowDeficitObservation
     boundary_facts: StructureBoundaryStateFacts
     disulfide_topology_facts: StructureDisulfideTopologyFacts
     disulfide_hydrogen_facts: StructureDisulfideHydrogenFacts
-    intrinsic_geometry_facts: StructureIntrinsicGeometryFacts | None = None
     parser_compatibility_facts: StructureParserCompatibilityFacts | None = None
     interaction_facts: StructureInteractionFacts | None = None
     explicit_repair_refinement_execution_projection: (
@@ -411,6 +421,15 @@ class WorkflowActionDomain:
                 "workflow action domains require disulfide hydrogen facts for "
                 "the active structure"
             )
+        geometry = self.deficits.geometry
+        if geometry is not None and (
+            geometry.carrier is not self.structure
+            or geometry.component_library is not self.component_library
+        ):
+            raise ValueError(
+                "workflow action domains require geometry for the active "
+                "structure and component library"
+            )
         object.__setattr__(
             self,
             "adopted_actions",
@@ -426,6 +445,20 @@ class WorkflowActionDomain:
             relaxation_executions=self.relaxation_executions,
             attempts=self.attempts,
         )
+
+    @property
+    def state_deficit(self) -> WorkflowStateDeficit:
+        """Return the complete deficit value, including orientation eligibility."""
+        return self.deficits.resolved
+
+    @property
+    def geometry(self) -> PlanningIntrinsicGeometry | None:
+        return self.deficits.geometry
+
+    @property
+    def intrinsic_geometry_facts(self) -> StructureIntrinsicGeometryFacts | None:
+        """Include the orientation answer when the caller requests all facts."""
+        return None if self.geometry is None else self.geometry.facts
 
     @property
     def structure(self) -> ProteinStructure:
@@ -517,7 +550,7 @@ class WorkflowActionDomain:
             transform_requests=self.transform_requests,
             coverage_facts=self.coverage_facts,
             chemistry_readiness_facts=self.chemistry_readiness_facts,
-            intrinsic_geometry_facts=self.intrinsic_geometry_facts,
+            geometry=self.geometry,
             execution_projection=self.explicit_repair_refinement_execution_projection,
         )
 
@@ -527,7 +560,7 @@ class WorkflowActionDomain:
 
         return WorkflowCompletionReadView(
             requested_goals=self.requested_goals,
-            state_deficit=self.state_deficit,
+            deficits=self.deficits,
             chemistry_readiness_facts=self.chemistry_readiness_facts,
             explicit_repair=self.explicit_repair,
         )
@@ -539,7 +572,7 @@ class WorkflowActionDomain:
         return WorkflowBurdenReadView(
             structure=self.structure,
             planning_context=self.planning_context,
-            state_deficit=self.state_deficit,
+            deficits=self.deficits,
         )
 
     @property

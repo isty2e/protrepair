@@ -305,7 +305,7 @@ class WorkflowPlanningPolicy:
     ) -> WorkflowDeficitDisposition | None:
         """Return the strongest active deficit disposition for one family."""
 
-        state_deficit = domain.state_deficit
+        state_deficit = domain.deficits.non_geometry
         if policy_family is WorkflowPolicyFamily.COVERAGE_GAP:
             return _strongest_disposition(
                 gap_deficit.disposition
@@ -352,12 +352,7 @@ class WorkflowPlanningPolicy:
                 for operator_deficit in state_deficit.backbone_window_operator
             )
         if policy_family is WorkflowPolicyFamily.INTRINSIC_GEOMETRY:
-            intrinsic_geometry = state_deficit.intrinsic_geometry
-            return (
-                intrinsic_geometry.disposition
-                if intrinsic_geometry is not None
-                else None
-            )
+            return domain.deficits.intrinsic_geometry_disposition
         if policy_family is WorkflowPolicyFamily.PARSER_COMPATIBILITY:
             parser_compatibility = state_deficit.parser_compatibility
             return (

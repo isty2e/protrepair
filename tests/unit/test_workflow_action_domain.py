@@ -85,7 +85,10 @@ from protrepair.workflow.planning.action.registry import (
     action_adoption_for_registry,
     action_registry_entry_for_type,
 )
-from protrepair.workflow.planning.assessment.deficits import WorkflowStateDeficit
+from protrepair.workflow.planning.assessment.deficits import (
+    WorkflowDeficitObservation,
+    WorkflowStateDeficit,
+)
 from protrepair.workflow.planning.completion import transformer_candidates
 from protrepair.workflow.planning.default_action_registry import (
     WORKFLOW_ACTION_REGISTRY,
@@ -100,6 +103,7 @@ from protrepair.workflow.planning.default_action_registry.terminal_proposals imp
 from protrepair.workflow.planning.default_action_registry.topology_proposals import (
     polymer_hydrogen_topology_resolution_proposals,
 )
+from protrepair.workflow.planning.intrinsic_geometry import PlanningIntrinsicGeometry
 from protrepair.workflow.planning.planner import plan_workflow_actions
 
 
@@ -353,6 +357,25 @@ def test_workflow_action_domain_exposes_cohesive_read_views() -> None:
     assert domain.memory.has_prior_augmentation_adoption() is False
     assert domain.burden.has_intrinsic_geometry_burden() is False
     assert domain.span_reconstruction.allows_reconstruction() is False
+
+
+@pytest.mark.parametrize("change", ["carrier", "library"])
+def test_action_domain_rejects_geometry_from_a_different_context(change: str) -> None:
+    domain = _workflow_action_domain(_heavy_complete_structure())
+    other = _workflow_action_domain(
+        _heavy_complete_structure() if change == "carrier" else domain.structure,
+        component_library=(
+            replace(domain.component_library)
+            if change == "library"
+            else domain.component_library
+        ),
+    )
+    geometry = PlanningIntrinsicGeometry(
+        other.structure, other.component_library, other.chemistry_readiness_facts
+    )
+
+    with pytest.raises(ValueError, match="geometry"):
+        replace(domain, deficits=replace(domain.deficits, geometry=geometry))
 
 
 def test_local_refinement_domain_can_use_prior_augmentation_memory() -> None:
@@ -712,7 +735,12 @@ def _workflow_action_domain(
         requested_goals=active_requested_goals,
         transform_requests=active_transform_requests,
         planning_context=active_planning_context,
-        state_deficit=state_deficit,
+        deficits=WorkflowDeficitObservation(
+            non_geometry=state_deficit,
+            geometry=None,
+            requested_goals=active_requested_goals,
+            planning_context=active_planning_context,
+        ),
         boundary_facts=StructureBoundaryStateFacts.from_structure(structure),
         disulfide_topology_facts=disulfide_topology_facts,
         disulfide_hydrogen_facts=disulfide_hydrogen_facts,

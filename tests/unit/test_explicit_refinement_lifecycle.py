@@ -1,6 +1,7 @@
 """Explicit requests survive preparation without requiring an automatic burden."""
 
-from dataclasses import replace
+from dataclasses import asdict, replace
+from unittest.mock import patch
 
 import pytest
 from tests.support.canonical_builders import (
@@ -9,15 +10,42 @@ from tests.support.canonical_builders import (
     chain_payload,
     residue_payload,
 )
+from tests.support.refinement_benchmarks import load_case_structure
+from tests.support.refinement_cases import REFINEMENT_BENCHMARK_CASES
 
 from protrepair.api import process_structure
-from protrepair.chemistry import RestraintLibrary
+from protrepair.chemistry import (
+    ComponentLibrary,
+    RestraintLibrary,
+    UnknownElementRadiusError,
+    build_default_component_library,
+)
+from protrepair.chemistry.microstate.bound_protonation import (
+    BoundSiteProtonations,
+    active_site_protonations,
+    site_protonation_run,
+)
+from protrepair.chemistry.microstate.catalog import PolymerChemicalSite
+from protrepair.chemistry.microstate.selection import SiteProtonation
 from protrepair.diagnostics import RepairEventKind, ValidationIssueKind
 from protrepair.errors import RefinementError
 from protrepair.geometry import Vec3
 from protrepair.scope import ResidueSetScope, WholeStructureScope
-from protrepair.state import HydrogenCoverageState
+from protrepair.state import (
+    HydrogenCoverageState,
+    OrientationCorrectionEligibilityState,
+)
 from protrepair.structure import ProteinStructure
+from protrepair.structure.backbone_availability import (
+    BackboneAvailability,
+    active_backbone_availability,
+    backbone_repair_run,
+)
+from protrepair.structure.bound_peptide_ports import (
+    BoundPeptidePorts,
+    active_peptide_ports,
+    peptide_port_run,
+)
 from protrepair.structure.labels import AtomRef, ResidueId
 from protrepair.structure.provenance import FileFormat
 from protrepair.transformer.artifacts import (
@@ -46,8 +74,16 @@ from protrepair.workflow.contracts import (
     WorkflowTransformRequests,
     requested_process_goal,
 )
+from protrepair.workflow.planning import intrinsic_geometry
+from protrepair.workflow.planning.action.domain import WorkflowActionDomain
+from protrepair.workflow.planning.action.registry import WorkflowActionRegistryEntry
+from protrepair.workflow.planning.assessment.deficits import WorkflowStateDeficit
+from protrepair.workflow.planning.default_action_registry import (
+    LOCAL_REFINEMENT_CAPABILITY,
+)
 from protrepair.workflow.planning.planner import (
     WorkflowPlannerMemory,
+    WorkflowPlanningOutcome,
     plan_workflow_actions,
 )
 
@@ -87,6 +123,253 @@ def refinement_request() -> RepairRefinementSpec:
         scope_spec=LocalScopeSpec.from_residues((ResidueId("A", 1),)),
         binding=RecommendedContinuousRelaxationBinding(),
     )
+
+
+@pytest.mark.parametrize("eligible", [False, True])
+def test_orientation_alone_can_establish_a_deficit_on_first_read(
+    heavy_glycines: ProteinStructure,
+    refinement_request: RepairRefinementSpec,
+    eligible: bool,
+) -> None:
+    answer = (
+        OrientationCorrectionEligibilityState.ELIGIBLE
+        if eligible
+        else OrientationCorrectionEligibilityState.NOT_ELIGIBLE
+    )
+    with patch.object(
+        intrinsic_geometry,
+        "derive_orientation_correction_eligibility_state",
+        return_value=answer,
+    ) as scan:
+        plan = plan_workflow_actions(
+            heavy_glycines,
+            requested_goals=RequestedGoalSet(),
+            transform_requests=WorkflowTransformRequests(
+                repair_refinement=refinement_request
+            ),
+            action_registry=(),
+        )
+        assert scan.call_count == 0
+        for _ in range(2):
+            assert plan.state_deficit is not None
+            geometry = plan.state_deficit.intrinsic_geometry
+            assert (geometry is not None) is eligible
+            if geometry is not None:
+                assert geometry.orientation_correction_eligible
+        scan.assert_called_once()
+
+
+def test_plan_equality_compares_deficits_not_observation_identity(
+    heavy_glycines: ProteinStructure,
+    refinement_request: RepairRefinementSpec,
+) -> None:
+    def plan() -> WorkflowPlanningOutcome:
+        return plan_workflow_actions(
+            heavy_glycines,
+            requested_goals=RequestedGoalSet(),
+            transform_requests=WorkflowTransformRequests(
+                repair_refinement=refinement_request
+            ),
+            action_registry=(),
+        )
+
+    with patch.object(
+        intrinsic_geometry,
+        "derive_orientation_correction_eligibility_state",
+        side_effect=[
+            OrientationCorrectionEligibilityState.NOT_ELIGIBLE,
+            OrientationCorrectionEligibilityState.NOT_ELIGIBLE,
+            OrientationCorrectionEligibilityState.ELIGIBLE,
+        ],
+    ) as scan:
+        first, same, different = plan(), plan(), plan()
+        assert first == same
+        assert first != different
+        assert scan.call_count == 3
+
+
+def test_known_clash_defers_orientation_but_preserves_answer_and_binding(
+    refinement_request: RepairRefinementSpec,
+) -> None:
+    case = REFINEMENT_BENCHMARK_CASES["3g8l-asn182"]
+    source = load_case_structure(case)
+    library = build_default_component_library()
+    request = replace(
+        refinement_request,
+        scope_spec=LocalScopeSpec.from_residues(case.focus_residue_ids),
+    )
+    ports = BoundPeptidePorts.bind(source)
+    other_ports = BoundPeptidePorts.bind(source)
+    backbone = BackboneAvailability(source, {}, lambda _: {})
+    protonations = BoundSiteProtonations.bind(
+        source,
+        (
+            SiteProtonation(
+                case.focus_residue_ids[0], PolymerChemicalSite.BACKBONE_N, site_charge=0
+            ),
+        ),
+    )
+    assert protonations is not None
+    derive = intrinsic_geometry.derive_orientation_correction_eligibility_state
+
+    def check(
+        structure: ProteinStructure,
+        *,
+        component_library: ComponentLibrary,
+    ) -> OrientationCorrectionEligibilityState:
+        assert structure is source
+        assert component_library is library
+        assert active_peptide_ports() is ports
+        assert active_backbone_availability() is backbone
+        assert active_site_protonations() is None
+        if scan.call_count == 1:
+            raise ValueError("orientation failed")
+        return derive(structure, component_library=component_library)
+
+    with patch.object(
+        intrinsic_geometry,
+        "derive_orientation_correction_eligibility_state",
+        side_effect=check,
+    ) as scan:
+        with (
+            peptide_port_run(ports),
+            backbone_repair_run(backbone),
+            site_protonation_run(None),
+        ):
+            plan = plan_workflow_actions(
+                source,
+                component_library=library,
+                requested_goals=RequestedGoalSet(),
+                transform_requests=WorkflowTransformRequests(repair_refinement=request),
+            )
+        assert scan.call_count == 0
+        with (
+            peptide_port_run(other_ports),
+            backbone_repair_run(None),
+            site_protonation_run(protonations),
+        ):
+            with pytest.raises(ValueError, match="orientation failed"):
+                _ = plan.state_deficit
+            assert active_peptide_ports() is other_ports
+            assert active_backbone_availability() is None
+            assert active_site_protonations() is protonations
+            assert plan.state_deficit is not None
+            geometry = plan.state_deficit.intrinsic_geometry
+            assert geometry is not None and geometry.protein_self_clash_count > 0
+            assert geometry.orientation_correction_eligible
+            assert active_peptide_ports() is other_ports
+            assert active_backbone_availability() is None
+            assert active_site_protonations() is protonations
+        assert geometry.orientation_correction_eligible
+        assert scan.call_count == 2
+
+
+@pytest.mark.parametrize("eligible", [False, True])
+def test_custom_action_and_deficit_share_one_orientation_answer(
+    heavy_glycines: ProteinStructure,
+    refinement_request: RepairRefinementSpec,
+    eligible: bool,
+) -> None:
+    answer = (
+        OrientationCorrectionEligibilityState.ELIGIBLE
+        if eligible
+        else OrientationCorrectionEligibilityState.NOT_ELIGIBLE
+    )
+    observed: list[WorkflowStateDeficit] = []
+
+    def inspect(domain: WorkflowActionDomain) -> bool:
+        actual = domain.state_deficit
+        facts = domain.intrinsic_geometry_facts
+        assert facts is not None
+        assert facts.orientation_correction_eligibility_state is answer
+        assert facts is domain.explicit_repair.intrinsic_geometry_facts
+        eager = WorkflowStateDeficit.from_facts(
+            coverage_facts=domain.coverage_facts,
+            chemistry_readiness_facts=domain.chemistry_readiness_facts,
+            disulfide_topology_facts=domain.disulfide_topology_facts,
+            disulfide_hydrogen_facts=domain.disulfide_hydrogen_facts,
+            requested_goals=domain.requested_goals,
+            planning_context=domain.planning_context,
+            intrinsic_geometry_facts=facts,
+            parser_compatibility_facts=domain.parser_compatibility_facts,
+            interaction_facts=domain.interaction_facts,
+        )
+        assert actual == eager
+        assert {actual: "cached"}[eager] == "cached"
+        assert asdict(actual) == asdict(eager)
+        assert replace(actual, intrinsic_geometry=None) == replace(
+            eager, intrinsic_geometry=None
+        )
+        assert domain.burden.has_intrinsic_geometry_burden() is eligible
+        assert domain.burden.state_deficit == domain.completion.state_deficit == eager
+        observed.append(eager)
+        return False
+
+    entry: WorkflowActionRegistryEntry[WorkflowActionDomain] = (
+        WorkflowActionRegistryEntry(
+            action_type=LocalRefinementTransformer,
+            capability=LOCAL_REFINEMENT_CAPABILITY,
+            is_admissible_for_domain=inspect,
+            proposals_for_domain=lambda _: (),
+        )
+    )
+    with patch.object(
+        intrinsic_geometry,
+        "derive_orientation_correction_eligibility_state",
+        return_value=answer,
+    ) as scan:
+        plan = plan_workflow_actions(
+            heavy_glycines,
+            requested_goals=RequestedGoalSet(),
+            transform_requests=WorkflowTransformRequests(
+                repair_refinement=refinement_request
+            ),
+            action_registry=(entry,),
+        )
+        assert scan.call_count == 1
+        assert [plan.state_deficit] == observed
+        assert plan.state_deficit is not None
+        deficit = plan.state_deficit.intrinsic_geometry
+        assert (deficit is not None) is eligible
+        if deficit is not None:
+            assert replace(deficit, orientation_correction_eligible=False) != deficit
+        assert scan.call_count == 1
+
+
+def test_unused_orientation_still_checks_actual_structure_radii(
+    refinement_request: RepairRefinementSpec,
+) -> None:
+    source = build_bonded_structure(
+        chains=(
+            chain_payload(
+                "A",
+                (
+                    residue_payload(
+                        component_id="GLY",
+                        residue_id=ResidueId("A", 1),
+                        atoms=(atom_payload("CA", "XX", Vec3(0, 0, 0)),),
+                    ),
+                ),
+            ),
+        ),
+        source_format=FileFormat.PDB,
+    )
+    with (
+        patch.object(
+            intrinsic_geometry,
+            "derive_orientation_correction_eligibility_state",
+            side_effect=AssertionError("no orientation request"),
+        ),
+        pytest.raises(UnknownElementRadiusError),
+    ):
+        plan_workflow_actions(
+            source,
+            requested_goals=RequestedGoalSet(),
+            transform_requests=WorkflowTransformRequests(
+                repair_refinement=refinement_request
+            ),
+            action_registry=(),
+        )
 
 
 @pytest.mark.parametrize("history", ["none", "target_h", "unrelated_h"])

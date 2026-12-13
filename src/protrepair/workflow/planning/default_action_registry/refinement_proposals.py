@@ -35,10 +35,7 @@ def local_refinement_is_admissible(domain: WorkflowActionDomain) -> bool:
         and domain.explicit_repair.execution_projection is None
     ):
         return True
-    if (
-        domain.intrinsic_geometry_facts is not None
-        and domain.intrinsic_geometry_facts.stereochemistry_candidate_ids
-    ):
+    if domain.geometry is not None and domain.geometry.stereochemistry_candidate_ids:
         return False
 
     if domain.explicit_repair.is_requested():
@@ -52,7 +49,7 @@ def backbone_window_refinement_is_admissible(
 ) -> bool:
     """Return whether requested backbone-window operator work is admissible."""
 
-    return bool(domain.state_deficit.backbone_window_operator)
+    return bool(domain.deficits.non_geometry.backbone_window_operator)
 
 
 def backbone_window_refinement_proposals(
@@ -67,7 +64,7 @@ def backbone_window_refinement_proposals(
             capability=BACKBONE_WINDOW_REFINEMENT_CAPABILITY,
             explicitly_requested=True,
         )
-        for operator_deficit in domain.state_deficit.backbone_window_operator
+        for operator_deficit in domain.deficits.non_geometry.backbone_window_operator
         for transformer in (
             BackboneWindowRefinementTransformer.from_window_spec(
                 operator_deficit.window_spec
