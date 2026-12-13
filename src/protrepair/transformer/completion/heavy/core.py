@@ -1,5 +1,6 @@
 """Primitive heavy-atom completion over direct atom transforms."""
 
+from collections.abc import Iterator
 from dataclasses import dataclass
 
 from protrepair.chemistry import (
@@ -45,9 +46,9 @@ from protrepair.transformer.completion.diagnostics import (
 )
 from protrepair.transformer.completion.fragment_matching import match_residue_fragment
 from protrepair.transformer.completion.heavy.orphan_fragments import (
-    apply_orphan_fragment_policy,
     prepare_residue_for_fragment_repair,
 )
+from protrepair.transformer.completion.heavy.placement import select_heavy_placement
 from protrepair.transformer.completion.heavy.policy import (
     allows_refinement_gated_component_repair,
     should_add_terminal_oxt,
@@ -467,13 +468,24 @@ def _repair_heavy_atom_chain(
             if pruned
             else working_snapshot
         )
-        outcome = _place_heavy_atoms(
+        proposals = _heavy_atom_proposals(
             site,
             trial,
             prepared_residue=prepared_residue,
             component_library=component_library,
             orphan_fragment_policy=orphan_fragment_policy,
             local_refinement=local_refinement,
+        )
+        outcome = select_heavy_placement(
+            site,
+            proposals,
+            original=working_snapshot,
+            source=source_structure,
+            fragment_match=fragment_match,
+            target_atom_names=missing_atom_names,
+            pruned=pruned,
+            orphan_fragment_policy=orphan_fragment_policy,
+            component_library=component_library,
         )
         if outcome is None:
             issues.append(
@@ -486,33 +498,9 @@ def _repair_heavy_atom_chain(
             )
             continue
 
-        placed = site.payload(outcome.snapshot)
-        assert placed is not None
-        if pruned and (
-            outcome.has_skipped_atoms()
-            or not frozenset(current_residue.atom_sites).issubset(placed.atom_sites)
-        ):
-            issues.append(
-                skipped_geometry_placement_issue(
-                    current_residue,
-                    atom_names=fragment_match.missing_atom_names,
-                    reason=outcome.failure_reason
-                    or "fragment rebuild would discard a source atom",
-                )
-            )
-            continue
-
-        repaired = apply_orphan_fragment_policy(
-            original_residue=current_residue,
-            repaired_residue=placed,
-            fragment_match=fragment_match,
-            orphan_fragment_policy=orphan_fragment_policy,
-        )
-        working_snapshot = (
-            outcome.snapshot
-            if repaired == placed
-            else site.replace_residue(outcome.snapshot, repaired)
-        )
+        working_snapshot = outcome.snapshot
+        repaired = site.payload(working_snapshot)
+        assert repaired is not None
 
         added_atom_names = _added_atom_names(
             repaired, original_atom_name_set=frozenset(current_residue.atom_names())
@@ -617,7 +605,7 @@ def _chain_residue_payloads_from_snapshot(
     return tuple(payloads)
 
 
-def _place_heavy_atoms(
+def _heavy_atom_proposals(
     site: ResidueCompletionSite,
     snapshot: ProteinStructureSnapshot,
     *,
@@ -625,33 +613,59 @@ def _place_heavy_atoms(
     component_library: ComponentLibrary,
     orphan_fragment_policy: OrphanFragmentPolicy,
     local_refinement: RepairLocalRefinementDirective | None,
-) -> GeometryPlacementOutcome | None:
-    """Return a placement proposal, or no snapshot if repair is unsupported."""
+) -> Iterator[GeometryPlacementOutcome]:
+    """Try the guided pose first, then start afresh if it does not fit."""
 
-    template = site.template
-    semantics = template.heavy_atom_semantics
-    if semantics is None:
-        return None
+    if site.template.heavy_atom_semantics is None:
+        return
 
     context = ProteinTransformationContext.from_snapshot_atom_input(
         snapshot, site.atom_input(snapshot)
     )
     graft = ReferenceAtomGraftTransformer(site)
-    if graft.is_applicable(context):
-        snapshot = graft.transform(context)
-        if not site.missing_atom_names(snapshot):
-            guided = site.payload(snapshot)
-            assert guided is not None
-            ordered = guided.reordered(template.ordered_atom_names())
-            return GeometryPlacementOutcome(
-                snapshot
-                if ordered == guided
-                else site.replace_residue(snapshot, ordered)
-            )
-        context = ProteinTransformationContext.from_snapshot_atom_input(
-            snapshot, site.atom_input(snapshot)
-        )
+    seeds = (
+        (graft.transform(context), snapshot)
+        if graft.is_applicable(context)
+        else (snapshot,)
+    )
 
+    for seed in seeds:
+        if not site.missing_atom_names(seed):
+            guided = site.payload(seed)
+            assert guided is not None
+            ordered = guided.reordered(site.template.ordered_atom_names())
+            yield GeometryPlacementOutcome(
+                seed if ordered == guided else site.replace_residue(seed, ordered)
+            )
+            continue
+
+        proposal = _complete_from_seed(
+            site,
+            context
+            if seed is snapshot
+            else ProteinTransformationContext.from_snapshot_atom_input(
+                seed, site.atom_input(seed)
+            ),
+            prepared_residue=prepared_residue,
+            component_library=component_library,
+            orphan_fragment_policy=orphan_fragment_policy,
+            local_refinement=local_refinement,
+        )
+        if proposal is not None:
+            yield proposal
+
+
+def _complete_from_seed(
+    site: ResidueCompletionSite,
+    context: ProteinTransformationContext,
+    *,
+    prepared_residue: CompletionResiduePayload,
+    component_library: ComponentLibrary,
+    orphan_fragment_policy: OrphanFragmentPolicy,
+    local_refinement: RepairLocalRefinementDirective | None,
+) -> GeometryPlacementOutcome | None:
+    template = site.template
+    semantics = template.heavy_atom_semantics
     if not isinstance(semantics, IdealGeometryHeavyAtomSemantics):
         return InternalCoordinatePlacementTransformer(site).placement_outcome(context)
 
@@ -662,6 +676,7 @@ def _place_heavy_atoms(
     ):
         return None
 
+    snapshot = context.source_snapshot
     guided = site.payload(snapshot)
     assert guided is not None
     parent_id = template.lineage_parent_component_id

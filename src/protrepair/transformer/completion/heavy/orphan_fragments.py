@@ -41,99 +41,101 @@ def prepare_residue_for_fragment_repair(
     return residue.without_atom_sites(orphan_atom_name_set)
 
 
-def apply_orphan_fragment_policy(
-    *,
-    original_residue: CompletionResiduePayload,
-    repaired_residue: CompletionResiduePayload,
+def salvageable_orphan_fragments(
     fragment_match: ResidueFragmentMatch,
+    *,
     orphan_fragment_policy: OrphanFragmentPolicy,
     preferred_anchor_atom_names: Collection[str] = FRAGMENT_REPAIR_ANCHOR_ATOM_NAMES,
-) -> CompletionResiduePayload:
-    """Apply the normalized orphan-fragment policy after atom completion."""
+) -> tuple[tuple[str, ...], ...]:
+    """Identify multi-atom orphans before any trial changes the residue.
+
+    Parameters
+    ----------
+    fragment_match : ResidueFragmentMatch
+        Template fragments present in the input.
+    orphan_fragment_policy : OrphanFragmentPolicy
+        Only SALVAGE_WHEN_SAFE requests rigid reattachment.
+    preferred_anchor_atom_names : collection of str
+        Anchors identifying the primary fragment, which stays in place.
+
+    Returns
+    -------
+    tuple of tuple of str
+        Atom names grouped by fragment, in template order.
+    """
 
     if orphan_fragment_policy is not OrphanFragmentPolicy.SALVAGE_WHEN_SAFE:
-        return repaired_residue
+        return ()
 
     if not fragment_match.has_missing_atoms():
-        return repaired_residue
-
-    return salvage_orphan_fragments(
-        original_residue,
-        repaired_residue,
-        fragment_match=fragment_match,
-        preferred_anchor_atom_names=preferred_anchor_atom_names,
-    )
-
-
-def salvage_orphan_fragments(
-    original_residue: CompletionResiduePayload,
-    repaired_residue: CompletionResiduePayload,
-    *,
-    fragment_match: ResidueFragmentMatch,
-    preferred_anchor_atom_names: Collection[str],
-) -> CompletionResiduePayload:
-    """Rigidly reattach salvageable orphan fragments onto a rebuilt residue."""
+        return ()
 
     primary_fragment = frozenset(
         fragment_match.primary_repair_fragment(
             preferred_anchor_atom_names=preferred_anchor_atom_names,
         )
     )
-    salvaged_residue = repaired_residue
-    for fragment in fragment_match.present_fragments:
-        if len(fragment) < 2:
-            continue
+    return tuple(
+        fragment
+        for fragment in fragment_match.present_fragments
+        if len(fragment) >= 2 and primary_fragment.isdisjoint(fragment)
+    )
 
-        if any(atom_name in primary_fragment for atom_name in fragment):
-            continue
 
-        if not all(
-            original_residue.has_atom(atom_name)
-            and repaired_residue.has_atom(atom_name)
-            for atom_name in fragment
-        ):
-            continue
+def align_orphan_fragment(
+    original_residue: CompletionResiduePayload,
+    repaired_residue: CompletionResiduePayload,
+    fragment: tuple[str, ...],
+) -> tuple[tuple[str, AtomGeometry], ...]:
+    """Fit one source fragment independently of the other reattachments.
 
-        source_points = _coordinate_matrix(original_residue, fragment)
-        target_points = _coordinate_matrix(repaired_residue, fragment)
-        transform = RigidTransform.fit(
-            source_points,
-            target_points,
-            minimum_point_count=2,
-            minimum_rank=1,
-        )
-        if transform is None:
-            continue
+    Parameters
+    ----------
+    original_residue : CompletionResiduePayload
+        Source of the fragment coordinates and atom metadata.
+    repaired_residue : CompletionResiduePayload
+        Trial providing the alignment targets.
+    fragment : tuple of str
+        Connected source atoms to move as a rigid unit.
 
-        transformed_points = transform.apply_many(source_points)
-        deltas = transformed_points - target_points
-        squared_distances = np.sum(deltas * deltas, axis=1)
-        rmsd = float(np.sqrt(np.mean(squared_distances)))
-        if rmsd > MAX_SALVAGE_ALIGNMENT_RMSD:
-            continue
+    Returns
+    -------
+    tuple of (str, AtomGeometry)
+        Aligned geometry by atom name, or an empty tuple if alignment failed.
+        The join still needs validation in the assembled residue.
+    """
+    if not all(
+        original_residue.has_atom(name) and repaired_residue.has_atom(name)
+        for name in fragment
+    ):
+        return ()
 
-        salvaged_residue = CompletionResiduePayload(
-            residue_site=salvaged_residue.residue_site,
-            residue_geometry=salvaged_residue.residue_geometry.with_atom_geometries(
-                (
-                    (
-                        atom_name,
-                        AtomGeometry(
-                            position=Vec3.from_iterable(transformed_points[index]),
-                            occupancy=original_residue.atom_geometry(
-                                atom_name
-                            ).occupancy,
-                            b_factor=original_residue.atom_geometry(atom_name).b_factor,
-                            altloc=original_residue.atom_geometry(atom_name).altloc,
-                        ),
-                    )
-                    for index, atom_name in enumerate(fragment)
-                )
+    source_points = _coordinate_matrix(original_residue, fragment)
+    target_points = _coordinate_matrix(repaired_residue, fragment)
+    transform = RigidTransform.fit(
+        source_points,
+        target_points,
+        minimum_point_count=2,
+        minimum_rank=1,
+    )
+    if transform is None:
+        return ()
+
+    transformed_points = transform.apply_many(source_points)
+    deltas = transformed_points - target_points
+    rmsd = float(np.sqrt(np.mean(np.sum(deltas * deltas, axis=1))))
+    if rmsd > MAX_SALVAGE_ALIGNMENT_RMSD:
+        return ()
+
+    return tuple(
+        (
+            name,
+            original_residue.atom_geometry(name).with_position(
+                Vec3.from_iterable(point)
             ),
-            formal_charge_by_atom_name=salvaged_residue.formal_charge_by_atom_name,
         )
-
-    return salvaged_residue
+        for name, point in zip(fragment, transformed_points, strict=True)
+    )
 
 
 def _coordinate_matrix(

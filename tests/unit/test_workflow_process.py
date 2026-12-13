@@ -1321,8 +1321,18 @@ def test_requested_goal_report_skips_snapshot_for_boundary_requests(
     assert outcome.status is RequestedGoalStatus.UNMET
 
 
+@pytest.mark.parametrize(
+    ("reference_cb", "adopted"),
+    [
+        (Vec3(2.0, -0.75, -1.21), True),
+        (Vec3(2.0, -0.75, 1.21), False),
+        (Vec3(99.0, 98.0, 97.0), False),
+    ],
+)
 def test_process_structure_uses_packed_reference_for_missing_heavy_atoms(
     monkeypatch: pytest.MonkeyPatch,
+    reference_cb: Vec3,
+    adopted: bool,
 ) -> None:
     """Packing backends should guide missing heavy-atom repair."""
 
@@ -1348,7 +1358,7 @@ def test_process_structure_uses_packed_reference_for_missing_heavy_atoms(
                         "A",
                         1,
                         ("N", "CA", "C", "O", "CB"),
-                        positions_by_name={"CB": Vec3(99.0, 98.0, 97.0)},
+                        positions_by_name={"CB": reference_cb},
                     ),
                 ),
             ),
@@ -1393,11 +1403,12 @@ def test_process_structure_uses_packed_reference_for_missing_heavy_atoms(
 
     residue_id = ResidueId(chain_id="A", seq_num=1)
     assert has_atom(result.structure, residue_id, "CB")
-    assert atom_position(result.structure, residue_id, "CB") == Vec3(
-        99.0,
-        98.0,
-        97.0,
-    )
+    placed = atom_position(result.structure, residue_id, "CB")
+    assert (placed == reference_cb) is adopted
+    assert placed.z < 0
+    assert placed.distance_to(
+        atom_position(structure, residue_id, "CA")
+    ) == pytest.approx(1.52, abs=0.03)
     assert not result.has_errors()
 
 

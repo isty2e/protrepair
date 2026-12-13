@@ -30,6 +30,7 @@ from protrepair.diagnostics import (
     RepairEventKind,
     ValidationIssueKind,
 )
+from protrepair.diagnostics.geometry import detect_heavy_geometry
 from protrepair.geometry import Vec3
 from protrepair.structure import ProteinStructure
 from protrepair.structure.labels import (
@@ -908,7 +909,13 @@ def test_repair_heavy_atoms_rebuilds_orphan_sidechain_fragment() -> None:
     assert atom_distance(result.structure, residue_id, "CB", "OG") < 1.6
 
 
-def test_repair_heavy_atoms_can_preserve_orphan_fragment_by_policy() -> None:
+@pytest.mark.parametrize(
+    ("oxygen", "fits"),
+    [(Vec3(1.253, -2.192, -1.001), True), (Vec3(3.0, -2.0, 0.0), False)],
+)
+def test_repair_heavy_atoms_can_preserve_orphan_fragment_by_policy(
+    oxygen: Vec3, fits: bool
+) -> None:
     """Preserve policy should keep disconnected orphan atoms in place."""
 
     structure = build_test_structure(
@@ -921,7 +928,7 @@ def test_repair_heavy_atoms_can_preserve_orphan_fragment_by_policy() -> None:
                     atom_entry("CA", "C", Vec3(1.45, 0.0, 0.0)),
                     atom_entry("C", "C", Vec3(2.40, 1.20, 0.0)),
                     atom_entry("O", "O", Vec3(2.10, 2.35, 0.0)),
-                    atom_entry("OG", "O", Vec3(3.00, -2.00, 0.0)),
+                    atom_entry("OG", "O", oxygen),
                 ),
             ),
         ),
@@ -934,9 +941,300 @@ def test_repair_heavy_atoms_can_preserve_orphan_fragment_by_policy() -> None:
     )
     residue_id = ResidueId(chain_id="A", seq_num=1)
 
-    assert has_atom(result.structure, residue_id, "CB")
-    assert has_atom(result.structure, residue_id, "OG")
-    assert atom_position(result.structure, residue_id, "OG") == Vec3(3.0, -2.0, 0.0)
+    assert has_atom(result.structure, residue_id, "CB") is fits
+    assert atom_position(result.structure, residue_id, "OG") == oxygen
+    if not fits:
+        assert any(
+            issue.kind is ValidationIssueKind.GEOMETRY_PLACEMENT_SKIPPED
+            and "CB-OG" in issue.message
+            for issue in result.issues
+        )
+
+
+def test_collinear_backbone_cannot_support_a_tetrahedral_cb() -> None:
+    structure = build_test_structure(
+        residues=(
+            residue_entry(
+                component_id="ALA",
+                seq_num=1,
+                atoms=(
+                    atom_entry("N", "N", Vec3(0.0, 0.0, 0.0)),
+                    atom_entry("CA", "C", Vec3(1.5, 0.0, 0.0)),
+                    atom_entry("C", "C", Vec3(2.8, 0.0, 0.0)),
+                    atom_entry("O", "O", Vec3(3.8, 0.0, 0.0)),
+                ),
+            ),
+        ),
+        source_name="collinear-backbone",
+    )
+    result = repair_heavy_atoms(structure)
+    assert not has_atom(result.structure, ResidueId("A", 1), "CB")
+    assert any(
+        issue.kind is ValidationIssueKind.GEOMETRY_PLACEMENT_SKIPPED
+        and "CB" in issue.atom_names
+        for issue in result.issues
+    )
+
+
+def test_rejected_partial_graft_does_not_seed_the_local_retry() -> None:
+    backbone = (
+        atom_entry("N", "N", Vec3(0.0, 0.0, 0.0)),
+        atom_entry("CA", "C", Vec3(1.45, 0.0, 0.0)),
+        atom_entry("C", "C", Vec3(2.40, 1.20, 0.0)),
+        atom_entry("O", "O", Vec3(2.10, 2.35, 0.0)),
+    )
+    source = build_test_structure(
+        residues=(residue_entry(component_id="SER", seq_num=1, atoms=backbone),),
+        source_name="missing-cb-og",
+    )
+    mirrored = atom_entry("CB", "C", Vec3(1.986, -1.092, 0.925))
+    reference = build_test_structure(
+        residues=(
+            residue_entry(component_id="SER", seq_num=1, atoms=(*backbone, mirrored)),
+        ),
+        source_name="mirrored-cb-missing-og",
+    )
+
+    local = repair_heavy_atoms(source)
+    retried = repair_heavy_atoms(source, reference_structure=reference)
+    rid = ResidueId("A", 1)
+    for name in ("CB", "OG"):
+        assert atom_position(retried.structure, rid, name) == atom_position(
+            local.structure, rid, name
+        )
+    assert retried.repairs == local.repairs
+    assert retried.issues == local.issues
+
+
+def _sidechain_trial(
+    component_id: str, *sidechain: CanonicalAtomPayload
+) -> ProteinStructure:
+    residue = residue_entry(
+        component_id=component_id,
+        seq_num=1,
+        atoms=(
+            atom_entry("N", "N", Vec3(-1.458, 0.0, 0.0)),
+            atom_entry("CA", "C", Vec3(0.0, 0.0, 0.0)),
+            atom_entry("C", "C", Vec3(0.514, 1.432, 0.0)),
+            atom_entry("O", "O", Vec3(-0.180, 2.440, 0.0)),
+            *sidechain,
+        ),
+    )
+    return build_bonded_structure(
+        chains=(chain_payload("A", (residue,)),), source_format=FileFormat.PDB
+    )
+
+
+def test_local_retry_cannot_trade_bond_length_for_a_worse_angle() -> None:
+    retained = (
+        atom_entry("CB", "C", Vec3(0.514, -0.758, -1.218)),
+        atom_entry("OD1", "O", Vec3(0.205, -2.198, -2.426)),
+        atom_entry("OD2", "O", Vec3(-0.850, -1.915, -0.562)),
+    )
+    source = _sidechain_trial("ASP", *retained)
+    reference = _sidechain_trial(
+        "ASP", *retained, atom_entry("CG", "C", Vec3(0.222, -2.086, -1.181))
+    )
+
+    local = repair_heavy_atoms(
+        source,
+        orphan_fragment_policy=OrphanFragmentPolicy.PRESERVE,
+        augment_c_terminal_oxt=False,
+    ).structure
+    library = build_standard_component_library()
+    guided_report = detect_heavy_geometry(reference, component_library=library)
+    local_report = detect_heavy_geometry(local, component_library=library)
+    assert guided_report.bond_length_outliers
+    assert not local_report.bond_length_outliers
+    assert max(a.deviation_degrees() for a in local_report.bond_angle_outliers) > max(
+        a.deviation_degrees() for a in guided_report.bond_angle_outliers
+    )
+
+    chosen = repair_heavy_atoms(
+        source,
+        reference_structure=reference,
+        orphan_fragment_policy=OrphanFragmentPolicy.PRESERVE,
+        augment_c_terminal_oxt=False,
+    ).structure
+    rid = ResidueId("A", 1)
+    assert atom_position(chosen, rid, "CG") == atom_position(reference, rid, "CG")
+
+
+@pytest.mark.parametrize(
+    ("reference_ce", "reference_nz"),
+    [
+        pytest.param(
+            Vec3(0.505, -4.406, -2.441),
+            Vec3(1.005, -5.108, -1.227),
+            id="fragment-alignment-fails",
+        ),
+        # The fragment aligns within 0.34 A, but the resulting CB-CG is 1.32 A.
+        pytest.param(
+            Vec3(1.272, -4.344, -2.082),
+            Vec3(0.657, -5.343, -2.999),
+            id="aligned-fragment-fails-join",
+        ),
+    ],
+)
+def test_local_salvage_can_beat_a_clean_reference_rebuild(
+    reference_ce: Vec3, reference_nz: Vec3
+) -> None:
+    # Missing CB disconnects CG through NZ. Only the local pose can safely
+    # reattach this fragment, even though the reference itself is well formed.
+    stem = (
+        atom_entry("CG", "C", Vec3(0.227, -2.223, -1.223)),
+        atom_entry("CD", "C", Vec3(0.846, -2.925, -2.421)),
+    )
+    source = _sidechain_trial(
+        "LYS",
+        *stem,
+        atom_entry("CE", "C", Vec3(0.505, -4.406, -2.441)),
+        atom_payload(
+            "NZ", "N", Vec3(1.101, -5.097, -3.618), occupancy=0.6, b_factor=31.0
+        ),
+    )
+    reference = _sidechain_trial(
+        "LYS",
+        atom_entry("CB", "C", Vec3(0.558, -0.739, -1.205)),
+        *stem,
+        atom_entry("CE", "C", reference_ce),
+        atom_entry("NZ", "N", reference_nz),
+    )
+    rid = ResidueId("A", 1)
+    rebuilt = repair_heavy_atoms(
+        source,
+        reference_structure=reference,
+        orphan_fragment_policy=OrphanFragmentPolicy.REBUILD,
+        augment_c_terminal_oxt=False,
+    ).structure
+    assert atom_position(rebuilt, rid, "NZ") == reference_nz
+
+    salvaged = repair_heavy_atoms(
+        source,
+        reference_structure=reference,
+        orphan_fragment_policy=OrphanFragmentPolicy.SALVAGE_WHEN_SAFE,
+        augment_c_terminal_oxt=False,
+    ).structure
+    assert has_atom(salvaged, rid, "CB")
+    for name in ("CG", "CD", "CE", "NZ"):
+        original = atom_position(source, rid, name)
+        assert atom_position(salvaged, rid, name).distance_to(original) < 0.002
+    nz = salvaged.geometry.atom_geometry(
+        salvaged.constitution.atom_index(AtomRef(rid, "NZ"))
+    )
+    assert (nz.occupancy, nz.b_factor) == (0.6, 31.0)
+
+
+@pytest.mark.parametrize("guided", [False, True])
+@pytest.mark.parametrize("offset", [Vec3(0, 0, 0), Vec3(3, 5, -4)])
+@pytest.mark.parametrize("damaged", ["1", "2"])
+def test_salvage_preserves_other_ring_fragment_after_join_failure(
+    guided: bool, offset: Vec3, damaged: str
+) -> None:
+    rid = ResidueId("A", 1)
+    reference = repair_heavy_atoms(
+        _sidechain_trial("PHE"), augment_c_terminal_oxt=False
+    ).structure
+    index = reference.constitution.residue_index(rid)
+    geometry = reference.residue_geometry(index)
+    bad = ("CD" + damaged, "CE" + damaged)
+    good = ("CD2", "CE2") if damaged == "1" else ("CD1", "CE1")
+
+    # Move both ends inward by 0.25 A. The shortened bond passes the rigid
+    # fit, which can leave both endpoints exactly at their input positions.
+    start, end = (geometry.position(name) for name in bad)
+    inward = (end.to_array() - start.to_array()) * (0.25 / start.distance_to(end))
+    damaged_geometry = geometry.with_atom_geometries(
+        (
+            name,
+            replace(
+                geometry.atom_geometry(name),
+                position=geometry.position(name).with_offset(*delta),
+            ),
+        )
+        for name, delta in zip(bad, (inward, -inward), strict=True)
+    )
+    damaged_geometry = damaged_geometry.with_atom_geometries(
+        (name, replace(geometry.atom_geometry(name), occupancy=0.7, b_factor=42.0))
+        for name in good
+    )
+    source = reference.with_updated_residue_geometries([(rid, damaged_geometry)])
+    source = source.without_atom_refs(
+        frozenset(AtomRef(rid, name) for name in ("CG", "CZ"))
+    )
+
+    def translated(structure: ProteinStructure) -> ProteinStructure:
+        atoms = structure.residue_geometry(index)
+        shifted = atoms.with_atom_geometries(
+            (name, atom.with_position(atom.position.with_offset(*offset)))
+            for name, atom in atoms.atoms_by_name.items()
+        )
+        return structure.with_updated_residue_geometries([(rid, shifted)])
+
+    source, reference = translated(source), translated(reference)
+    result = repair_heavy_atoms(
+        source,
+        reference_structure=reference if guided else None,
+        orphan_fragment_policy=OrphanFragmentPolicy.SALVAGE_WHEN_SAFE,
+        augment_c_terminal_oxt=False,
+    ).structure
+    assert atom_distance(result, rid, *bad) == pytest.approx(start.distance_to(end))
+    for name in good:
+        atom = result.residue_geometry(index).atom_geometry(name)
+        assert (atom.occupancy, atom.b_factor) == (0.7, 42.0)
+    for name in ("CG", "CZ", *good, *bad):
+        expected = atom_position(reference, rid, name)
+        assert atom_position(result, rid, name).distance_to(expected) < 1e-8
+
+
+@pytest.mark.parametrize(
+    "shortening", [pytest.param(0.25, id="join"), pytest.param(0.85, id="alignment")]
+)
+def test_salvage_distinguishes_valid_fragment_from_failed_sibling(
+    shortening: float,
+) -> None:
+    rid = ResidueId("A", 1)
+    reference = repair_heavy_atoms(
+        _sidechain_trial("ARG"), augment_c_terminal_oxt=False
+    ).structure
+    source = reference.without_atom_refs(
+        frozenset(AtomRef(rid, name) for name in ("CB", "NE"))
+    )
+    index = source.constitution.residue_index(rid)
+    g = source.residue_geometry(index)
+    # The intact CG-CD fragment has a distinct, admissible bond length.
+    cg, cd, cz, nh2 = (g.position(k).to_array() for k in ("CG", "CD", "CZ", "NH2"))
+    geometry = g.with_atom_geometries(
+        (
+            (
+                "CD",
+                g.atom_geometry("CD").with_position(
+                    Vec3.from_iterable(cd + 0.02 * (cd - cg))
+                ),
+            ),
+            (
+                "NH2",
+                g.atom_geometry("NH2").with_position(
+                    Vec3.from_iterable(nh2 + shortening * (cz - nh2))
+                ),
+            ),
+        )
+    )
+    source = source.with_updated_residue_geometries([(rid, geometry)])
+    result = repair_heavy_atoms(
+        source,
+        reference_structure=reference,
+        orphan_fragment_policy=OrphanFragmentPolicy.SALVAGE_WHEN_SAFE,
+        augment_c_terminal_oxt=False,
+    ).structure
+
+    assert has_atom(result, rid, "CB") and has_atom(result, rid, "NE")
+    assert atom_distance(result, rid, "CG", "CD") == pytest.approx(
+        atom_distance(source, rid, "CG", "CD")
+    )
+    assert atom_distance(result, rid, "CZ", "NH2") == pytest.approx(
+        atom_distance(reference, rid, "CZ", "NH2")
+    )
 
 
 def test_reference_guidance_replaces_orphan_fragment_atoms_after_pruning() -> None:
@@ -968,8 +1266,8 @@ def test_reference_guidance_replaces_orphan_fragment_atoms_after_pruning() -> No
                     atom_entry("CA", "C", Vec3(1.45, 0.0, 0.0)),
                     atom_entry("C", "C", Vec3(2.40, 1.20, 0.0)),
                     atom_entry("O", "O", Vec3(2.10, 2.35, 0.0)),
-                    atom_entry("CB", "C", Vec3(1.70, -0.88, -1.20)),
-                    atom_entry("OG", "O", Vec3(1.95, -1.55, -2.35)),
+                    atom_entry("CB", "C", Vec3(1.986, -1.092, -0.925)),
+                    atom_entry("OG", "O", Vec3(1.586, -2.332, -0.355)),
                 ),
             ),
         ),
@@ -1118,7 +1416,18 @@ def test_repair_heavy_atoms_can_salvage_safe_orphan_fragment_geometry() -> None:
     )
 
 
-def test_repair_heavy_atoms_falls_back_when_orphan_salvage_is_not_safe() -> None:
+@pytest.mark.parametrize(
+    ("ce1_offset", "cz_offset"),
+    [
+        pytest.param((3.50, -2.70, -3.20), (6.20, -5.10, -6.40), id="bad-alignment"),
+        # RMSD can be at most 0.4 / sqrt(3), but CD1-CE1 is just 1.02 A.
+        pytest.param((0.0, 0.4, 0.0), (0.0, 0.0, 0.0), id="short-bond-after-alignment"),
+    ],
+)
+def test_repair_heavy_atoms_falls_back_when_orphan_salvage_is_not_safe(
+    ce1_offset: tuple[float, float, float],
+    cz_offset: tuple[float, float, float],
+) -> None:
     """Unsafe orphan salvage should fall back to rebuilt coordinates."""
 
     seed_structure = build_test_structure(
@@ -1171,7 +1480,7 @@ def test_repair_heavy_atoms_falls_back_when_orphan_salvage_is_not_safe() -> None
                             rebuilt_seed_structure,
                             ResidueId(chain_id="A", seq_num=1),
                             "CE1",
-                        ).with_offset(3.50, -2.70, -3.20),
+                        ).with_offset(*ce1_offset),
                     ),
                     atom_entry(
                         "CZ",
@@ -1180,7 +1489,7 @@ def test_repair_heavy_atoms_falls_back_when_orphan_salvage_is_not_safe() -> None
                             rebuilt_seed_structure,
                             ResidueId(chain_id="A", seq_num=1),
                             "CZ",
-                        ).with_offset(6.20, -5.10, -6.40),
+                        ).with_offset(*cz_offset),
                     ),
                 ),
             ),
