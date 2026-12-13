@@ -2,20 +2,14 @@
 
 from collections.abc import Callable, Iterator
 from dataclasses import replace
-from itertools import islice
 
 from protrepair.chemistry import ComponentLibrary, build_default_restraint_library
 from protrepair.chemistry.polar_contacts import PolarContactChemistry
 from protrepair.chemistry.restraint.structure import StructureRestraints
 from protrepair.diagnostics import RepairEvent, RepairEventKind
-from protrepair.diagnostics.clashes import ClashPolicy, prepare_clash_detection_context
-from protrepair.diagnostics.geometry import detect_heavy_geometry
+from protrepair.diagnostics.clashes import prepare_clash_detection_context
 from protrepair.diagnostics.parser_readability import (
     measure_rdkit_no_conect_sanitize_readability,
-)
-from protrepair.diagnostics.stereochemistry import (
-    assess_standard_alpha_carbon_chirality,
-    detect_sidechain_stereochemistry,
 )
 from protrepair.diagnostics.water_contacts import stationary_water_refusal
 from protrepair.geometry import Vec3
@@ -34,20 +28,23 @@ from protrepair.transformer.completion.shared.peptide_attachment import (
     RetainedHydrogenConstraints,
 )
 from protrepair.transformer.completion.targets import missing_atoms_for_completion
-from protrepair.transformer.refinement.branch_search import branch_poses
+from protrepair.transformer.refinement.acceptance import (
+    BondOutlierPolicy,
+    product_regression,
+)
+from protrepair.transformer.refinement.branch_search import (
+    MAX_ALTERNATE_ASSEMBLIES,
+    branch_poses,
+)
+from protrepair.transformer.refinement.observations import (
+    ALL_ATOM_CONTACTS,
+    ProductEvidence,
+)
 from protrepair.transformer.result import TransformationResult
 
-_POLICY = ClashPolicy(include_hydrogen_hydrogen=True, include_ligands=True)
-PreparedStage = tuple[TransformationResult, StructureChemistryObservation]
-
-
-def _payload(s: ProteinStructure, rid: ResidueId) -> CompletionResiduePayload:
-    i = s.constitution.residue_index(rid)
-    return CompletionResiduePayload(
-        s.constitution.residue_site_at(i),
-        s.residue_geometry(i),
-        s.residue_formal_charge_by_atom_name(i),
-    )
+PreparedStage = tuple[
+    TransformationResult, StructureChemistryObservation, frozenset[AtomRef]
+]
 
 
 def _seed(
@@ -77,7 +74,10 @@ def _seed(
         chem = PolarContactChemistry(trial.constitution, trial.topology, lib)
         branches = []
         for rid in sorted(targets):
-            before, after = _payload(source, rid), _payload(trial, rid)
+            before, after = (
+                CompletionResiduePayload.from_structure(source, rid),
+                CompletionResiduePayload.from_structure(trial, rid),
+            )
             new = frozenset(after.atom_names()).difference(before.atom_names())
             if (
                 not new
@@ -112,7 +112,7 @@ def _pose(
     geometries = []
     events = []
     for b in branches:
-        r = _payload(heavy.structure, b.residue_id)
+        r = CompletionResiduePayload.from_structure(heavy.structure, b.residue_id)
         geometry = r.residue_geometry.with_atom_geometries(
             (n, r.atom_geometry(n).with_position(points[AtomRef(b.residue_id, n)]))
             for n in (*b.heavy, b.isotope)
@@ -141,13 +141,15 @@ def _alternatives(
     branches: tuple[BranchFrame, ...],
     lib: ComponentLibrary,
 ) -> Iterator[dict[AtomRef, Vec3]]:
-    ctx = prepare_clash_detection_context(seed, component_library=lib, policy=_POLICY)
+    ctx = prepare_clash_detection_context(
+        seed, component_library=lib, policy=ALL_ATOM_CONTACTS
+    )
     targets = StructureRestraints(seed, lib, build_default_restraint_library())
     chemistry = PolarContactChemistry(seed.constitution, seed.topology, lib)
     motions = []
     for b in branches:
         rid = b.residue_id
-        r = _payload(seed, rid)
+        r = CompletionResiduePayload.from_structure(seed, rid)
         parents = chemistry.hydrogen_anchors(rid)
         riders = {
             n: p
@@ -167,89 +169,6 @@ def _alternatives(
             for ref, point in zip(m.refs, poses[m.branch.residue_id], strict=True)
             if ref.atom_name in m.branch.heavy or ref.atom_name == m.branch.isotope
         }
-
-
-def _outliers(
-    s: ProteinStructure, lib: ComponentLibrary
-) -> dict[tuple[ResidueId, tuple[str, ...]], float]:
-    # Only compare the same ordered term, never pool distances and angles.
-    g = detect_heavy_geometry(s, component_library=lib)
-    lengths = {
-        (b.residue_id, (b.atom_name_1, b.atom_name_2)): b.deviation_angstrom()
-        for b in g.bond_length_outliers
-    }
-    angles = {
-        (
-            a.residue_id,
-            (a.atom_name_1, a.center_atom_name, a.atom_name_2),
-        ): a.deviation_degrees()
-        for a in g.bond_angle_outliers
-    }
-    return {**lengths, **angles}
-
-
-def _stereo_errors(
-    s: ProteinStructure, lib: ComponentLibrary
-) -> set[tuple[ResidueId, str]]:
-    return {
-        (v.residue_id, v.center_atom_name)
-        for v in (
-            *assess_standard_alpha_carbon_chirality(s).violations,
-            *detect_sidechain_stereochemistry(s, component_library=lib).violations,
-        )
-    }
-
-
-def _clashes(
-    s: ProteinStructure,
-    lib: ComponentLibrary,
-    exclude: frozenset[AtomRef] = frozenset(),
-) -> dict[frozenset[AtomRef], float]:
-    ctx = prepare_clash_detection_context(s, component_library=lib, policy=_POLICY)
-    return {
-        frozenset(
-            (
-                AtomRef(p.left_residue_id, p.left_atom_name),
-                AtomRef(p.right_residue_id, p.right_atom_name),
-            )
-        ): p.overlap_angstrom
-        for p in ctx.detect_clashes().clashes
-        if not exclude
-        or (
-            AtomRef(p.left_residue_id, p.left_atom_name) not in exclude
-            and AtomRef(p.right_residue_id, p.right_atom_name) not in exclude
-        )
-    }
-
-
-def _regression(
-    before: ProteinStructure,
-    after: ProteinStructure,
-    lib: ComponentLibrary,
-    *,
-    placeholders: frozenset[AtomRef] = frozenset(),
-) -> str | None:
-    """Compare the real assembly to its parent, ignoring placeholder credit."""
-    if refusal := stationary_water_refusal(before, after, component_library=lib):
-        return refusal.message
-    new_stereo = _stereo_errors(after, lib) - _stereo_errors(before, lib)
-    if new_stereo:
-        rid, atom = min(new_stereo)
-        return f"new stereochemistry violation at {rid.display_token()}.{atom}"
-    defects = _outliers(before, lib)
-    for key, severity in _outliers(after, lib).items():
-        if severity > defects.get(key, -1):
-            return f"worsened geometry at {key[0].display_token()} {'-'.join(key[1])}"
-    clashes = _clashes(before, lib, placeholders)
-    for pair, overlap in _clashes(after, lib).items():
-        if overlap > clashes.get(pair, 0.0) + 1.0e-9:
-            names = " / ".join(
-                f"{r.residue_id.display_token()}.{r.atom_name}" for r in sorted(pair)
-            )
-            return f"new or worsened all-atom clash at {names}"
-    if measure_rdkit_no_conect_sanitize_readability(after.without_waters()) is not True:
-        return "assembled product did not pass no-CONECT sanitization"
-    return None
 
 
 def _preserved(
@@ -277,12 +196,12 @@ def _valid_frames(
     chem = PolarContactChemistry(actual.constitution, actual.topology, lib)
     for b in branches:
         rid = b.residue_id
-        r = _payload(actual, rid)
+        r = CompletionResiduePayload.from_structure(actual, rid)
         if not all(r.has_atom(n) for n in (*b.heavy, b.isotope)):
             return False
         frame = RetainedHydrogenConstraints.bind(
             lib.require(r.component_id),
-            _payload(source, rid),
+            CompletionResiduePayload.from_structure(source, rid),
             r,
             chem,
             frozenset(b.heavy),
@@ -322,7 +241,7 @@ def prepare_branches(
     Returns
     -------
     tuple or None
-        Checked result and its observation, or no applicable joint repair.
+        Checked result, observation and modeled H/D/T, or no joint repair.
 
     Raises
     ------
@@ -335,13 +254,17 @@ def prepare_branches(
     heavy, branches = seed
     initial = {
         AtomRef(b.residue_id, b.isotope): b.initial_position(
-            _payload(heavy.structure, b.residue_id)
+            CompletionResiduePayload.from_structure(heavy.structure, b.residue_id)
         )
         for b in branches
     }
-    provisional = finish(_pose(heavy, branches, initial))
+    provisional_pose = _pose(heavy, branches, initial)
+    provisional = finish(provisional_pose)
 
     modeled = frozenset(initial)
+
+    references = build_default_restraint_library()
+    baseline = ProductEvidence.observe(source, lib, references, placeholders=modeled)
 
     def refusal(stage: PreparedStage) -> str | None:
         actual, observation = stage[0].structure, stage[1]
@@ -359,11 +282,24 @@ def prepare_branches(
                 return f"incomplete branch chemistry at {b.residue_id.display_token()}"
         if not _valid_frames(source, actual, branches, lib):
             return "incompatible retained hydrogen frame"
-        return _regression(source, actual, lib, placeholders=modeled)
+        if water := stationary_water_refusal(source, actual, component_library=lib):
+            return water.message
+        if reason := product_regression(
+            baseline,
+            ProductEvidence.observe(actual, lib, references),
+            policy=BondOutlierPolicy.PRESERVE,
+        ):
+            return reason
+        if (
+            measure_rdkit_no_conect_sanitize_readability(actual.without_waters())
+            is not True
+        ):
+            return "assembled product did not pass no-CONECT sanitization"
+        return None
 
     reason = refusal(provisional)
     if reason is None:
-        return provisional
+        return provisional[0], provisional[1], modeled
 
     # A withdrawn seed does not supply the coordinates for a search.
     trial = provisional[0].structure
@@ -376,56 +312,21 @@ def prepare_branches(
 
     attempts = 0
     try:
-        for coords in islice(_alternatives(source, trial, branches, lib), 4):
+        seen = [provisional_pose.structure.geometry]
+        for coords in _alternatives(source, trial, branches, lib):
+            pose = _pose(heavy, branches, coords)
+            if pose.structure.geometry in seen:
+                continue
+            seen.append(pose.structure.geometry)
             attempts += 1
-            proposal = finish(_pose(heavy, branches, coords))
+            proposal = finish(pose)
             reason = refusal(proposal)
             if reason is None:
-                return proposal
+                return proposal[0], proposal[1], modeled
+            if attempts == MAX_ALTERNATE_ASSEMBLIES:
+                break
     except UnsupportedBranch as exc:
         raise BranchSearchFailure(str(exc)) from exc
     raise BranchSearchFailure(
         f"branch preparation declined after {attempts} alternate poses; last check: {reason}"
     )
-
-
-def refinement_regression(
-    before: ProteinStructure,
-    after: ProteinStructure,
-    poses: tuple[RepairEvent, ...],
-    lib: ComponentLibrary,
-) -> str | None:
-    """Protect newly established H frames across an otherwise accepted FF move.
-
-    Parameters
-    ----------
-    before, after : ProteinStructure
-        Prepared and refined structures with the same chemistry.
-    poses : tuple of RepairEvent
-        Supplied isotopes placed in this preparation only.
-    lib : ComponentLibrary
-        Active chemical definitions.
-
-    Returns
-    -------
-    str or None
-        Diagnostic for retaining the preparation, if any.
-    """
-    chemistry = PolarContactChemistry(before.constitution, before.topology, lib)
-    for event in poses:
-        rid = event.residue_id
-        assert rid is not None
-        site = _payload(before, rid)
-        parents = chemistry.hydrogen_anchors(rid)
-        constraints = RetainedHydrogenConstraints.bind(
-            lib.require(site.component_id),
-            site,
-            site,
-            chemistry,
-            frozenset(parents[n] for n in event.atom_names),
-        )
-        if reason := constraints.conflict(
-            _payload(after, rid), modeled=frozenset(event.atom_names)
-        ):
-            return f"{rid.display_token()}: {reason}"
-    return _regression(before, after, lib)

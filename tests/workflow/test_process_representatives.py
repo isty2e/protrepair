@@ -41,15 +41,20 @@ from protrepair.transformer.completion.hydrogen import add_hydrogens
 from protrepair.transformer.completion.retained_non_polymer_hydrogen.repair import (
     add_retained_non_polymer_hydrogens,
 )
-from protrepair.transformer.context import ProteinTransformationContext
 from protrepair.transformer.continuous.binding_policy import (
     ManualContinuousRelaxationBinding,
 )
 from protrepair.transformer.continuous.settings import ContinuousRelaxationForceField
 from protrepair.transformer.local.models import LocalScopeSpec
-from protrepair.transformer.refinement import repair_stage
-from protrepair.transformer.refinement.result import LocalRefinementResult
+from protrepair.transformer.refinement.local_pipeline.candidates import (
+    ExecutedRefinementCandidate,
+    RefinementExecutionCandidate,
+)
+from protrepair.transformer.refinement.local_pipeline.request import (
+    LocalRefinementRequest,
+)
 from protrepair.transformer.refinement.spec import RepairRefinementSpec
+from protrepair.transformer.refinement.speculative_planning import SpeculativeExecution
 from protrepair.workflow.contracts import (
     LigandPolicy,
     ProcessResult,
@@ -70,7 +75,7 @@ WORKFLOW_RDKIT_COORDINATE_DIGESTS_2DP: dict[str, dict[str, frozenset[str]]] = {
     "1afc-hydrogen-his-protonated": {
         "2026.03.2": frozenset(
             {
-                "c8738cf7e62489f8a47e1fb36d9d43fdff93e021034c70c7579c93f4c40e5fad",
+                "964d749594a8ea75262af4f9512768bc1f4b899b871b9fe89ad7a397d2b98f23",
             }
         ),
     },
@@ -443,6 +448,35 @@ def test_preparation_motion_is_reported_separately_from_uff(
                 assert after == before
 
 
+def test_restored_cb_frame_does_not_claim_an_unrelated_alpha_hydrogen(
+    refined_helix: ProcessResult,
+) -> None:
+    source = read_structure(_HELIX)
+    rid = ResidueId("9", 148)
+    original = source.residue_geometry(source.constitution.residue_index(rid))
+    placeholder = replace(original.atom_geometry("HA"), occupancy=0.0)
+    masked = source.with_updated_residue_geometries(
+        ((rid, original.with_atom_geometry("HA", placeholder)),)
+    )
+    result = process_structure(masked, transform_requests=_HELIX_REQUEST)
+    assert _repositioned(result) == _repositioned(refined_helix)
+    assert any(
+        e.kind is RepairEventKind.LOCAL_REFINEMENT_APPLIED for e in result.repairs
+    )
+    assert (
+        result.structure.residue_geometry(
+            result.structure.constitution.residue_index(rid)
+        ).atom_geometry("HA")
+        == placeholder
+    )
+    for target in _HELIX_TARGETS:
+        assert result.structure.residue_geometry(
+            result.structure.constitution.residue_index(target)
+        ) == refined_helix.structure.residue_geometry(
+            refined_helix.structure.constitution.residue_index(target)
+        )
+
+
 def _helix_with_hydrogen(name: str, occupancy: float) -> ProteinStructure:
     rows = _HELIX.read_text().splitlines()
     index = next(i for i, row in enumerate(rows) if row[12:26] == " HB3 LYS 9 148")
@@ -508,15 +542,17 @@ def test_preparation_survives_invalid_refinement_coordinates(
     monkeypatch: pytest.MonkeyPatch, name: str
 ) -> None:
     """Distinguish an executed but rejected displacement from a skipped solve."""
-    execute = repair_stage.execute_local_transformation
+    execute = RefinementExecutionCandidate.execute_continuous
     prepared: list[ProteinStructure] = []
     rid = ResidueId("9", 152)
 
     def damage_one_atom(
-        context: ProteinTransformationContext, **kwargs
-    ) -> LocalRefinementResult:
-        trial = execute(context, **kwargs)
-        prepared.append(context.source_snapshot.structure)
+        self: RefinementExecutionCandidate,
+        *,
+        request: LocalRefinementRequest,
+    ) -> ExecutedRefinementCandidate:
+        trial = execute(self, request=request).outcome
+        prepared.append(self.fallback_structure)
         actual = trial.refined_structure
         r = actual.residue_geometry(actual.constitution.residue_index(rid))
         damaged = (
@@ -527,14 +563,17 @@ def test_preparation_survives_invalid_refinement_coordinates(
         geometry = r.with_atom_geometries(
             ((name, r.atom_geometry(name).with_position(damaged)),)
         )
-        return replace(
+        damaged_trial = replace(
             trial,
             refined_structure=actual.with_updated_residue_geometries(
                 ((rid, geometry),)
             ),
         )
+        return SpeculativeExecution(self, damaged_trial)
 
-    monkeypatch.setattr(repair_stage, "execute_local_transformation", damage_one_atom)
+    monkeypatch.setattr(
+        RefinementExecutionCandidate, "execute_continuous", damage_one_atom
+    )
     result = process_structure(_HELIX, transform_requests=_HELIX_REQUEST)
     assert result.relaxation_executions
     assert AtomRef(rid, "HB3") in _repositioned(result)

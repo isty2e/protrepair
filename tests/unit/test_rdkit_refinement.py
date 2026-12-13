@@ -40,6 +40,7 @@ from protrepair.chemistry.restraint.template import (
     ResidueRestraintTemplate,
 )
 from protrepair.diagnostics import ValidationIssueKind
+from protrepair.diagnostics.geometry import detect_heavy_geometry
 from protrepair.errors import RdkitUnavailableError, RefinementError
 from protrepair.geometry import Vec3
 from protrepair.io import read_structure
@@ -267,6 +268,12 @@ def test_only_a_downhill_displacement_can_replace_a_rejected_endpoint(
     assert len(readings) > 1
     assert execution.movable_scope.atom_refs == (target,)
     step = result.shortened_step
+    failures = [
+        issue
+        for issue in result.issues
+        if issue.kind is ValidationIssueKind.REFINEMENT_ATTEMPT_FAILED
+    ]
+    assert bool(failures) == (energy in {"nonfinite", "unavailable"})
     if energy != "native":
         assert step is None
         assert not result.delta.moved_atoms
@@ -288,6 +295,75 @@ def test_only_a_downhill_displacement_can_replace_a_rejected_endpoint(
     assert result.delta.moved_atoms == (MovedAtomDelta(index, index),)
     assert result.refined_structure.constitution == carboxylate_start.constitution
     assert result.refined_structure.topology == carboxylate_start.topology
+
+
+def _direct_endpoint(
+    monkeypatch: pytest.MonkeyPatch, index: AtomIndex, endpoint: Vec3
+) -> None:
+    """Control only the native displacement and its downhill direction."""
+
+    def directed_field(molecule, **kwargs):
+        slot = kwargs["rdkit_atom_index_by_structure_atom_index"][index]
+
+        class Field:
+            def Initialize(self) -> None:
+                pass
+
+            def Minimize(self, *, maxIts: int) -> int:
+                molecule.GetConformer().SetAtomPosition(slot, tuple(endpoint))
+                return 0
+
+            def CalcEnergy(self, xyz: list[float]) -> float:
+                point = Vec3.from_iterable(xyz[3 * slot : 3 * slot + 3])
+                return point.distance_to(endpoint) ** 2
+
+        return Field()
+
+    monkeypatch.setattr(continuous_rdkit, "build_rdkit_force_field", directed_field)
+
+
+@pytest.mark.parametrize("scale", [1, 2])
+def test_clash_relief_can_retain_the_same_mild_bond_finding_at_full_or_half_step(
+    scale: int, carboxylate_start: ProteinStructure, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    library = build_default_component_library()
+    target = AtomRef(ResidueId("A", 34), "OE2")
+    atom_index = carboxylate_start.constitution.atom_index
+    index = atom_index(target)
+    # OE2 clears HD2 after one increment. A second increment hits HE2.
+    source = apply_position_updates(
+        carboxylate_start,
+        moved_positions={
+            atom_index(AtomRef(ResidueId("A", 13), "HD2")): Vec3(36.392, 37.262, 8.106),
+            atom_index(AtomRef(ResidueId("A", 11), "HE2")): Vec3(
+                38.726, 37.346, 10.141
+            ),
+        },
+    )
+    start = source.geometry.position(index)
+    delta = (0.024, 0.003, 0.087)
+    _direct_endpoint(monkeypatch, index, start.with_offset(*(scale * x for x in delta)))
+    result = transform_local_region(
+        source,
+        DirectRegionTransformationSpec(
+            scope_spec=LocalScopeSpec.from_atoms((target,)),
+            force_field=ContinuousRelaxationForceField.UFF,
+        ),
+        component_library=library,
+    )
+    step = result.shortened_step
+    assert (step.fraction if step else 1) == 1 / scale
+    final = result.refined_structure
+    assert tuple(final.geometry.position(index)) == pytest.approx(
+        tuple(start.with_offset(*delta))
+    )
+    report = detect_heavy_geometry(
+        final, component_library=library, residue_ids=(target.residue_id,)
+    )
+    (bond,) = report.bond_length_outliers
+    assert bond.restraint_backed and bond.deviation_angstrom() == pytest.approx(
+        0.083, abs=0.001
+    )
 
 
 @pytest.mark.parametrize("near_h", (False, True))
@@ -313,23 +389,7 @@ def test_shorter_step_cannot_trade_an_oxygen_clash_for_an_h_h_clash(
         },
     )
 
-    def directed_field(molecule, **kwargs):
-        slot = kwargs["rdkit_atom_index_by_structure_atom_index"][index]
-
-        class Field:
-            def Initialize(self) -> None:
-                pass
-
-            def Minimize(self, *, maxIts: int) -> int:
-                molecule.GetConformer().SetAtomPosition(slot, (0.8, 0.6, 0.0))
-                return 0
-
-            def CalcEnergy(self, xyz: list[float]) -> float:
-                return -xyz[3 * slot + 1]
-
-        return Field()
-
-    monkeypatch.setattr(continuous_rdkit, "build_rdkit_force_field", directed_field)
+    _direct_endpoint(monkeypatch, index, Vec3(0.8, 0.6, 0.0))
     result = transform_local_region(
         start,
         DirectRegionTransformationSpec(

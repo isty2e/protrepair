@@ -54,9 +54,21 @@ def _contact_pair(hit: StericClash | NearCovalentContact) -> AtomPair:
     )
 
 
-def _overlaps_by_pair(
+def contact_overlaps_by_pair(
     hits: Iterable[StericClash | NearCovalentContact],
 ) -> dict[AtomPair, float]:
+    """Index the deepest observed penetration for each unordered atom pair.
+
+    Parameters
+    ----------
+    hits : iterable of StericClash or NearCovalentContact
+        Contacts from a single pose and search policy.
+
+    Returns
+    -------
+    dict
+        Penetrations in angstroms, with atom references in canonical order.
+    """
     depths: dict[AtomPair, float] = {}
     for hit in hits:
         pair = _contact_pair(hit)
@@ -288,7 +300,7 @@ class ContactAssessment:
 
     def overlaps_by_pair(self) -> dict[AtomPair, float]:
         """Return the deepest raw steric overlap in angstrom per unordered pair."""
-        return _overlaps_by_pair(row.hit for row in self.contacts)
+        return contact_overlaps_by_pair(row.hit for row in self.contacts)
 
     def disposition_counts(self) -> Counter[ContactDisposition]:
         """Count each hit once, even if several paths explain it."""
@@ -317,7 +329,7 @@ class NearCovalentAssessment:
 
     def overlaps_by_pair(self) -> dict[AtomPair, float]:
         """Return the deepest near-covalent overlap in angstrom per unordered pair."""
-        return _overlaps_by_pair(self.contacts)
+        return contact_overlaps_by_pair(self.contacts)
 
 
 @dataclass(frozen=True, slots=True)

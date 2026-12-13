@@ -12,7 +12,8 @@ hydrogens while constraining the junction. **CB is new and SG continues**
 in all three candidates. Each restores CB-SG while retaining the
 existing sulfur pair and its applicable chemistry.
 
-Separate three decisions:
+Apply the [policy boundaries](structure-validation.md#who-decides)
+to three decisions:
 
 1. **Propose.** Which positions could change together to address the defect?
 2. **Admit.** Is the assembled result a supported edit of this structure?
@@ -30,14 +31,18 @@ A trial view can omit H, a disconnected fragment, other chains or
 retained compounds. A reference can suggest positions. Neither supplies
 the inventory or topology to publish.
 
-    S + request -> target, editable positions, chemical constraints, checks
-    S -> trial views -> alternative positions for that target
+    S + request -> authorized scope and chemical constraints
+    search policy + scope + trial views + outcomes and budget -> next trial or stop
+    solver + trial -> alternative positions or failure
     S + one alternative + explicit chemical edits -> candidate T
-    check(S, T, run input) -> evidence for admission and comparison
+    check(S, T, run input, query and assessment rules) -> evidence
+    admission policy + scope + constraints + evidence -> admit, refuse or withhold
+    preference policy + admissible alternatives and evidence -> ranking
 
-Only an accepted T becomes input to the next decision. In particular,
-returning an H-free intermediate to the planner and repairing it later
-lets the planner interpret an omission as a chemical fact.
+Only a selected, admissible T can replace S. A rejected trial can
+still guide the next attempt. For example, a failed H placement can
+point to a turn worth reopening. Publishing the H-free intermediate
+would let the planner interpret an omission as a chemical fact.
 
 ### Atom correspondence
 
@@ -530,13 +535,59 @@ H position can guide the search, but each alternative starts from the
 same parent and runs H preparation again. Context H added during a trial
 need not reproduce the provisional inventory.
 
-For an adopted joint preparation, check the actual H frames and the
-non-water no-CONECT parse. Compare clashes (including H-H), heavy
-geometry outliers and stereochemical violations individually against
-the preparation input. A placeholder clash gives no credit. Repeat
-these checks on a refinement move against the prepared structure.
-If that move fails, keep the checked preparation and the native
-execution record. These comparisons cannot certify a clean input.
+### How should the search spend its trials?
+
+The first few thousand rows of a torsion grid can all try the same
+root turn. With four torsions and 24 choices per distal bond, there
+are 13,824 combinations for **one** root. If CG hits a fixed atom,
+turning bonds beyond CG cannot clear that contact.
+
+The grid tries one distal combination per root turn before trying
+a second. It uses the roots retained by the angle screen, including
+its nearest misses when none passes. Later trials sample across the
+distal combinations. When a joint fit needs more starts, it resumes
+each branch's sequence. The fixed-angle search runs first.
+Exhausting its budget can justify trying bends without establishing
+that a bend was necessary.
+
+Count grid evaluations and full assemblies separately. Within one
+deterministic preparation, skip an exact repeat of an assembly already
+checked, including the rejected template. Compare the actual proposed
+edits with the parent, chemistry, dependencies and assembly rules held
+fixed. Nearby coordinates can fall on opposite sides of a cutoff.
+Keep distinct search starts if their next moves differ. Bound batch
+size separately, including the base pose and the perturbations used
+to estimate a Jacobian.
+
+### What must survive preparation?
+
+Check the actual H frames and the non-water no-CONECT parse on the
+assembled product. Compare clashes (including H-H), heavy geometry
+outliers and stereochemical violations individually against S. A
+placeholder clash gives no credit. A failure elsewhere in the product
+can block the combination without implicating every restored branch.
+Keep the failing term and its participants when deciding what to retry.
+
+Pass the checked structure and its specific H-frame checks to
+[refinement](validation-consumers.md#which-refinement-moves-can-compete).
+Keep the identities of the restored arms, H/D/T atoms, parents and
+defining neighbors. Mark which positions were modeled. Bind these
+checks to the accepted preparation, not the provisional fit. A report
+that H moved cannot reconstruct this information.
+
+For example, restoring CG can require placing HB3 on CB. Moving CG
+alone can break that frame. Starting a new search for frames from CB
+instead of CG can also pull in an unrelated, unavailable HA on CA.
+Rechecking the unchanged preparation must neither miss the HB3 check
+nor acquire an HA requirement. If another edit affects HA, it needs
+its own check. Atom names alone do not establish a handedness rule for
+the two methylene hydrogens.
+
+Keep these checks local to one preparation and its refinement trials.
+An empty set of affected frames is valid. Losing a required atom or
+its attachment fails the check, even if a replacement has the same
+name. Each new preparation binds its own checks. Carrying a check
+never grants permission to move an atom.
 
 If the missing support requires another repair or a different product,
 return that decision to the planner. On withdrawal, derive permissions
@@ -548,7 +599,7 @@ force field.
 
 ### Retry and publication
 
-Use the following conservative withdrawal rule as a comparator:
+Use the following conservative retry policy as a comparator:
 
 1. Assemble the trial for U on S. Keep alternative poses for the same
    target in separate candidates. Reject conflicting writes unless the
@@ -617,8 +668,8 @@ validation.
 When outcomes trade off, let the planner offer distinct admissible
 results within its search budget. Compare whole branches under the
 [configured policy](../../src/protrepair/workflow/contracts/planning.py).
-If that policy cannot distinguish the results, retain the admissible
-fixed fit when available and report the trade-off. Record a budget
+For this comparison, the policy breaks a tie in favor of the admissible
+fixed fit when available. Report the trade-off. Record a budget
 limit separately from a failed fit. Neither outcome proves that a
 better repair is impossible.
 
@@ -636,7 +687,8 @@ can tell the materializer why an atom is missing.
   owns the unpruned input and the final merge. Have local, reference,
   rigid and fallback placements use the same merge. Do not return early
   on a zero local penalty before checking the junction and pocket.
-  Trial pruning and H stripping stay private. The
+  Prune alternatives only as directed by search policy or when the
+  shortcut preserves its result. Temporary H stripping stays private. The
   [direct heavy-only helper](../../src/protrepair/transformer/completion/heavy/repair.py)
   can strip H as a separate final projection. A workflow caller needs
   the checked structure before that projection.

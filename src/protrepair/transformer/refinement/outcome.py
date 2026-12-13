@@ -9,6 +9,7 @@ from protrepair.diagnostics.kinds import (
     RepairEventKind,
     ValidationIssueKind,
 )
+from protrepair.errors import RefinementError
 from protrepair.structure.aggregate import ProteinStructure
 from protrepair.structure.labels import ResidueId
 from protrepair.transformer.artifacts import RegionTransformationResult
@@ -19,6 +20,15 @@ from protrepair.transformer.refinement.result import (
     RefinementTransformationResult,
 )
 from protrepair.transformer.result import TransformationResult
+
+
+def failed_refinement_attempt(error: RefinementError) -> ValidationIssue:
+    """Report an execution or scoring error alongside another candidate's outcome."""
+    return ValidationIssue(
+        kind=ValidationIssueKind.REFINEMENT_ATTEMPT_FAILED,
+        severity=IssueSeverity.INFO,
+        message=f"Local refinement attempt failed: {error}",
+    )
 
 
 class RefinementStage(str, Enum):

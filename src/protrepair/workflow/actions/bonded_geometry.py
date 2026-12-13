@@ -24,6 +24,7 @@ from protrepair.transformer.continuous.rdkit import (
     PEPTIDE_CN_TARGET_DISTANCE_ANGSTROM,
 )
 from protrepair.transformer.refinement.acceptance import (
+    product_regression,
     refinement_acceptance_metrics,
     refinement_metrics_rejected,
     refinement_rejected_issue,
@@ -37,6 +38,9 @@ from protrepair.transformer.refinement.local_pipeline.lineage import (
 )
 from protrepair.transformer.refinement.local_pipeline.request import (
     LocalRefinementRequest,
+)
+from protrepair.transformer.refinement.observations import (
+    ProductEvidence,
 )
 from protrepair.transformer.refinement.outcome import (
     RefinementCodomainState,
@@ -230,7 +234,13 @@ class BondedGeometryRepairTransformer(WorkflowStructureTransformer):
 
         before_metrics = refinement_acceptance_metrics(baseline)
         after_metrics = refinement_acceptance_metrics(candidate)
-        rejected = refinement_metrics_rejected(before_metrics, after_metrics)
+        regression = product_regression(
+            ProductEvidence.for_verified_motion(parent, focus_residue_ids, baseline),
+            ProductEvidence.for_verified_motion(endpoint, focus_residue_ids, candidate),
+        )
+        rejected = regression is not None or refinement_metrics_rejected(
+            before_metrics, after_metrics
+        )
         if rejected or focus_after > 0.0:
             outside.update(
                 _trial_contact_partners(
@@ -243,9 +253,14 @@ class BondedGeometryRepairTransformer(WorkflowStructureTransformer):
 
         failure = None
         if rejected:
-            failure = refinement_rejected_issue(
-                self.scope, before_metrics=before_metrics, after_metrics=after_metrics
-            ).message
+            failure = (
+                regression
+                or refinement_rejected_issue(
+                    self.scope,
+                    before_metrics=before_metrics,
+                    after_metrics=after_metrics,
+                ).message
+            )
         elif worsened_terms or peptide_regressions:
             failure = "trial worsened a bonded term in or across the movable scope"
         elif not changed or focus_after >= focus_excess:

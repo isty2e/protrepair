@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from math import cos, radians
 from types import MappingProxyType
 
+from protrepair.chemistry.component.library import ComponentLibrary
 from protrepair.chemistry.component.template import ResidueTemplate
 from protrepair.chemistry.microstate.polymer import PolymerMicrostateSite
 from protrepair.chemistry.polar_contacts import PolarContactChemistry
@@ -14,7 +15,7 @@ from protrepair.chemistry.retained_non_polymer.hydrogen_correspondence import (
 from protrepair.geometry import Vec3
 from protrepair.structure.aggregate import ProteinStructure
 from protrepair.structure.constitution import ResidueSite
-from protrepair.structure.labels import AtomRef
+from protrepair.structure.labels import AtomRef, ResidueId
 from protrepair.structure.observation import StructureObservation
 from protrepair.structure.topology import BondRelationshipType as Rel
 from protrepair.structure.topology import TopologyBond
@@ -204,6 +205,92 @@ class RetainedHydrogenConstraints:
             if reason is not None:
                 return reason
         return None
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedHydrogenFrame:
+    """Retained isotope constraints on one occurrence after heavy completion.
+
+    Parameters
+    ----------
+    residue_id : ResidueId
+        Occurrence in the checked preparation.
+    constraints : RetainedHydrogenConstraints
+        Terms affected by the actual heavy additions.
+    modeled : frozenset of str
+        Supplied zero-occupancy isotopes placed during this preparation.
+    """
+
+    residue_id: ResidueId
+    constraints: RetainedHydrogenConstraints
+    modeled: frozenset[str]
+
+    def conflict(self, pose: ProteinStructure) -> str | None:
+        """Check the same terms on a coordinate-only trial of the preparation."""
+        return self.constraints.conflict(
+            CompletionResiduePayload.from_structure(pose, self.residue_id),
+            modeled=self.modeled,
+        )
+
+
+def prepared_hydrogen_frames(
+    source: ProteinStructure,
+    prepared: ProteinStructure,
+    library: ComponentLibrary,
+    modeled: frozenset[AtomRef],
+) -> tuple[PreparedHydrogenFrame, ...]:
+    """Bind retained H checks to additions on the published preparation.
+
+    Parameters
+    ----------
+    source, prepared : ProteinStructure
+        Input and completed polymer, before any force-field move.
+    library : ComponentLibrary
+        Active component definitions.
+    modeled : frozenset of AtomRef
+        Supplied isotopes positioned by the accepted placement.
+
+    Returns
+    -------
+    tuple of PreparedHydrogenFrame
+        Only occurrences where a restored heavy arm affects retained H.
+    """
+    if source.constitution is prepared.constitution:
+        return ()
+    chemistry = PolarContactChemistry(prepared.constitution, prepared.topology, library)
+    frames = []
+    for site in source.constitution.residue_slots:
+        if site.is_hetero or not any(a.is_hydrogen() for a in site.atom_sites):
+            continue
+        rid = site.residue_id
+        current = prepared.constitution.residue_or_ligand(rid)
+        if current is None or library.normalize_component_id(
+            current.component_id
+        ) != library.normalize_component_id(site.component_id):
+            continue
+        added = frozenset(
+            a.name
+            for a in current.atom_sites
+            if not a.is_hydrogen() and not site.has_atom_site(a.name)
+        )
+        if not added:
+            continue
+        constraints = RetainedHydrogenConstraints.bind(
+            library.require(current.component_id),
+            CompletionResiduePayload.from_structure(source, rid),
+            CompletionResiduePayload.from_structure(prepared, rid),
+            chemistry,
+            added,
+        )
+        if constraints.frames or constraints.uncertain is not None:
+            frames.append(
+                PreparedHydrogenFrame(
+                    rid,
+                    constraints,
+                    frozenset(r.atom_name for r in modeled if r.residue_id == rid),
+                )
+            )
+    return tuple(frames)
 
 
 def neighbors(

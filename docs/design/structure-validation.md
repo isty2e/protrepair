@@ -43,12 +43,17 @@ versions of one object.
 | Observation | Evidence for a specified subject and query, with its coverage and gaps. A measurement is a quantitative observation. | The endpoints are 4.453 Å apart. The file reader's mapped graph lacks the pair. These observations have different subjects. |
 | Diagnostics | Identify the affected terms, explain findings and retain the supporting observations and gaps | A bonded path explains a close pair. Its length remains measurable even when the pair leaves the search radius. |
 | Observed state | The answer on **one axis at one scope**, under the axis's stated criteria | Polymer-local terms can be within tolerance while the junction is ungraded. |
-| Workflow | Compare observations with requested goals, check authority, choose actions and select a result | A request to complete H does not authorize moving the sugar. |
+| Workflow | Establish authority from the request, supply evidence to policy and carry out its decisions | A request to complete H does not authorize moving the sugar. |
 | Execution | Attempt an authorized operation and return a candidate or a failure | A minimizer can converge on a candidate the workflow rejects. |
 | Reporting | Present selected evidence, attempts and decisions | The report can explain the rejection without returning the candidate's coordinates. |
 
-**Policy is an input at several boundaries.** Identify it by what changes
-when the rule changes:
+### Who decides?
+
+**Decision rules and their defaults belong to policy.** The workflow
+binds the applicable policy. Callers supply the evidence and act on
+the decision. They must not repeat the rule, add a veto or invent a
+fallback for missing evidence. Separate the policies by what changes
+when a rule changes:
 
 - A **query** defines the population, usable evidence and observable. A
   radius convention changes overlap, not the two coordinates or their
@@ -60,6 +65,22 @@ when the rule changes:
 - A **decision rule** tells a consumer what to do with those answers. The
   same finding might warrant a warning in a report and prevent a proposed
   edit. Neither response changes the finding.
+
+This applies before selection too. Search policy determines which
+alternatives to spend trials on, when to retry and when to stop.
+Admission policy decides which results can compete. Preference policy
+orders those results and settles ties. Admitting a candidate need not
+end the search. These rules can be separate functions. Each caller
+needs only the rules for its decisions.
+
+Execution enforces the authorized edits and reports what it could
+compute. A solver that cannot evaluate a step reports that limitation.
+Policy decides whether to try another step within the request. No
+preference can authorize an edit or supply a missing measurement.
+An implementation may skip work without consulting policy again only
+when the shortcut preserves the promised outcomes under the active
+rules. The [shorter-step example](validation-consumers.md#which-refinement-moves-can-compete)
+shows why checking only the final selector is insufficient.
 
 An observed state can depend on a particular assessment rule. Changing
 that rule can change the state on an unchanged structure. Changing only

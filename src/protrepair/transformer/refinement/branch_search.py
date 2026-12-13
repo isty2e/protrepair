@@ -2,7 +2,7 @@
 
 from collections.abc import Iterator
 from itertools import combinations
-from math import prod
+from math import ceil, prod
 
 import numpy as np
 from numpy.typing import NDArray
@@ -25,6 +25,7 @@ _Float = NDArray[np.float64]
 _Cloud = dict[ResidueId, _Float]
 
 # Trial allocations, not thresholds for accepting a structure.
+MAX_ALTERNATE_ASSEMBLIES = 4
 _GRID_LIMIT = 12000
 _STARTS = 4
 _BATCH = 128
@@ -78,7 +79,7 @@ class _Pocket:
         ]
         pos = np.array(
             [pinned.get(a.atom_ref(), a.geometry.position.to_array()) for a in fixed]
-        )
+        ).reshape(-1, 3)
         # The angular slack covers three-decimal coordinate rounding of both arms.
         shortest = min(
             float(np.linalg.norm(m.points[n] - m.center))
@@ -179,15 +180,13 @@ def _turns(spacing: int) -> tuple[int, ...]:
     return (0, *(s * d for d in range(spacing, 180, spacing) for s in (1, -1)), 180)
 
 
-def _grid(lengths: tuple[int, ...], *, first: bool = False) -> list[NDArray[np.intp]]:
+def _grid(lengths: tuple[int, ...], limit: int = _GRID_LIMIT) -> list[NDArray[np.intp]]:
     """Index a bounded subset of a product without materializing the product."""
     count = prod(lengths)
-    n = min(count, _GRID_LIMIT)
+    n = min(count, limit)
     # Keep the product in Python integers, even when there are many pivots.
     rows = (
-        range(n)
-        if first or n == count
-        else [i * (count - 1) // max(1, n - 1) for i in range(n)]
+        range(n) if n == count else [i * (count - 1) // max(1, n - 1) for i in range(n)]
     )
     result = []
     for size in lengths:
@@ -198,7 +197,7 @@ def _grid(lengths: tuple[int, ...], *, first: bool = False) -> list[NDArray[np.i
     return result
 
 
-def _menu(pocket: _Pocket, *, first: bool) -> _Float:
+def _menu(pocket: _Pocket) -> Iterator[_Float]:
     """Keep clear turns, or the best near misses if the grid found none."""
     (m,) = pocket.moving
     root_turns, other_turns = _turns(5), np.array(_turns(15))
@@ -207,25 +206,30 @@ def _menu(pocket: _Pocket, *, first: bool) -> _Float:
     _, angles = m.pose(roots)
     room = angles.min(axis=1)
     roots = roots[room >= min(pocket.pad, room.max())]
-    root_indices, *distal = _grid(
-        (len(roots),) + (len(other_turns),) * (m.turns - 1), first=first
-    )
-    result = []
+    # Visit each retained root before trying another distal combination.
+    lengths = (len(other_turns),) * (m.turns - 1)
+    rounds = min(prod(lengths), ceil(_GRID_LIMIT / len(roots)))
+    distal = _grid(lengths, rounds)
+    root_indices = np.tile(np.arange(len(roots)), rounds)[:_GRID_LIMIT]
+    found = False
     best = []
     for start in range(0, len(root_indices), _BATCH):
         batch = slice(start, start + _BATCH)
         q = roots[root_indices[batch]]
         for j, indices in enumerate(distal, 1):
-            q[:, j] = other_turns[indices[batch]]
+            q[:, j] = other_turns[
+                indices[np.arange(start, start + len(q)) // len(roots)]
+            ]
         worst = pocket.margins(q).min(axis=1)
-        result.append(q[worst >= -1.0e-9])
-        if first and len(result[-1]):
-            break
-        best.extend(zip(worst, q, strict=True))
-    clear = np.concatenate(result)
-    if len(clear):
-        return clear
-    return np.stack([q for _, q in sorted(best, key=lambda t: -t[0])[:_STARTS]])
+        clear = q[worst >= -1.0e-9]
+        if len(clear):
+            found = True
+            best.clear()
+            yield clear
+        elif not found:
+            best.extend(zip(worst, q, strict=True))
+    if not found:
+        yield np.stack([q for _, q in sorted(best, key=lambda t: -t[0])[:_STARTS]])
 
 
 def _starts(pocket: _Pocket, menus: list[_Float]) -> Iterator[_Float]:
@@ -271,10 +275,12 @@ def branch_poses(
     if not moving.issubset(sites):
         raise UnsupportedBranch("branch atom unavailable for contact assessment")
     singles = {m: _Pocket(ctx, (m,), {}, moving) for m in motions}
+    offers = {m: _menu(pocket) for m, pocket in singles.items()}
+    first = {m: next(menu) for m, menu in offers.items()}
     chosen = {}
     reopen = set()
     for m, pocket in singles.items():
-        q = _menu(pocket, first=True)[0]
+        q = first[m][0]
         chosen.update(pocket.cloud(q))
         if pocket.margins(q[None, :]).min() < -1.0e-9:
             reopen.add(m)
@@ -303,7 +309,8 @@ def branch_poses(
     if sum(len(m.seed) for m in free) + 1 > _BATCH:
         raise UnsupportedBranch("coupled branch fit exceeds the trial batch budget")
     pocket = _Pocket(ctx, free, pinned)
-    starts = tuple(_starts(pocket, [_menu(singles[m], first=False) for m in free]))
+    menus = [np.concatenate((first[m], *offers[m])) for m in free]
+    starts = tuple(_starts(pocket, menus))
     for bend in (False, True):
         if bend and pocket.torsions.all():
             break

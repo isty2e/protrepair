@@ -3,22 +3,31 @@
 from dataclasses import replace
 from time import perf_counter
 
-from protrepair.diagnostics.clashes import ClashPolicy, prepare_clash_detection_basis
-from protrepair.diagnostics.junction_geometry import assess_focused_contacts
+from protrepair.diagnostics.water_contacts import stationary_water_refusal
 from protrepair.errors import RefinementError
 from protrepair.transformer.artifacts import RegionTransformationResult
+from protrepair.transformer.continuous.result import ContinuousRelaxationResult
 from protrepair.transformer.dependent_hydrogen import (
     revalidate_dependent_hydrogens_after_refinement,
 )
 from protrepair.transformer.refinement.acceptance import (
     AssessedRefinementResult,
+    RefinementAcceptanceVerdict,
     assess_refinement_result,
+    coordinate_trial_refusal,
+    frame_refusal,
+    product_regression,
+    product_rejection,
     refinement_acceptance_metrics,
     refinement_metrics_order_key,
 )
 from protrepair.transformer.refinement.candidate_selection import (
-    assessed_refinement_candidate_order_key,
+    include_preparation_moves,
     materialize_assessed_refinement_candidate,
+    parser_repair_suffices,
+    prefer_hydrogen_update,
+    retry_from_parent,
+    shorter_step_fractions,
 )
 from protrepair.transformer.refinement.local_pipeline.candidates import (
     AssessedRefinementBatch,
@@ -33,8 +42,11 @@ from protrepair.transformer.refinement.local_pipeline.candidates import (
 from protrepair.transformer.refinement.local_pipeline.request import (
     LocalRefinementRequest,
 )
-from protrepair.transformer.refinement.observations import RefinementObservationQuery
-from protrepair.transformer.refinement.result import LocalRefinementResult
+from protrepair.transformer.refinement.observations import ProductEvidence
+from protrepair.transformer.refinement.result import (
+    LocalRefinementResult,
+    ShortenedStep,
+)
 from protrepair.transformer.refinement.speculative_planning import (
     EvaluatedSpeculativeProposal,
     SpeculativeAdoptionDecision,
@@ -67,10 +79,7 @@ def execute_and_assess_refinement_candidate_batch(
     if (
         not shortcut_taken
         and batch.original_start is not None
-        and (
-            request.context.source_snapshot.structure.constitution.waters
-            or not _has_parent_improvement(assessed_batch)
-        )
+        and retry_from_parent(p.evaluation for p in assessed_batch.evaluated_proposals)
     ):
         rescue_batch, rescue_backend_ms, rescue_assessment_ms, _ = (
             _execute_and_assess_primary_candidates(
@@ -130,10 +139,7 @@ def _execute_and_assess_primary_candidates(
         before_metrics_cache=before_metrics_cache,
     )
     assessment_runtime_ms += (perf_counter() - start) * 1000.0
-    if (
-        not request.context.source_snapshot.structure.constitution.waters
-        and discrete_parser_preconditioning_short_circuits(discrete_assessment)
-    ):
+    if parser_repair_suffices(discrete_assessment.evaluation):
         return (
             AssessedRefinementBatch(
                 evaluated_proposals=(discrete_assessment,),
@@ -168,24 +174,6 @@ def _execute_and_assess_primary_candidates(
     )
 
 
-def discrete_parser_preconditioning_short_circuits(
-    assessment: AssessedRefinementCandidate,
-) -> bool:
-    """Return whether a discrete parser repair makes FF execution unnecessary."""
-
-    if not assessment.evaluation.is_accepted():
-        return False
-
-    before_metrics = assessment.evaluation.before_metrics
-    after_metrics = assessment.evaluation.after_metrics
-    before_parser_compatibility = before_metrics.parser_compatibility
-    after_parser_compatibility = after_metrics.parser_compatibility
-    return before_parser_compatibility.rdkit_sanitize_readable is False and (
-        after_parser_compatibility.rdkit_sanitize_readable is not False
-        or after_parser_compatibility.extra_heavy_proximity_bond_count == 0
-    )
-
-
 def assess_refinement_candidate(
     candidate: ExecutedRefinementCandidate,
     *,
@@ -212,81 +200,93 @@ def assess_refinement_candidate(
     query = request.observation_query(selected_scope)
     fallback = candidate.proposal.fallback_structure
     cache_key = (id(fallback), selected_scope)
-    before_metrics = before_metrics_cache.get(cache_key)
-    if before_metrics is None:
-        before_metrics = refinement_acceptance_metrics(query.observe(fallback))
-        before_metrics_cache[cache_key] = before_metrics
-
-    after_metrics = refinement_acceptance_metrics(
-        query.observe(candidate.outcome.refined_structure)
-    )
-    evaluation = assess_refinement_result(
-        selected_scope,
-        candidate.outcome,
-        before_metrics=before_metrics,
-        after_metrics=after_metrics,
-    )
-    if not evaluation.is_accepted() and isinstance(candidate, ExecutedRelaxation):
-        evaluation = _try_shorter_steps(candidate, query, evaluation)
-    return EvaluatedSpeculativeProposal(execution=candidate, evaluation=evaluation)
-
-
-def _try_shorter_steps(
-    candidate: ExecutedRelaxation,
-    query: RefinementObservationQuery,
-    rejection: AssessedRefinementResult,
-) -> AssessedRefinementResult:
-    before = rejection.before_metrics
-    fallback = candidate.proposal.fallback_structure
-    baseline = None
-    for step, projected in candidate.shorter_steps():
-        after = refinement_acceptance_metrics(
-            query.observe(projected.refined_structure)
+    if cache_key not in before_metrics_cache:
+        before_metrics_cache[cache_key] = refinement_acceptance_metrics(
+            query.observe(fallback)
         )
-        if (
-            after.whole_structure_rdkit_sanitize_readable is False
-            or after.focus_geometry_outlier_count > before.focus_geometry_outlier_count
-        ):
-            continue
-        assessed = assess_refinement_result(
-            candidate.proposal.context.atom_input.as_scope(),
-            projected,
+    before = before_metrics_cache[cache_key]
+    native = candidate.outcome
+    refusal = (
+        native.native_refusal
+        if isinstance(native, ContinuousRelaxationResult)
+        else None
+    ) or coordinate_trial_refusal(fallback, native)
+    if refusal is not None:
+        return EvaluatedSpeculativeProposal(
+            execution=candidate,
+            evaluation=AssessedRefinementResult(
+                native,
+                before,
+                before,
+                RefinementAcceptanceVerdict.REJECTED,
+                rejection_issue=refusal,
+            ),
+        )
+
+    def evaluate(trial: RegionTransformationResult) -> AssessedRefinementResult:
+        pose = trial.refined_structure
+        evaluation = assess_refinement_result(
+            selected_scope,
+            trial,
             before_metrics=before,
-            after_metrics=after,
+            after_metrics=refinement_acceptance_metrics(query.observe(pose)),
         )
-        if not assessed.is_accepted():
-            continue
+        if not evaluation.is_accepted() or pose is fallback:
+            return evaluation
 
-        # Aggregate ranking must not trade one colliding pair for another.
-        if baseline is None:
-            all_atoms = prepare_clash_detection_basis(
-                fallback,
-                component_library=query.component_library,
-                policy=ClashPolicy(
-                    include_hydrogen_hydrogen=True, include_ligands=True
-                ),
+        issue = stationary_water_refusal(
+            fallback, pose, component_library=query.component_library
+        ) or frame_refusal(pose, request.hydrogen_frames)
+        if issue is None:
+            baseline, observed = ProductEvidence.for_coordinate_trial(
+                fallback, pose, query=query
             )
-            original = assess_focused_contacts(
-                fallback,
-                component_library=query.component_library,
-                focus_residue_ids=query.focus_residue_ids,
-                clash_basis=all_atoms,
-            ).steric
-            baseline = all_atoms, original.unavailable, original.overlaps_by_pair()
-        basis, unavailable, depths = baseline
-        final = assess_focused_contacts(
-            projected.refined_structure,
-            component_library=query.component_library,
-            focus_residue_ids=query.focus_residue_ids,
-            clash_basis=basis,
-        ).steric
-        if final.unavailable - unavailable or any(
-            depth > depths.get(pair, 0.0)
-            for pair, depth in final.overlaps_by_pair().items()
-        ):
-            continue
-        return replace(assessed, shortened_step=step)
-    return rejection
+            reason = product_regression(baseline, observed)
+            if reason is None:
+                return evaluation
+            issue = product_rejection(reason)
+        return replace(
+            evaluation,
+            verdict=RefinementAcceptanceVerdict.REJECTED,
+            rejection_issue=issue,
+        )
+
+    moves = candidate.proposal.lineage.moved_atom_indices()
+
+    def with_hydrogen_alternative(
+        trial: RegionTransformationResult,
+        step: ShortenedStep | None = None,
+    ) -> AssessedRefinementResult:
+        pose = include_preparation_moves(trial, moves)
+        original = evaluate(pose)
+        if step is not None:
+            original = replace(original, shortened_step=step)
+        updated = revalidate_dependent_hydrogens_after_refinement(
+            pose,
+            query=query,
+            current_metrics=original.after_metrics,
+            retained_non_polymer_chemistry_evidence=request.retained_non_polymer_chemistry_evidence,
+        )
+        if updated is pose:
+            return original
+        # The step energy belongs only to the unmodified coordinates.
+        return prefer_hydrogen_update(original, evaluate(updated))
+
+    evaluation = with_hydrogen_alternative(candidate.outcome)
+    if isinstance(candidate, ExecutedRelaxation):
+        errors = []
+        for sample in candidate.shorter_steps(shorter_step_fractions(evaluation)):
+            if isinstance(sample, RefinementError):
+                errors.append(sample)
+                continue
+            step, projected = sample
+            alternate = with_hydrogen_alternative(projected, step)
+            if alternate.is_accepted():
+                evaluation = alternate
+                break
+        if errors:
+            evaluation = replace(evaluation, scoring_errors=tuple(errors))
+    return EvaluatedSpeculativeProposal(execution=candidate, evaluation=evaluation)
 
 
 def assess_refinement_candidate_batch(
@@ -321,16 +321,6 @@ def assess_refinement_candidate_batch(
     )
 
 
-def _has_parent_improvement(batch: AssessedRefinementBatch) -> bool:
-    """Return whether a retained endpoint strictly improves its request parent."""
-
-    return any(
-        assessed_refinement_candidate_order_key(candidate.evaluation)
-        < refinement_metrics_order_key(candidate.evaluation.before_metrics)
-        for candidate in batch.evaluated_proposals
-    )
-
-
 def select_refinement_candidate(
     batch: AssessedRefinementBatch,
 ) -> SelectedRefinementCandidate:
@@ -342,40 +332,23 @@ def select_refinement_candidate(
 
         raise RefinementError("local refinement produced no executable candidates")
 
+    proposals = batch.evaluated_proposals
+    # Only if every trial failed do we need a refusal to explain the fallback.
     best_candidate = min(
-        batch.evaluated_proposals,
-        key=lambda candidate: assessed_refinement_candidate_order_key(
-            candidate.evaluation
-        ),
+        (p for p in proposals if p.evaluation.is_accepted()),
+        key=lambda p: refinement_metrics_order_key(p.evaluation.after_metrics),
+        default=proposals[0],
     )
     return SpeculativeAdoptionDecision.adopt(best_candidate)
 
 
 def materialize_selected_refinement_candidate(
     selected_candidate: SelectedRefinementCandidate,
-    *,
-    request: LocalRefinementRequest,
 ) -> RegionTransformationResult:
     """Materialize the selected assessed candidate into one final result."""
 
     candidate = selected_candidate.require_candidate()
-    materialized_result = materialize_assessed_refinement_candidate(
+    return materialize_assessed_refinement_candidate(
         candidate.evaluation,
         original_structure=candidate.execution.proposal.fallback_structure,
-        pre_backend_moved_atom_indices=(
-            candidate.execution.proposal.lineage.moved_atom_indices()
-        ),
-    )
-    if not candidate.evaluation.is_accepted():
-        return materialized_result
-
-    return revalidate_dependent_hydrogens_after_refinement(
-        materialized_result,
-        query=request.observation_query(
-            candidate.execution.proposal.context.atom_input.as_scope()
-        ),
-        current_metrics=candidate.evaluation.after_metrics,
-        retained_non_polymer_chemistry_evidence=(
-            request.retained_non_polymer_chemistry_evidence
-        ),
     )

@@ -11,11 +11,9 @@ from protrepair.chemistry.retained_non_polymer.evidence import (
 )
 from protrepair.diagnostics import (
     IssueSeverity,
-    RepairEventKind,
     ValidationIssue,
     ValidationIssueKind,
 )
-from protrepair.diagnostics.events import EventScope
 from protrepair.errors import RefinementError
 from protrepair.state.chemistry_observation import StructureChemistryObservation
 from protrepair.state.retained_non_polymer_chemistry import (
@@ -25,14 +23,20 @@ from protrepair.state.structure_residue import (
     RetainedNonPolymerChemistryReadinessFact,
 )
 from protrepair.structure.aggregate import ProteinStructure
-from protrepair.structure.labels import ResidueId
+from protrepair.structure.labels import AtomRef, ResidueId
 from protrepair.structure.snapshot import ProteinStructureSnapshot
+from protrepair.transformer.completion.shared.peptide_attachment import (
+    prepared_hydrogen_frames,
+)
 from protrepair.transformer.context import ProteinTransformationContext
 from protrepair.transformer.continuous.binding import ContinuousRelaxationBindingReason
 from protrepair.transformer.continuous.readiness import (
     derive_atom_scope_continuous_relaxation_facts,
 )
-from protrepair.transformer.continuous.settings import ContinuousRelaxationForceField
+from protrepair.transformer.continuous.settings import (
+    ContinuousRelaxationProfile,
+    ContinuousRelaxationSettings,
+)
 from protrepair.transformer.refinement.directive import RepairLocalRefinementDirective
 from protrepair.transformer.refinement.local_pipeline.runtime import (
     execute_local_transformation,
@@ -40,8 +44,10 @@ from protrepair.transformer.refinement.local_pipeline.runtime import (
 from protrepair.transformer.refinement.outcome import (
     RefinementStage,
     RefinementStageOutcome,
+    failed_refinement_attempt,
     merge_refinement_stage_outcome,
 )
+from protrepair.transformer.refinement.result import LocalRefinementResult
 from protrepair.transformer.result import TransformationResult
 
 
@@ -103,13 +109,14 @@ def apply_repair_stage_local_refinement(
         )
 
     staged_result = result
+    modeled: frozenset[AtomRef] = frozenset()
     observation: StructureChemistryObservation | None = None
     if (
         prerequisite_policy
         is RepairStageRefinementPrerequisitePolicy.STAGE_MISSING_PREREQUISITES
     ):
         try:
-            staged_result, observation = _apply_local_refinement_prerequisites(
+            staged_result, observation, modeled = _apply_local_refinement_prerequisites(
                 result,
                 local_refinement=local_refinement,
                 component_library=component_library,
@@ -155,117 +162,53 @@ def apply_repair_stage_local_refinement(
             message=str(error),
         )
 
-    if _should_retry_recommended_mmff_with_uff(bound_execution.binding_decision.reason):
-        try:
-            refinement_result = execute_local_transformation(
-                ProteinTransformationContext.from_snapshot_atom_input(
-                    snapshot,
-                    bound_execution.atom_input,
-                ),
-                spec=bound_execution.binding_decision.settings,
-                component_library=component_library,
-                allow_retained_non_polymer_rdkit_fallback=(
-                    allow_retained_non_polymer_rdkit_fallback
-                ),
-                retained_non_polymer_chemistry_evidence=(
-                    retained_non_polymer_chemistry_evidence
-                ),
-                chemistry_observation=observation,
-            )
-        except RefinementError as error:
-            if not _is_mmff_parameterization_failure(error):
-                return _merge_rejected_refinement_outcome(
-                    staged_result,
-                    local_refinement=local_refinement,
-                    message=str(error),
-                )
+    frames = prepared_hydrogen_frames(
+        result.structure, staged_result.structure, component_library, modeled
+    )
+    context = ProteinTransformationContext.from_snapshot_atom_input(
+        snapshot, bound_execution.atom_input
+    )
 
-            try:
-                refinement_result = execute_local_transformation(
-                    ProteinTransformationContext.from_snapshot_atom_input(
-                        snapshot,
-                        bound_execution.atom_input,
-                    ),
-                    spec=bound_execution.binding_decision.settings.__class__(
-                        backend_name=bound_execution.binding_decision.settings.backend_name,
-                        force_field=ContinuousRelaxationForceField.UFF,
-                        context_radius_angstrom=(
-                            bound_execution.binding_decision.settings.context_radius_angstrom
-                        ),
-                        max_iterations=(
-                            bound_execution.binding_decision.settings.max_iterations
-                        ),
-                    ),
-                    component_library=component_library,
-                    allow_retained_non_polymer_rdkit_fallback=(
-                        allow_retained_non_polymer_rdkit_fallback
-                    ),
-                    retained_non_polymer_chemistry_evidence=(
-                        retained_non_polymer_chemistry_evidence
-                    ),
-                    chemistry_observation=observation,
-                )
-            except RefinementError as fallback_error:
-                return _merge_rejected_refinement_outcome(
-                    staged_result,
-                    local_refinement=local_refinement,
-                    message=str(fallback_error),
-                )
-    else:
-        try:
-            refinement_result = execute_local_transformation(
-                ProteinTransformationContext.from_snapshot_atom_input(
-                    snapshot,
-                    bound_execution.atom_input,
-                ),
-                spec=bound_execution.binding_decision.settings,
-                component_library=component_library,
-                allow_retained_non_polymer_rdkit_fallback=(
-                    allow_retained_non_polymer_rdkit_fallback
-                ),
-                retained_non_polymer_chemistry_evidence=(
-                    retained_non_polymer_chemistry_evidence
-                ),
-                chemistry_observation=observation,
+    def execute(settings: ContinuousRelaxationSettings) -> LocalRefinementResult:
+        return execute_local_transformation(
+            context,
+            spec=settings,
+            component_library=component_library,
+            allow_retained_non_polymer_rdkit_fallback=allow_retained_non_polymer_rdkit_fallback,
+            retained_non_polymer_chemistry_evidence=retained_non_polymer_chemistry_evidence,
+            chemistry_observation=observation,
+            hydrogen_frames=frames,
+        )
+
+    binding = bound_execution.binding_decision
+    try:
+        refinement_result = execute(binding.settings)
+    except RefinementError as error:
+        if not (
+            _should_retry_recommended_mmff_with_uff(binding.reason)
+            and _is_mmff_parameterization_failure(error)
+        ):
+            return _merge_rejected_refinement_outcome(
+                staged_result, local_refinement=local_refinement, message=str(error)
             )
-        except RefinementError as error:
+        try:
+            refinement_result = execute(
+                replace(binding.settings, profile=ContinuousRelaxationProfile.RDKIT_UFF)
+            )
+            refinement_result = replace(
+                refinement_result,
+                issues=(failed_refinement_attempt(error), *refinement_result.issues),
+            )
+        except RefinementError as fallback_error:
             return _merge_rejected_refinement_outcome(
                 staged_result,
                 local_refinement=local_refinement,
-                message=str(error),
+                message=f"{error}; {fallback_error}",
             )
+
     outcome = RefinementStageOutcome.from_result(
         refinement_result, stage=RefinementStage.REPAIR
     )
-    dependent = tuple(
-        e
-        for e in staged_result.repairs[len(result.repairs) :]
-        if e.kind is RepairEventKind.HYDROGEN_REPOSITIONED
-    )
-    if outcome.repairs and dependent:
-        from protrepair.transformer.refinement.branch_preparation import (
-            refinement_regression,
-        )
-
-        reason = refinement_regression(
-            staged_result.structure, outcome.structure, dependent, component_library
-        )
-        if reason:
-            focus = local_refinement.single_focus_residue_id()
-            refusal = ValidationIssue(
-                kind=ValidationIssueKind.REFINEMENT_REJECTED,
-                severity=IssueSeverity.WARNING,
-                scope=EventScope.for_residue(focus)
-                if focus is not None
-                else EventScope.for_structure(),
-                message=f"local refinement result rejected; retained the prepared structure: {reason}",
-            )
-            outcome = replace(
-                outcome,
-                structure=staged_result.structure,
-                repairs=(),
-                issues=(*outcome.issues, refusal),
-            )
     return merge_refinement_stage_outcome(staged_result, outcome)
 
 
@@ -311,7 +254,7 @@ def _apply_local_refinement_prerequisites(
         ...,
     ],
     try_dependent_h: bool = True,
-) -> tuple[TransformationResult, StructureChemistryObservation]:
+) -> tuple[TransformationResult, StructureChemistryObservation, frozenset[AtomRef]]:
     """Return staged prerequisites and observations bound to the resulting carrier."""
 
     staged_result = result
@@ -338,7 +281,7 @@ def _apply_local_refinement_prerequisites(
             chemistry_observation=observation,
         )
         if prerequisite_targets.is_empty():
-            return staged_result, observation
+            return staged_result, observation, frozenset()
 
         remaining = tuple(
             r
@@ -359,7 +302,11 @@ def _apply_local_refinement_prerequisites(
                 def finish(
                     heavy: TransformationResult,
                     parent: TransformationResult = staged_result,
-                ) -> tuple[TransformationResult, StructureChemistryObservation]:
+                ) -> tuple[
+                    TransformationResult,
+                    StructureChemistryObservation,
+                    frozenset[AtomRef],
+                ]:
                     return _apply_local_refinement_prerequisites(
                         _merge_completion_stage_result(parent, stage_result=heavy),
                         local_refinement=local_refinement,
@@ -468,7 +415,11 @@ def _apply_local_refinement_prerequisites(
                 previous_staged_result,
                 staged_result,
             ):
-                return staged_result, observation.for_structure(staged_result.structure)
+                return (
+                    staged_result,
+                    observation.for_structure(staged_result.structure),
+                    frozenset(),
+                )
             if staged_result.structure is not previous_staged_result.structure:
                 continue
 
@@ -491,7 +442,11 @@ def _apply_local_refinement_prerequisites(
 
         break
 
-    return staged_result, observation.for_structure(staged_result.structure)
+    return (
+        staged_result,
+        observation.for_structure(staged_result.structure),
+        frozenset(),
+    )
 
 
 def _local_refinement_prerequisite_targets(

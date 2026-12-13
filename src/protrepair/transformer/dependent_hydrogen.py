@@ -1,4 +1,4 @@
-"""Dependent-hydrogen revalidation after accepted local refinement."""
+"""Coordinate-only H proposals for local refinement candidates."""
 
 from dataclasses import replace
 from typing import TypeVar
@@ -22,13 +22,11 @@ from protrepair.structure.slots import AtomIndex
 from protrepair.transformer.artifacts import (
     MovedAtomDelta,
     RegionTransformationResult,
-    StructureDelta,
 )
 from protrepair.transformer.refinement.acceptance import (
     RefinementAcceptanceMetrics,
-    refinement_acceptance_metrics,
-    refinement_metrics_rejected,
 )
+from protrepair.transformer.refinement.candidate_selection import needs_hydrogen_update
 from protrepair.transformer.refinement.observations import RefinementObservationQuery
 
 ResultT = TypeVar("ResultT", bound=RegionTransformationResult)
@@ -49,20 +47,20 @@ def revalidate_dependent_hydrogens_after_refinement(
     Parameters
     ----------
     result : ResultT
-        Materialized result of the accepted refinement.
+        Trial including preconditioning moves.
     query : RefinementObservationQuery
         Checks used for the selected proposal.
     current_metrics : RefinementAcceptanceMetrics
-        Already measured metrics of the accepted pose.
+        Already measured metrics of the proposed pose.
     retained_non_polymer_chemistry_evidence : tuple of SelectedRetainedChemistry
         Retained chemistry for hydrogen preparation.
 
     Returns
     -------
     ResultT
-        The refreshed result if eligible and accepted, otherwise the input.
+        A trial for full reassessment, or the unchanged input.
     """
-    if not _has_hydrogen_only_parser_visibility_failure(current_metrics):
+    if not needs_hydrogen_update(current_metrics):
         return result
 
     component_library = query.component_library
@@ -113,30 +111,11 @@ def revalidate_dependent_hydrogens_after_refinement(
     if not moved_hydrogen_atom_indices:
         return result
 
-    candidate_metrics = refinement_acceptance_metrics(
-        query.observe(candidate_structure)
-    )
-    if refinement_metrics_rejected(current_metrics, candidate_metrics):
-        return result
-
     return _with_refreshed_hydrogen_coordinates(
         result,
         candidate_structure=candidate_structure,
         moved_hydrogen_atom_indices=moved_hydrogen_atom_indices,
         appended_issues=hydrogen_result.issues,
-    )
-
-
-def _has_hydrogen_only_parser_visibility_failure(
-    metrics: RefinementAcceptanceMetrics,
-) -> bool:
-    """Return whether parser visibility currently fails only through H contacts."""
-
-    parser_compatibility = metrics.parser_compatibility
-    return (
-        parser_compatibility.rdkit_sanitize_readable is False
-        and parser_compatibility.extra_proximity_bond_count > 0
-        and parser_compatibility.extra_heavy_proximity_bond_count == 0
     )
 
 
@@ -235,11 +214,11 @@ def _is_coordinate_only_hydrogen_rematerialization(
     for atom_index in (
         AtomIndex(index) for index in range(current_structure.geometry.atom_count())
     ):
-        current_position = current_structure.geometry.atom_geometry(atom_index).position
-        candidate_position = candidate_structure.geometry.atom_geometry(
-            atom_index
-        ).position
-        if current_position == candidate_position:
+        current = current_structure.geometry.atom_geometry(atom_index)
+        candidate = candidate_structure.geometry.atom_geometry(atom_index)
+        if candidate.with_position(current.position) != current:
+            return False
+        if current.position == candidate.position:
             continue
 
         atom_site = current_structure.constitution.atom_site_at(atom_index)
@@ -285,28 +264,12 @@ def _with_refreshed_hydrogen_coordinates(
     return replace(
         result,
         refined_structure=candidate_structure,
-        delta=StructureDelta(
-            before_constitution=result.delta.before_constitution,
-            after_constitution=candidate_structure.constitution,
+        delta=replace(
+            result.delta,
             moved_atoms=(
                 *result.delta.moved_atoms,
-                *(
-                    MovedAtomDelta(
-                        before_atom_index=atom_index,
-                        after_atom_index=atom_index,
-                    )
-                    for atom_index in moved_hydrogen_atom_indices
-                ),
+                *(MovedAtomDelta(i, i) for i in moved_hydrogen_atom_indices),
             ),
-            created_atom_indices=result.delta.created_atom_indices,
-            deleted_atom_indices=result.delta.deleted_atom_indices,
-            created_residue_indices=result.delta.created_residue_indices,
-            deleted_residue_indices=result.delta.deleted_residue_indices,
-            residue_identity_rewrites=result.delta.residue_identity_rewrites,
-            residue_topology_rewrites=result.delta.residue_topology_rewrites,
-            atom_element_rewrites=result.delta.atom_element_rewrites,
-            atom_formal_charge_rewrites=result.delta.atom_formal_charge_rewrites,
-            bond_topology_rewrites=result.delta.bond_topology_rewrites,
         ),
         issues=(*result.issues, *appended_issues),
     )

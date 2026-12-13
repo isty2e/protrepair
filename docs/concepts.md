@@ -152,8 +152,10 @@ custom branch preference without the requested-goals axis omits that tie-break.
 
 Local refinement measures contacts involving the selected residues, including
 contacts with retained ligands and cofactors. Heavy atoms and H/D/T participate;
-H-H pairs keep their usual exclusion. This default does not depend on the force
-field. Low-level callers supplying a contact basis keep its explicit policy.
+the default local comparison includes H-H pairs. Low-level callers can
+exclude H-H pairs from ranking. In that case relieving only an H-H clash
+cannot outweigh an extra geometry outlier. Admission still rejects new
+or deeper H-H clashes, regardless of the force field.
 
 The no-CONECT parser probe runs full RDKit sanitation. A successful parse can
 still attach H to a different heavy atom, so the probe separately checks
@@ -166,11 +168,12 @@ Local candidate comparison puts confirmed parser failure first, then observed
 noncanonical parser bonds, steric clashes and overlap, and soft contact proxies.
 Unknown parser status is not evidence of success or failure. Equal quality is
 not regression, and a local improvement need not fix a remote parser failure.
-An increase in the number of stereo violations or severe restraint-backed
-bond length outliers vetoes the candidate even if it ranks better. On
-rejection, the diagnostic also identifies an example of a severe bond
-with no matching severe finding in the parent or a larger deviation from
-the same target, if present.
+The [admission checks](design/validation-consumers.md#which-refinement-moves-can-compete)
+compare individual defects across the structure. A candidate cannot
+trade one clashing pair for another. If a clash clears or becomes less
+severe, a new or worsened restraint-backed bond length outlier can remain
+when its absolute deviation is below 0.20 A. The final geometry report
+still shows the outlier. A parser improvement alone cannot justify it.
 
 If an RDKit endpoint passes the native geometry checks below but fails local
 comparison, ProtRepair tries shorter moves in the same direction. It tests
@@ -181,11 +184,12 @@ without another minimization. The first eligible move replaces the rejected
 endpoint in candidate selection. If none qualifies, the rejection stands.
 
 A shorter move must lower the energy relative to its own start and pass
-the native checks and the usual comparison with its fallback. It must not
-fail the parser check, increase the local geometry outlier count, or create
-or deepen a clash involving the selected residues. This last check includes
-H-H pairs and retained ligands. An unavailable or nonfinite energy cannot
+the native checks and the same comparison with its fallback as a full
+step. An unavailable or nonfinite energy cannot
 qualify a move. Energies from different models never rank candidates.
+An H-only parser failure can prompt a separate trial with rebuilt H
+positions. That trial must pass the checks again. It cannot inherit
+the shorter step's energy or displace an acceptable pose if it fails.
 
 When preparation moves atoms but no assessed prepared or seeded endpoint strictly
 improves the parent under the common quality order, local refinement retries

@@ -67,6 +67,7 @@ from protrepair.transformer.local import (
 )
 from protrepair.transformer.refinement.acceptance import (
     assess_refinement_result,
+    product_regression,
     refinement_acceptance_metrics,
 )
 from protrepair.transformer.refinement.local_pipeline.assessment import (
@@ -86,6 +87,7 @@ from protrepair.transformer.refinement.local_pipeline.request import (
     LocalRefinementRequest,
 )
 from protrepair.transformer.refinement.observations import (
+    ProductEvidence,
     RefinementObservationQuery,
     refinement_focus_residue_ids,
 )
@@ -442,6 +444,33 @@ def test_no_template_contacts_are_not_reported_as_zero() -> None:
     )
     metrics = refinement_acceptance_metrics(query.observe(source))
     assert metrics.focus_clash_count == 1
+
+
+def test_product_check_catches_an_h_pair_outside_the_ranking_focus() -> None:
+    source, library = _fragments(centers=(0.0, 10.0, 20.0))
+    first, focus, last = (r.residue_id for r in source.constitution.residue_slots)
+    query = _request(source, library).observation_query(ResidueSetScope((focus,)))
+    left, right = AtomRef(first, "H1"), AtomRef(last, "H3")
+    point = source.geometry.position(source.constitution.atom_index(right))
+    trial = apply_position_updates(
+        source,
+        moved_positions={
+            source.constitution.atom_index(left): point.with_offset(-1.36, 0, 0)
+        },
+    )
+    before, after = ProductEvidence.for_coordinate_trial(source, trial, query=query)
+    assert not before.overlaps
+    assert set(after.overlaps) == {(left, right)}
+    assert (
+        after.overlaps
+        == ProductEvidence.observe(trial, library, query.restraint_library).overlaps
+    )
+    assert product_regression(before, after)
+    assert product_regression(after, before) is None
+    assert refinement_acceptance_metrics(query.observe(trial)).focus_clash_count == 0
+    local = replace(query, focus_residue_ids=frozenset({first}))
+    assert refinement_acceptance_metrics(local.observe(trial)).focus_clash_count == 1
+    assert refinement_acceptance_metrics(local.observe(source)).focus_clash_count == 0
 
 
 def test_retained_contacts_outside_selected_focus_do_not_add_local_burden() -> None:

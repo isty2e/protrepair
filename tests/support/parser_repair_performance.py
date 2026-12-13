@@ -416,10 +416,7 @@ def run_first_parser_cluster_repair_probe(
     )
     result = _timed(
         "materialization",
-        lambda: materialize_selected_refinement_candidate(
-            selected_candidate,
-            request=request,
-        ),
+        lambda: materialize_selected_refinement_candidate(selected_candidate),
         timings,
     )
     after_parser_probe = _timed(

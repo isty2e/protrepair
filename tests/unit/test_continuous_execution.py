@@ -236,7 +236,7 @@ def test_preparation_keeps_original_continuous_start_only_when_it_moves(
         ("rescue", "parent"),
         ("prepared-improves", "prepared"),
         ("all-rejected", "discrete_preconditioning"),
-        ("parent-equal", "discrete_preconditioning"),
+        ("parent-equal", "parent"),
         ("prepared-fails", "parent"),
         ("parent-fails", "discrete_preconditioning"),
         ("prepared-equal", "parent"),
@@ -369,6 +369,12 @@ def test_original_start_uses_common_selection_and_its_own_delta(
     suppressed = case in {"prepared-improves", "discrete-improves"}
     assert visited == (["prepared"] if suppressed else ["prepared", "parent"])
     assert len(projections) == 2 + len(records)  # Parent, discrete, native returns.
+    failed = [
+        i
+        for i in result.issues
+        if i.kind is ValidationIssueKind.REFINEMENT_ATTEMPT_FAILED
+    ]
+    assert len(failed) == int(case in {"parent-fails", "prepared-fails"})
     assert result.backend_name == selected_backend
     assert result.relaxation_executions == tuple(records)
     assert len(records) == (
@@ -377,7 +383,7 @@ def test_original_start_uses_common_selection_and_its_own_delta(
     assert profile.execution_candidate_count == 3
     assert profile.continuous_backend_candidate_count == 2
     expected_indices = (native_index,)
-    if case in {"all-rejected", "parent-equal", "parent-fails"}:
+    if case in {"all-rejected", "parent-fails"}:
         expected_indices = ()
         assert result.issues[-1].message == "rejected discrete_preconditioning"
     elif case == "discrete-improves":
@@ -565,9 +571,12 @@ def test_local_selection_retains_unselected_and_rejected_native_returns(
     assert profile.continuous_backend_candidate_count == len(candidates)
 
 
-@pytest.mark.parametrize("has_clear_alternative", (True, False))
+@pytest.mark.parametrize(
+    ("has_clear_alternative", "start_blocked"),
+    [(True, False), (False, True), (False, False)],
+)
 def test_water_admission_runs_after_dependent_h_materialization(
-    monkeypatch, has_clear_alternative
+    monkeypatch, has_clear_alternative, start_blocked
 ):
     original_rows = Path("tests/fixtures/pdb/1aho.pdb").read_text().splitlines()
     ala = [
@@ -607,6 +616,18 @@ def test_water_admission_runs_after_dependent_h_materialization(
     batch = RefinementExecutionBatch((first, second))
     monkeypatch.setattr(runtime, "build_refinement_execution_batch", lambda req: batch)
 
+    def move_h(result, x):
+        index = source.constitution.atom_index(AtomRef(rid, "HB1"))
+        geom = source.residue_geometry(ri)
+        moved = geom.with_atom_geometry(
+            "HB1", geom.atom_geometry("HB1").with_position(Vec3(x, 0, 0))
+        )
+        return replace(
+            result,
+            refined_structure=source.with_updated_residue_geometries(((rid, moved),)),
+            delta=replace(result.delta, moved_atoms=(MovedAtomDelta(index, index),)),
+        )
+
     def execute(self, *, request):
         result = RegionTransformationResult(
             source,
@@ -614,13 +635,18 @@ def test_water_admission_runs_after_dependent_h_materialization(
             (),
             "first" if self is first else "second",
         )
+        if start_blocked:
+            result = move_h(result, 89.8)
         return SpeculativeExecution(self, result)
 
     def assess(selected_scope, result, *, before_metrics, after_metrics):
+        # A no-op cannot improve the parent's rank. Of the two H proposals,
+        # the one overlapping the water ranks first without the water check.
+        score = _metrics(1 if result.backend_name == "first" else 2)
         return AssessedRefinementResult(
             result,
             before_metrics,
-            _metrics(1 if result.backend_name == "first" else 2),
+            score if result.delta.moved_atoms else before_metrics,
             RefinementAcceptanceVerdict.ACCEPTED,
         )
 
@@ -629,14 +655,7 @@ def test_water_admission_runs_after_dependent_h_materialization(
     def dependent(result, **kwargs):
         seen.append(result.backend_name)
         x = 0.25 if has_clear_alternative and result.backend_name == "second" else 90.0
-        geom = source.residue_geometry(ri)
-        moved = geom.with_atom_geometry(
-            "HB1", geom.atom_geometry("HB1").with_position(Vec3(x, 0, 0))
-        )
-        return replace(
-            result,
-            refined_structure=source.with_updated_residue_geometries(((rid, moved),)),
-        )
+        return move_h(result, x)
 
     monkeypatch.setattr(RefinementExecutionCandidate, "execute", execute)
     monkeypatch.setattr(assessment, "assess_refinement_result", assess)
@@ -656,9 +675,12 @@ def test_water_admission_runs_after_dependent_h_materialization(
     else:
         assert result.refined_structure is source
         assert not result.delta.moved_atoms
-        assert any(
-            i.kind is ValidationIssueKind.RETAINED_WATER_REPAIR_REFUSED
-            for i in result.issues
+        assert (
+            any(
+                i.kind is ValidationIssueKind.RETAINED_WATER_REPAIR_REFUSED
+                for i in result.issues
+            )
+            is start_blocked
         )
 
 

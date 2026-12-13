@@ -251,7 +251,7 @@ class _Calculation:
         self,
         positions: dict[AtomIndex, Vec3],
         backend_version: str,
-    ) -> RegionTransformationResult:
+    ) -> RegionTransformationResult | ValidationIssue:
         start = self.problem.region.snapshot.structure
         pose = apply_position_updates(start, moved_positions=positions)
         distortions = tuple(
@@ -267,24 +267,14 @@ class _Calculation:
                 refined_structure=pose,
             )
             if changes:
-                return _rejected_chirality_change_result(
-                    self.problem,
-                    chirality_changes=changes,
-                    backend_version=backend_version,
-                )
+                return _chirality_refusal(self.problem, changes)
             distortions = catastrophic_bond_distortions(
                 self.problem,
                 refined_structure=pose,
                 restraint_library=self.restraint_library,
             )
         if distortions:
-            return rejected_original_structure_result(
-                self.problem,
-                catastrophic_distortions=tuple(
-                    sorted(distortions, key=lambda d: -d.deviation_angstrom())
-                ),
-                backend_version=backend_version,
-            )
+            return _distortion_refusal(self.problem, distortions)
         return RegionTransformationResult(
             refined_structure=pose,
             delta=StructureDelta(
@@ -341,18 +331,29 @@ class RdkitContinuousRelaxationBackend:
             for atom_index in problem.region.movable_atom_indices
         }
         result = calculation.checked_pose(moved_positions, execution.backend_version)
+        if isinstance(result, ValidationIssue):
+            start = problem.region.snapshot.structure
+            return ContinuousRelaxationResult(
+                refined_structure=start,
+                delta=StructureDelta(start.constitution, start.constitution),
+                issues=(result,),
+                backend_name="rdkit",
+                backend_version=execution.backend_version,
+                execution=execution,
+                native_refusal=result,
+            )
         return ContinuousRelaxationResult.from_transformation(
             result, execution=execution
         )
 
-    def downhill_steps(
+    def score_steps(
         self,
         problem: ContinuousRelaxationProblem,
         endpoint: ContinuousRelaxationResult,
         *,
         fractions: tuple[float, ...],
         restraint_library: RestraintLibrary,
-    ) -> Iterator[tuple[float, float, RegionTransformationResult]]:
+    ) -> Iterator[tuple[float, float, RegionTransformationResult] | RefinementError]:
         """Score shorter displacements on the original calculation model.
 
         Parameters
@@ -368,9 +369,9 @@ class RdkitContinuousRelaxationBackend:
 
         Yields
         ------
-        tuple of float, float, RegionTransformationResult
-            Fraction, energy change in kcal/mol and guard-checked calculation
-            pose. No additional minimization takes place.
+        tuple or RefinementError
+            Fraction, energy change in kcal/mol and a guard-checked calculation
+            pose, or a scoring failure. No additional minimization takes place.
         """
         start = problem.region.snapshot.structure
         # Rebuild only for a rejected endpoint. Do not keep mutable native
@@ -382,9 +383,11 @@ class RdkitContinuousRelaxationBackend:
             )
             calculation.field.Initialize()
             initial = calculation.field.CalcEnergy(coordinates)
-        except (RefinementError, RuntimeError, ValueError):
+        except (RefinementError, RuntimeError, ValueError) as error:
+            yield RefinementError(f"Could not score the starting pose: {error}")
             return
         if not isfinite(initial):
+            yield RefinementError("Nonfinite starting energy for displacement scoring")
             return
         for fraction in fractions:
             moved = {}
@@ -399,12 +402,16 @@ class RdkitContinuousRelaxationBackend:
                 moved[index] = xyz
             try:
                 change = calculation.field.CalcEnergy(coordinates) - initial
-            except (RuntimeError, ValueError):
+            except (RuntimeError, ValueError) as error:
+                yield RefinementError(f"Could not score fraction {fraction:g}: {error}")
                 continue
-            if not isfinite(change) or change >= 0:
+            if not isfinite(change):
+                yield RefinementError(
+                    f"Nonfinite energy change at fraction {fraction:g}"
+                )
                 continue
             trial = calculation.checked_pose(moved, endpoint.execution.backend_version)
-            if trial.delta.moved_atoms:
+            if not isinstance(trial, ValidationIssue):
                 yield fraction, change, trial
 
 
@@ -567,20 +574,18 @@ def _rdkit_chiral_center_assignments_for_structure(
     }
 
 
-def rejected_original_structure_result(
+def _distortion_refusal(
     problem: ContinuousRelaxationProblem,
-    *,
     catastrophic_distortions: tuple[_CatastrophicBondDistortion, ...],
-    backend_version: str,
-) -> RegionTransformationResult:
-    """Return an explicit no-op result when RDKit tears bonded geometry."""
-
+) -> ValidationIssue:
     original_structure = problem.region.snapshot.structure
-    worst_distortion = catastrophic_distortions[0]
+    worst_distortion = max(
+        catastrophic_distortions, key=lambda d: d.deviation_angstrom()
+    )
     residue_site = original_structure.constitution.residue_site_at(
         worst_distortion.residue_index
     )
-    issue = ValidationIssue.for_residue(
+    return ValidationIssue.for_residue(
         kind=ValidationIssueKind.REFINEMENT_REJECTED,
         severity=IssueSeverity.WARNING,
         residue_id=residue_site.residue_id,
@@ -596,26 +601,12 @@ def rejected_original_structure_result(
             f"({len(catastrophic_distortions)} severe bond distortion(s))"
         ),
     )
-    return RegionTransformationResult(
-        refined_structure=original_structure,
-        delta=StructureDelta(
-            before_constitution=original_structure.constitution,
-            after_constitution=original_structure.constitution,
-        ),
-        issues=(issue,),
-        backend_name="rdkit",
-        backend_version=backend_version,
-    )
 
 
-def _rejected_chirality_change_result(
+def _chirality_refusal(
     problem: ContinuousRelaxationProblem,
-    *,
     chirality_changes: tuple[_ChiralityChange, ...],
-    backend_version: str,
-) -> RegionTransformationResult:
-    """Return an explicit no-op result when RDKit changes assigned chirality."""
-
+) -> ValidationIssue:
     original_structure = problem.region.snapshot.structure
     worst_change = chirality_changes[0]
     constitution = original_structure.constitution
@@ -624,7 +615,7 @@ def _rejected_chirality_change_result(
     )
     atom_site = constitution.atom_site_at(worst_change.atom_index)
     after_code = worst_change.after_code or "unassigned"
-    issue = ValidationIssue.for_residue(
+    return ValidationIssue.for_residue(
         kind=ValidationIssueKind.REFINEMENT_REJECTED,
         severity=IssueSeverity.WARNING,
         residue_id=residue_site.residue_id,
@@ -636,16 +627,6 @@ def _rejected_chirality_change_result(
             f"{worst_change.before_code}->{after_code} "
             f"({len(chirality_changes)} changed chiral center(s))"
         ),
-    )
-    return RegionTransformationResult(
-        refined_structure=original_structure,
-        delta=StructureDelta(
-            before_constitution=original_structure.constitution,
-            after_constitution=original_structure.constitution,
-        ),
-        issues=(issue,),
-        backend_name="rdkit",
-        backend_version=backend_version,
     )
 
 

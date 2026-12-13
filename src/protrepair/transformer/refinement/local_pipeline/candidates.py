@@ -27,6 +27,9 @@ from protrepair.transformer.refinement.acceptance import (
     AssessedRefinementResult,
     RefinementAcceptanceMetrics,
 )
+from protrepair.transformer.refinement.candidate_selection import (
+    admit_shorter_step,
+)
 from protrepair.transformer.refinement.local_pipeline.lineage import (
     CandidateConstructionStageKind,
     RefinementCandidateLineage,
@@ -304,24 +307,32 @@ class ExecutedRelaxation(
 
     def shorter_steps(
         self,
-    ) -> Iterator[tuple[ShortenedStep, RegionTransformationResult]]:
-        """Yield downhill trials on the source carrier, longest first."""
+        fractions: tuple[float, ...],
+    ) -> Iterator[tuple[ShortenedStep, RegionTransformationResult] | RefinementError]:
+        """Yield downhill proposals in policy order and report scoring errors."""
         backend = self.transformer.backend
         endpoint = self.outcome
         if (
-            not isinstance(backend, RdkitContinuousRelaxationBackend)
+            not fractions
+            or not isinstance(backend, RdkitContinuousRelaxationBackend)
             or not isinstance(endpoint, ContinuousRelaxationResult)
             or not endpoint.delta.moved_atoms
         ):
             return
 
         calculation = prepare_calculation(self.problem)
-        for fraction, change, trial in backend.downhill_steps(
+        for sample in backend.score_steps(
             calculation.problem,
             endpoint,
-            fractions=(0.5, 0.25, 0.125),
+            fractions=fractions,
             restraint_library=self.transformer.restraint_library,
         ):
+            if isinstance(sample, RefinementError):
+                yield sample
+                continue
+            fraction, change, trial = sample
+            if not admit_shorter_step(change):
+                continue
             projected = calculation.project_result(trial)
             if projected.delta.moved_atoms:
                 yield ShortenedStep(endpoint.execution, fraction, change), projected

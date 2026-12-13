@@ -22,6 +22,9 @@ from protrepair.io.pdb_projection import (
 )
 from protrepair.scope import Scope
 from protrepair.state.chemistry_observation import StructureChemistryObservation
+from protrepair.transformer.completion.shared.peptide_attachment import (
+    PreparedHydrogenFrame,
+)
 from protrepair.transformer.context import ProteinTransformationContext
 from protrepair.transformer.continuous.backend import ContinuousRelaxationBackend
 from protrepair.transformer.continuous.readiness import (
@@ -30,7 +33,7 @@ from protrepair.transformer.continuous.readiness import (
 )
 from protrepair.transformer.continuous.settings import ContinuousRelaxationSettings
 from protrepair.transformer.refinement.observations import (
-    DEFAULT_REFINEMENT_CLASH_POLICY,
+    ALL_ATOM_CONTACTS,
     RefinementObservationQuery,
     refinement_focus_residue_ids,
 )
@@ -60,6 +63,8 @@ class LocalRefinementRequest:
         Whether retained-component inference is permitted.
     retained_non_polymer_chemistry_evidence : tuple
         Explicit retained-component evidence.
+    hydrogen_frames : tuple of PreparedHydrogenFrame
+        Retained isotope constraints for this preparation.
     pdb_block_projector : RDKitNoConectPDBBlockProjector or None
         Source-bound coordinate projection for parser assessment.
 
@@ -81,6 +86,7 @@ class LocalRefinementRequest:
         SelectedRetainedChemistry,
         ...,
     ] = ()
+    hydrogen_frames: tuple[PreparedHydrogenFrame, ...] = ()
     pdb_block_projector: RDKitNoConectPDBBlockProjector | None = None
 
     def __post_init__(self) -> None:
@@ -131,6 +137,7 @@ class LocalRefinementRequest:
             ...,
         ] = (),
         chemistry_observation: StructureChemistryObservation | None = None,
+        hydrogen_frames: tuple[PreparedHydrogenFrame, ...] = (),
     ) -> "LocalRefinementRequest":
         """Normalize boundary inputs into one canonical refinement request.
 
@@ -150,6 +157,8 @@ class LocalRefinementRequest:
             Explicit retained-component evidence.
         chemistry_observation : StructureChemistryObservation or None
             Shared observations requiring these exact derivation inputs.
+        hydrogen_frames : tuple of PreparedHydrogenFrame
+            Retained H checks bound to the input preparation.
 
         Returns
         -------
@@ -201,6 +210,7 @@ class LocalRefinementRequest:
 
         return cls(
             context=context,
+            hydrogen_frames=hydrogen_frames,
             spec=spec,
             component_library=active_component_library,
             restraint_library=active_restraint_library,
@@ -210,7 +220,7 @@ class LocalRefinementRequest:
             clash_basis=prepare_clash_detection_basis(
                 context.source_snapshot.structure,
                 component_library=active_component_library,
-                policy=DEFAULT_REFINEMENT_CLASH_POLICY,
+                policy=ALL_ATOM_CONTACTS,
                 polar_chemistry=observation.polar_contact_chemistry,
             ),
             pdb_block_projector=prepare_rdkit_no_conect_pdb_block_projector(

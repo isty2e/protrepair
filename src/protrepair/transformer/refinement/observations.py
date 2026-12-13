@@ -6,13 +6,23 @@ from protrepair.chemistry.component.library import ComponentLibrary
 from protrepair.chemistry.restraint.library import RestraintLibrary
 from protrepair.diagnostics.clashes import (
     ClashDetectionBasis,
+    ClashDetectionContext,
     ClashPolicy,
+    ClashPoseSeries,
     prepare_clash_detection_basis,
+    prepare_clash_detection_context,
 )
-from protrepair.diagnostics.geometry import HeavyGeometryReport, detect_heavy_geometry
+from protrepair.diagnostics.geometry import (
+    HeavyGeometryReport,
+    ResidueReferenceCoverage,
+    assess_heavy_geometry,
+    detect_heavy_geometry,
+)
 from protrepair.diagnostics.junction_geometry import (
+    AtomPair,
     FocusedContacts,
     assess_focused_contacts,
+    contact_overlaps_by_pair,
 )
 from protrepair.diagnostics.near_covalent import NearCovalentContactPolicy
 from protrepair.diagnostics.parser_readability import (
@@ -21,6 +31,8 @@ from protrepair.diagnostics.parser_readability import (
 )
 from protrepair.diagnostics.stereochemistry import (
     StereochemistryReport,
+    TetrahedralCenterReport,
+    assess_standard_alpha_carbon_chirality,
     detect_sidechain_stereochemistry,
 )
 from protrepair.io.pdb_projection import RDKitNoConectPDBBlockProjector
@@ -32,10 +44,203 @@ from protrepair.scope import (
 )
 from protrepair.state.bonded_geometry import FocusedBondedGeometry
 from protrepair.structure.aggregate import ProteinStructure
-from protrepair.structure.labels import ResidueId
+from protrepair.structure.labels import AtomRef, ResidueId
 
 # Contact coverage is independent of the executing force-field model.
-DEFAULT_REFINEMENT_CLASH_POLICY = ClashPolicy(include_ligands=True)
+ALL_ATOM_CONTACTS = ClashPolicy(include_hydrogen_hydrogen=True, include_ligands=True)
+
+
+@dataclass(frozen=True, slots=True)
+class ProductEvidence:
+    """Whole-product evidence independent of the proposal's ranking scope.
+
+    Parameters
+    ----------
+    geometry, coverage : HeavyGeometryReport, tuple of ResidueReferenceCoverage
+        Heavy outliers and the references actually measured.
+    violations, assessed : frozenset of AtomRef
+        Violating and all assessed tetrahedral centers, including alpha carbons.
+    overlaps : dict
+        Clash depths by atom pair, including H-H contacts.
+    unavailable : frozenset of AtomRef
+        Sites excluded because coordinates were unavailable.
+    """
+
+    geometry: HeavyGeometryReport
+    coverage: tuple[ResidueReferenceCoverage, ...]
+    violations: frozenset[AtomRef]
+    assessed: frozenset[AtomRef]
+    overlaps: dict[AtomPair, float]
+    unavailable: frozenset[AtomRef]
+
+    @classmethod
+    def observe(
+        cls,
+        structure: ProteinStructure,
+        library: ComponentLibrary,
+        references: RestraintLibrary,
+        *,
+        placeholders: frozenset[AtomRef] = frozenset(),
+    ) -> "ProductEvidence":
+        """Measure a product without crediting contacts with placeholder coordinates.
+
+        Parameters
+        ----------
+        structure : ProteinStructure
+            Parent or fully assembled trial.
+        library, references : ComponentLibrary, RestraintLibrary
+            Definitions shared by both poses.
+        placeholders : frozenset of AtomRef
+            Unplaced input H/D/T before branch preparation.
+
+        Returns
+        -------
+        ProductEvidence
+            Term and contact observations in occurrence space.
+        """
+        context = prepare_clash_detection_context(
+            structure, component_library=library, policy=ALL_ATOM_CONTACTS
+        )
+        return cls._measure(structure, library, references, context, None, placeholders)
+
+    @classmethod
+    def for_coordinate_trial(
+        cls,
+        parent: ProteinStructure,
+        trial: ProteinStructure,
+        *,
+        query: "RefinementObservationQuery",
+    ) -> tuple["ProductEvidence", "ProductEvidence"]:
+        """Compare all pairs whose coordinates or exemption evidence can differ.
+
+        Parameters
+        ----------
+        parent, trial : ProteinStructure
+            Two poses of the same graph.
+        query : RefinementObservationQuery
+            Chemistry and references shared by both poses.
+
+        Returns
+        -------
+        tuple of ProductEvidence
+            Parent and trial observations on the same comparison domain.
+        """
+        library = query.component_library
+        basis = query.clash_basis
+        if basis is None or basis.policy != ALL_ATOM_CONTACTS:
+            basis = prepare_clash_detection_basis(
+                parent, component_library=library, policy=ALL_ATOM_CONTACTS
+            )
+        series = ClashPoseSeries(basis)
+
+        def bind(pose: ProteinStructure) -> ClashDetectionContext:
+            return series.bind_context(
+                pose,
+                component_library=library,
+                candidate_cell_size_angstrom=series.candidate_cell_size_angstrom,
+            )
+
+        left, right = bind(parent), bind(trial)
+        # On an unchanged inventory the basis fixes site order. The series
+        # shares a site only if its entire residue binding (including donors)
+        # is unchanged. Either end of a pair can invalidate its exemption.
+        affected = None
+        if left.unavailable == right.unavailable:
+            affected = frozenset(
+                a.residue_id
+                for a, b in zip(left.atom_sites, right.atom_sites, strict=True)
+                if a is not b
+            )
+        references = query.restraint_library
+        return (
+            cls._measure(parent, library, references, left, affected),
+            cls._measure(trial, library, references, right, affected),
+        )
+
+    @classmethod
+    def _measure(
+        cls,
+        structure: ProteinStructure,
+        library: ComponentLibrary,
+        references: RestraintLibrary,
+        context: ClashDetectionContext,
+        affected: frozenset[ResidueId] | None,
+        placeholders: frozenset[AtomRef] = frozenset(),
+    ) -> "ProductEvidence":
+        geometry, coverage = assess_heavy_geometry(
+            structure, component_library=library, restraint_library=references
+        )
+        stereo = (
+            assess_standard_alpha_carbon_chirality(structure),
+            detect_sidechain_stereochemistry(structure, component_library=library),
+        )
+        violations, assessed = _stereo_centers(stereo)
+        overlaps = contact_overlaps_by_pair(
+            context.detect_clashes(focus_residue_ids=affected).clashes
+        )
+        if placeholders:
+            overlaps = {k: v for k, v in overlaps.items() if placeholders.isdisjoint(k)}
+        return cls(
+            geometry, coverage, violations, assessed, overlaps, context.unavailable
+        )
+
+    @classmethod
+    def for_verified_motion(
+        cls,
+        pose: ProteinStructure,
+        scope: frozenset[ResidueId],
+        observations: "RefinementObservations",
+    ) -> "ProductEvidence":
+        """Reuse a bonded repair's checks after verifying motion and reference coverage.
+
+        Parameters
+        ----------
+        pose : ProteinStructure
+            Structure checked by the bonded repair action.
+        scope : frozenset of ResidueId
+            All residues that can differ between the two poses.
+        observations : RefinementObservations
+            Geometry and all-atom contact search for this pose and scope.
+
+        Returns
+        -------
+        ProductEvidence
+            Affected terms only. The action already compares assessed references.
+
+        Raises
+        ------
+        ValueError
+            Search policy omitted required atom pairs.
+        """
+        contacts = observations.contacts.steric
+        if contacts.policy != ALL_ATOM_CONTACTS:
+            raise ValueError("bonded repair requires all-atom contact evidence")
+        violations, assessed = _stereo_centers(
+            (
+                assess_standard_alpha_carbon_chirality(pose, residue_ids=scope),
+                observations.stereochemistry,
+            )
+        )
+        return cls(
+            observations.geometry,
+            (),
+            violations,
+            assessed,
+            contacts.overlaps_by_pair(),
+            contacts.unavailable,
+        )
+
+
+def _stereo_centers(
+    stereo: tuple[TetrahedralCenterReport, ...],
+) -> tuple[frozenset[AtomRef], frozenset[AtomRef]]:
+    violations = frozenset(
+        AtomRef(v.residue_id, v.center_atom_name)
+        for report in stereo
+        for v in report.violations
+    )
+    assessed = violations.union(*(report.consistent_centers for report in stereo))
+    return violations, assessed
 
 
 def refinement_focus_residue_ids(selected_scope: Scope) -> tuple[ResidueId, ...]:
@@ -145,7 +350,7 @@ class RefinementObservationQuery:
             basis = prepare_clash_detection_basis(
                 structure,
                 component_library=self.component_library,
-                policy=DEFAULT_REFINEMENT_CLASH_POLICY,
+                policy=ALL_ATOM_CONTACTS,
             )
         contacts = assess_focused_contacts(
             structure,

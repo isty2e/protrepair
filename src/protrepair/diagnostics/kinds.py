@@ -45,6 +45,7 @@ class ValidationIssueKind(str, Enum):
     GEOMETRY_PLACEMENT_SKIPPED = "geometry_placement_skipped"
     INVALID_STEREOCHEMISTRY = "invalid_stereochemistry"
     REFINEMENT_REJECTED = "refinement_rejected"
+    REFINEMENT_ATTEMPT_FAILED = "refinement_attempt_failed"
     WORKFLOW_SEARCH_EXHAUSTED = "workflow_search_exhausted"
     COMPUTATIONAL_PEPTIDE_CAP = "computational_peptide_cap"
     SOURCE_COORDINATION_PARTNER_OMITTED = "source_coordination_partner_omitted"

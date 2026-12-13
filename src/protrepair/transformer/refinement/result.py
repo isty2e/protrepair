@@ -118,8 +118,8 @@ class ShortenedStep:
     def __post_init__(self) -> None:
         if not 0 < self.fraction < 1:
             raise ValueError("a shortened step must be strictly inside the segment")
-        if not isfinite(self.energy_change) or self.energy_change >= 0:
-            raise ValueError("a shortened step must lower the local energy")
+        if not isfinite(self.energy_change):
+            raise ValueError("a shortened step requires a finite energy change")
 
 
 @dataclass(frozen=True, slots=True)
