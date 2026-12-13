@@ -3,7 +3,6 @@
 from protrepair.chemistry import ComponentLibrary, build_default_component_library
 from protrepair.chemistry.microstate.bound_protonation import (
     active_site_protonations,
-    site_protonation_run,
 )
 from protrepair.chemistry.microstate.context import (
     PolymerChemistryBindings,
@@ -45,8 +44,6 @@ from protrepair.state import (
 from protrepair.state.chemistry_observation import StructureChemistryObservation
 from protrepair.state.structure_topology import StructureDisulfideHydrogenFacts
 from protrepair.structure.aggregate import ProteinStructure
-from protrepair.structure.backbone_availability import backbone_repair_run
-from protrepair.structure.bound_peptide_ports import peptide_port_run
 from protrepair.structure.snapshot import ProteinStructureSnapshot
 from protrepair.transformer.continuous.execution import ContinuousRelaxationExecution
 from protrepair.transformer.refinement.spec import RepairRefinementSpec
@@ -132,11 +129,7 @@ class _DeferredWorkflowPhaseReport(WorkflowPhaseReport):  # pyrefly: ignore[bad-
         if cached_outcomes is not None:
             return cached_outcomes
 
-        with (
-            site_protonation_run(self._bindings.protonations),
-            peptide_port_run(self._bindings.ports),
-            backbone_repair_run(self._bindings.backbone),
-        ):
+        with self._bindings.activate():
             resolved_outcomes = evaluate_workflow_phase_outcomes(
                 self._structure,
                 planning_context=self._planning_context,
