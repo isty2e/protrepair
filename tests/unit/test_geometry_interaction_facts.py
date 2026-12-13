@@ -26,7 +26,11 @@ from protrepair.chemistry import (
 from protrepair.diagnostics import ClashPolicy, ClashReport, detect_clashes
 from protrepair.diagnostics.clash_pair_generation import PreparedAtomSitePairIndex
 from protrepair.diagnostics.clash_topology_rules import ClashTopologyAtomSite
-from protrepair.diagnostics.clashes import ClashDetectionContext
+from protrepair.diagnostics.clashes import (
+    ClashDetectionContext,
+    ClashPoseSeries,
+    prepare_clash_detection_basis,
+)
 from protrepair.diagnostics.parser_readability import (
     RDKitNoConectSanitizeReadabilityMetrics,
 )
@@ -756,6 +760,33 @@ def test_interaction_cache_tracks_peptide_port_entry_and_exit(
         assert observation.interaction_facts is observed
 
     assert observation.interaction_facts == outside
+
+
+@pytest.mark.parametrize("start_bound", [False, True])
+def test_pose_series_tracks_port_changes_on_stationary_caps(
+    capped_peptide: ProteinStructure, start_bound: bool
+) -> None:
+    library = build_default_component_library()
+    policy = ClashPolicy(include_ligands=True)
+    basis = prepare_clash_detection_basis(
+        capped_peptide, component_library=library, policy=policy
+    )
+    poses = ClashPoseSeries(basis)
+    ports = BoundPeptidePorts.bind(capped_peptide)
+
+    for bound in (start_bound, not start_bound, start_bound):
+        with peptide_port_run(ports if bound else None):
+            fresh = detect_clashes(
+                capped_peptide, component_library=library, policy=policy
+            )
+            assert bool(fresh.clashes) == (not bound)
+
+            current = poses.bind_context(
+                capped_peptide,
+                component_library=library,
+                candidate_cell_size_angstrom=poses.candidate_cell_size_angstrom,
+            )
+            assert current.detect_clashes() == fresh
 
 
 def test_interaction_mode_rechecks_hydrogen_requirements_when_a_link_is_lost(

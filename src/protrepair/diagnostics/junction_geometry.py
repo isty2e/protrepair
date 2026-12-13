@@ -12,6 +12,7 @@ from protrepair.diagnostics.clashes import (
     ClashDetectionBasis,
     ClashDetectionContext,
     ClashPolicy,
+    ClashPoseSeries,
     ClashReport,
     StericClash,
     prepare_clash_detection_context,
@@ -515,7 +516,7 @@ def assess_focused_contacts(
     *,
     focus_residue_ids: frozenset[ResidueId],
     component_library: ComponentLibrary,
-    clash_basis: ClashDetectionBasis,
+    clash_basis: ClashDetectionBasis | ClashPoseSeries,
     proximity: NearCovalentContactPolicy | NearCovalentContactBasis | None = None,
 ) -> FocusedContacts:
     """Measure a candidate in its full pocket, then select the requested evidence.
@@ -528,8 +529,8 @@ def assess_focused_contacts(
         Include pairs with at least one endpoint here.
     component_library : ComponentLibrary
         Chemistry used by the candidate evaluator.
-    clash_basis : ClashDetectionBasis
-        Coordinate-independent chemistry and steric search policy.
+    clash_basis : ClashDetectionBasis or ClashPoseSeries
+        Prepared chemistry and policy, optionally sharing sites within a scan.
     proximity : NearCovalentContactPolicy or NearCovalentContactBasis or None
         A policy requests a streaming search. A prepared basis shares the
         candidate's spatial index between searches. None skips proximity.
