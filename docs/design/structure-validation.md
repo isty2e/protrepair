@@ -363,6 +363,9 @@ the same answer under the applicable baselines, authority, context and
 decision rule. If the workflow tries the edit on the other branch, start
 from that branch's parent and assess its own candidate.
 
+See [workflow observations](workflow-observations.md) for how the planner
+checks orientation and when a new measurement is necessary.
+
 ## First application: a link across a residue boundary
 
 ### Separate relationship, order and reference
