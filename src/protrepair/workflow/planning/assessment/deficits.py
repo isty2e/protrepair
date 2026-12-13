@@ -1,6 +1,6 @@
 """Planner-facing deficit IR derived from facts, goals, and context."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from enum import Enum
 
 from protrepair.relation.blueprint import StructureBlueprintCoverageGap
@@ -28,6 +28,7 @@ from protrepair.workflow.contracts.planning import (
     WorkflowTargetIntent,
 )
 from protrepair.workflow.contracts.request import RequestedGoalSet
+from protrepair.workflow.planning.intrinsic_geometry import PlanningIntrinsicGeometry
 
 
 class WorkflowDeficitDisposition(str, Enum):
@@ -380,6 +381,62 @@ class WorkflowStateDeficit:
         )
 
 
+@dataclass(frozen=True, slots=True, eq=False)
+class WorkflowDeficitObservation:
+    """Keep a plan's pending geometry search out of immutable deficit values.
+
+    Comparing complete plans requests their deficits, just as a direct read
+    does. Neither the search inputs nor the cache state identify the value.
+    """
+
+    non_geometry: WorkflowStateDeficit
+    geometry: PlanningIntrinsicGeometry | None
+    requested_goals: RequestedGoalSet
+    planning_context: WorkflowPlanningContext
+    _resolved: WorkflowStateDeficit | None = field(init=False, default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        if self.non_geometry.intrinsic_geometry is not None:
+            raise ValueError("plan geometry must come from the geometry observation")
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, WorkflowDeficitObservation):
+            return NotImplemented
+        return self is other or self.resolved == other.resolved
+
+    def __hash__(self) -> int:
+        return hash(self.resolved)
+
+    @property
+    def intrinsic_geometry_disposition(self) -> WorkflowDeficitDisposition | None:
+        """A measured burden already settles priority, regardless of rotations."""
+        if self.geometry is None:
+            return None
+        if (
+            self.geometry.protein_self_clash_count
+            or self.geometry.stereochemistry_candidate_ids
+        ):
+            return _geometry_disposition(self.requested_goals, self.planning_context)
+        deficit = self.resolved.intrinsic_geometry
+        return None if deficit is None else deficit.disposition
+
+    @property
+    def resolved(self) -> WorkflowStateDeficit:
+        """Materialize a full value only for callers requesting all families."""
+        if self.geometry is None:
+            return self.non_geometry
+        resolved = self._resolved
+        if resolved is None:
+            intrinsic = _intrinsic_geometry_deficit(
+                intrinsic_geometry_facts=self.geometry.facts,
+                requested_goals=self.requested_goals,
+                planning_context=self.planning_context,
+            )
+            resolved = replace(self.non_geometry, intrinsic_geometry=intrinsic)
+            object.__setattr__(self, "_resolved", resolved)
+        return resolved
+
+
 def _topology_resolution_deficit(
     facts: StructureDisulfideTopologyFacts,
 ) -> StructureTopologyResolutionDeficit | None:
@@ -579,6 +636,17 @@ def _chemistry_readiness_deficit(
     )
 
 
+def _geometry_disposition(
+    requested_goals: RequestedGoalSet,
+    planning_context: WorkflowPlanningContext,
+) -> WorkflowDeficitDisposition:
+    if _requires_geometry_correction(
+        requested_goals=requested_goals, planning_context=planning_context
+    ):
+        return WorkflowDeficitDisposition.REQUIRED
+    return WorkflowDeficitDisposition.OPTIONAL
+
+
 def _intrinsic_geometry_deficit(
     *,
     intrinsic_geometry_facts: StructureIntrinsicGeometryFacts | None,
@@ -602,14 +670,7 @@ def _intrinsic_geometry_deficit(
         stereochemistry_violated=bool(
             intrinsic_geometry_facts.stereochemistry_candidate_ids
         ),
-        disposition=(
-            WorkflowDeficitDisposition.REQUIRED
-            if _requires_geometry_correction(
-                requested_goals=requested_goals,
-                planning_context=planning_context,
-            )
-            else WorkflowDeficitDisposition.OPTIONAL
-        ),
+        disposition=_geometry_disposition(requested_goals, planning_context),
     )
     return deficit if deficit.has_burden() else None
 

@@ -16,7 +16,6 @@ from protrepair.state import (
     HydrogenCoverageState,
     StructureBoundaryStateFacts,
     StructureInteractionFacts,
-    StructureIntrinsicGeometryFacts,
     StructureParserCompatibilityFacts,
 )
 from protrepair.state.chemistry_observation import StructureChemistryObservation
@@ -61,6 +60,7 @@ from protrepair.workflow.planning.action.registry import (
 )
 from protrepair.workflow.planning.assessment.blockers import WorkflowBlocker
 from protrepair.workflow.planning.assessment.deficits import (
+    WorkflowDeficitObservation,
     WorkflowStateDeficit,
 )
 from protrepair.workflow.planning.assessment.goal_support import (
@@ -72,7 +72,7 @@ from protrepair.workflow.planning.context_projection import (
     planning_interaction_facts,
 )
 from protrepair.workflow.planning.intrinsic_geometry import (
-    derive_structure_intrinsic_geometry_facts,
+    PlanningIntrinsicGeometry,
 )
 from protrepair.workflow.planning.peptide_capping import PeptideCapSchedule
 from protrepair.workflow.planning.policy import WorkflowPlanningPolicy
@@ -120,8 +120,8 @@ class WorkflowPlanningOutcome:
         Supported goals with current blockers.
     already_satisfied_requested_goals : tuple[WorkflowGoal, ...]
         Goals met before this planning step.
-    state_deficit : WorkflowStateDeficit or None
-        Current assessed burden, when available.
+    deficits : WorkflowDeficitObservation or None
+        Plan-local observations for the assessed families.
     peptide_cap_schedule : PeptideCapSchedule or None
         Per-branch admission to pose assessment for reserved gaps.
 
@@ -143,8 +143,13 @@ class WorkflowPlanningOutcome:
         WorkflowGoal,
         ...,
     ] = ()
-    state_deficit: WorkflowStateDeficit | None = None
+    deficits: WorkflowDeficitObservation | None = None
     peptide_cap_schedule: PeptideCapSchedule | None = None
+
+    @property
+    def state_deficit(self) -> WorkflowStateDeficit | None:
+        """Resolve all families, including any pending orientation search."""
+        return None if self.deficits is None else self.deficits.resolved
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "proposals", tuple(self.proposals))
@@ -188,7 +193,7 @@ class WorkflowPlanningOutcome:
             WorkflowGoal,
             ...,
         ] = (),
-        state_deficit: WorkflowStateDeficit | None = None,
+        deficits: WorkflowDeficitObservation | None = None,
     ) -> "WorkflowPlanningOutcome":
         """Select the first ranked family without discarding proposal semantics.
 
@@ -210,8 +215,8 @@ class WorkflowPlanningOutcome:
             Goals with current blockers.
         already_satisfied_requested_goals : tuple[WorkflowGoal, ...]
             Goals already met.
-        state_deficit : WorkflowStateDeficit or None
-            Current burden, when assessed.
+        deficits : WorkflowDeficitObservation or None
+            Plan-local observations for the assessed families.
 
         Returns
         -------
@@ -228,7 +233,7 @@ class WorkflowPlanningOutcome:
             unsupported_requested_goals=unsupported_requested_goals,
             blocked_requested_goals=blocked_requested_goals,
             already_satisfied_requested_goals=(already_satisfied_requested_goals),
-            state_deficit=state_deficit,
+            deficits=deficits,
             peptide_cap_schedule=peptide_cap_schedule,
         )
 
@@ -678,11 +683,11 @@ def plan_workflow_actions(
     boundary_facts = StructureBoundaryStateFacts.from_structure(structure)
     disulfide_topology_facts = StructureDisulfideTopologyFacts.from_structure(structure)
     disulfide_hydrogen_facts = StructureDisulfideHydrogenFacts.from_structure(structure)
-    intrinsic_geometry_facts: StructureIntrinsicGeometryFacts | None = None
+    geometry: PlanningIntrinsicGeometry | None = None
     parser_compatibility_facts: StructureParserCompatibilityFacts | None = None
     interaction_facts: StructureInteractionFacts | None = None
     if transform_requests.repair_refinement is not None:
-        intrinsic_geometry_facts = derive_structure_intrinsic_geometry_facts(
+        geometry = PlanningIntrinsicGeometry(
             structure,
             component_library=active_component_library,
             chemistry_readiness_facts=chemistry_readiness_facts,
@@ -712,19 +717,24 @@ def plan_workflow_actions(
         requested_goals,
         capabilities=registry_capabilities,
     )
-    state_deficit = WorkflowStateDeficit.from_facts(
+    non_geometry = WorkflowStateDeficit.from_facts(
         coverage_facts=coverage_facts,
         chemistry_readiness_facts=chemistry_readiness_facts,
         disulfide_topology_facts=disulfide_topology_facts,
         disulfide_hydrogen_facts=disulfide_hydrogen_facts,
         requested_goals=requested_goals,
         planning_context=active_planning_context,
-        intrinsic_geometry_facts=intrinsic_geometry_facts,
         parser_compatibility_facts=parser_compatibility_facts,
         interaction_facts=interaction_facts,
         backbone_window_refinement_specs=(
             transform_requests.backbone_window_refinements
         ),
+    )
+    deficits = WorkflowDeficitObservation(
+        non_geometry=non_geometry,
+        geometry=geometry,
+        requested_goals=requested_goals,
+        planning_context=active_planning_context,
     )
     explicit_repair_refinement_execution_projection = None
     if transform_requests.repair_refinement is not None:
@@ -747,11 +757,10 @@ def plan_workflow_actions(
         requested_goals=requested_goals,
         transform_requests=transform_requests,
         planning_context=active_planning_context,
-        state_deficit=state_deficit,
+        deficits=deficits,
         boundary_facts=boundary_facts,
         disulfide_topology_facts=disulfide_topology_facts,
         disulfide_hydrogen_facts=disulfide_hydrogen_facts,
-        intrinsic_geometry_facts=intrinsic_geometry_facts,
         parser_compatibility_facts=parser_compatibility_facts,
         interaction_facts=interaction_facts,
         explicit_repair_refinement_execution_projection=(
@@ -774,7 +783,7 @@ def plan_workflow_actions(
     ]
     blocked_goal_projections = blocked_requested_goal_projections(
         requested_goals,
-        state_deficit=state_deficit,
+        state_deficit=non_geometry,
         planning_context=active_planning_context,
         capabilities=registry_capabilities,
     )
@@ -827,7 +836,7 @@ def plan_workflow_actions(
             chemistry_observation=chemistry_observation,
             retained_non_polymer_chemistry_evidence=retained_non_polymer_chemistry_evidence,
         ),
-        state_deficit=state_deficit,
+        deficits=deficits,
     )
 
 
