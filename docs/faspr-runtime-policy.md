@@ -26,6 +26,38 @@ any explicit freeze.
 completion, so the same check can reject a workflow request. The error lists
 all incomplete fixed residues rather than requiring one retry per residue.
 
+Reference packing supplies candidate coordinates. Heavy-atom completion
+checks how they join the atoms retained under `orphan_fragment_policy`.
+For example, if ASP lacks CG but keeps both oxygens, the new CG must fit
+those oxygens, even if FASPR placed them elsewhere.
+
+Completion checks bonds, angles and stereochemistry involving atoms it
+builds or reattaches, even if a fitted atom lands exactly at its input
+position.
+
+Under `SALVAGE_WHEN_SAFE`, completion fits each disconnected multi-atom
+fragment as a rigid unit. If a join fails, it retries with rebuilt
+coordinates for one of the fragments involved. For each proposed placement,
+it keeps as many fragments as can pass the checks together. Retained atoms
+keep their occupancy, B factors and altloc labels.
+
+If the reference cannot retain all eligible fragments, completion also
+tries a local placement, even when the reference rebuild has no geometry
+warnings.
+
+Among acceptable placements, completion prefers the one that fills more
+missing atoms. At equal coverage, the local placement must reduce the worst
+bond-length or bond-angle excess beyond the diagnostic limits, or retain an
+additional fragment. It cannot increase either excess, lose a fragment the
+reference retained, increase the summed squared displacement of occupied
+atoms, or introduce a new or deeper clash against the stage input.
+If the alternatives tie or trade one improvement for another, the reference
+keeps precedence.
+
+If all proposed joins fail, completion leaves the missing atoms absent and
+reports `geometry_placement_skipped`. A complete inventory can still have
+geometry warnings; check `result.validation_report` for the final structure.
+
 For unchanged components, packing preserves current atom charges, occupancy,
 B factors and altloc metadata. Blank charge fields in FASPR output do not mean
 neutral or unknown chemistry. Original input observations remain separate;

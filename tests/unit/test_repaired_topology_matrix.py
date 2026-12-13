@@ -44,8 +44,8 @@ def test_repaired_cb_has_canonical_topology_and_egress_bonds() -> None:
             atoms=(
                 _atom("N", "N", 0.0, 0.0, 0.0),
                 _atom("CA", "C", 1.5, 0.0, 0.0),
-                _atom("C", "C", 2.8, 0.0, 0.0),
-                _atom("O", "O", 3.8, 0.0, 0.0),
+                _atom("C", "C", 2.05, 1.42, 0.0),
+                _atom("O", "O", 1.30, 2.39, 0.0),
             ),
             source_name="repaired-topology-matrix-cb",
         )

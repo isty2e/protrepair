@@ -490,6 +490,19 @@ def test_plan_workflow_actions_prefers_stereo_correction_before_refinement() -> 
     assert outcome.transformers[0].scope.residue_ids == (ResidueId("A", 30),)
 
 
+def _alanine_missing_cb(residue_id: ResidueId) -> CanonicalResiduePayload:
+    return residue_payload(
+        component_id="ALA",
+        residue_id=residue_id,
+        atoms=(
+            atom_payload("N", "N", Vec3(0.0, 0.0, 0.0)),
+            atom_payload("CA", "C", Vec3(1.5, 0.0, 0.0)),
+            atom_payload("C", "C", Vec3(2.05, 1.42, 0.0)),
+            atom_payload("O", "O", Vec3(1.30, 2.39, 0.0)),
+        ),
+    )
+
+
 def test_plan_workflow_actions_explicit_repair_requires_local_heavy_then_hydrogen() -> (
     None
 ):
@@ -497,23 +510,7 @@ def test_plan_workflow_actions_explicit_repair_requires_local_heavy_then_hydroge
 
     residue_id = ResidueId("A", 1)
     structure = build_structure(
-        chains=(
-            chain_payload(
-                "A",
-                (
-                    residue_payload(
-                        component_id="ALA",
-                        residue_id=residue_id,
-                        atoms=(
-                            atom_payload("N", "N", Vec3(0.0, 0.0, 0.0)),
-                            atom_payload("CA", "C", Vec3(1.5, 0.0, 0.0)),
-                            atom_payload("C", "C", Vec3(2.9, 0.0, 0.0)),
-                            atom_payload("O", "O", Vec3(3.9, 0.0, 0.0)),
-                        ),
-                    ),
-                ),
-            ),
-        ),
+        chains=(chain_payload("A", (_alanine_missing_cb(residue_id),)),),
         source_format=FileFormat.PDB,
         source_name="workflow-planning-explicit-local-prereqs",
     )
@@ -958,12 +955,7 @@ def test_plan_workflow_actions_ranks_local_refinement_before_packing() -> None:
 
     residue_id = ResidueId(chain_id="A", seq_num=1)
     structure = build_structure(
-        chains=(
-            chain_payload(
-                "A",
-                (_build_residue("ALA", "A", 1, ("N", "CA", "C", "O")),),
-            ),
-        ),
+        chains=(chain_payload("A", (_alanine_missing_cb(residue_id),)),),
         source_format=FileFormat.PDB,
         source_name="workflow-planning-refinement-before-packing",
     )
