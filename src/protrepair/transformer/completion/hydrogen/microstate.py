@@ -32,7 +32,7 @@ from protrepair.transformer.polymer_microstate import (
 )
 
 if TYPE_CHECKING:
-    from rdkit.Chem.rdchem import Mol
+    from rdkit.Chem.rdchem import Conformer, Mol
 
 
 def place_polymer_microstate_hydrogens(
@@ -431,6 +431,12 @@ def _coordinate_stencil(
     return result, indices
 
 
+def _conformer_position(conformer: "Conformer", index: int) -> Vec3:
+    # Iterating over an RDKit Point3D is expensive for every fixed anchor.
+    point = conformer.GetAtomPosition(index)
+    return Vec3(point.x, point.y, point.z)
+
+
 def _new_hydrogen_coordinates(
     original: "Mol",
     hydrogenated: "Mol",
@@ -440,8 +446,8 @@ def _new_hydrogen_coordinates(
     conformer = hydrogenated.GetConformer()
     original_conformer = original.GetConformer()
     if any(
-        tuple(conformer.GetAtomPosition(index))
-        != tuple(original_conformer.GetAtomPosition(index))
+        _conformer_position(conformer, index)
+        != _conformer_position(original_conformer, index)
         for index in range(original.GetNumAtoms())
     ):
         raise GeometryPlacementError(
@@ -464,11 +470,11 @@ def _new_hydrogen_coordinates(
             raise GeometryPlacementError(
                 "native H placement changed selected microstate chemistry"
             )
-        parent_position = Vec3.from_iterable(conformer.GetAtomPosition(index))
+        parent_position = _conformer_position(conformer, index)
         for neighbor in neighbors:
             if neighbor.GetIdx() < original.GetNumAtoms():
                 continue
-            position = Vec3.from_iterable(conformer.GetAtomPosition(neighbor.GetIdx()))
+            position = _conformer_position(conformer, neighbor.GetIdx())
             distance = position.distance_to(parent_position)
             if (
                 not all(isfinite(value) for value in position)
