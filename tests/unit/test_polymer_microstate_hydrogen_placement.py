@@ -699,17 +699,38 @@ def test_actual_graph_not_coordinate_stencil_controls_uff_parameters(source):
     assert after_params[1] < before_params[1]
 
 
-def test_native_backend_cannot_move_fixed_anchors(source, monkeypatch):
+@pytest.mark.parametrize("axis", (0, 1, 2))
+def test_native_backend_cannot_move_fixed_anchors(source, monkeypatch, axis):
     original = Chem.AddHs
 
     def moved(*args, **kwargs):
         molecule = original(*args, **kwargs)
-        molecule.GetConformer().SetAtomPosition(0, (999.0, 0.0, 0.0))
+        conformer = molecule.GetConformer()
+        position = conformer.GetPositions()[0]
+        position[axis] = np.nextafter(position[axis], np.inf)
+        conformer.SetAtomPosition(0, position.tolist())
         return molecule
 
     monkeypatch.setattr(Chem, "AddHs", moved)
     with pytest.raises(GeometryPlacementError, match="fixed coordinate anchor"):
         _place(source, "LYS")
+
+
+def test_placement_preserves_native_hydrogen_coordinates(source, monkeypatch):
+    original = Chem.AddHs
+    expected: list[Vec3] = []
+
+    def record(molecule, **kwargs):
+        result = original(molecule, **kwargs)
+        added = result.GetConformer().GetPositions()[molecule.GetNumAtoms() :]
+        expected.extend(Vec3.from_iterable(row) for row in added)
+        return result
+
+    monkeypatch.setattr(Chem, "AddHs", record)
+    patch = _place(source, "LYS")
+
+    assert len(expected) == 3
+    assert [entry.geometry.position for entry in patch.hydrogens] == expected
 
 
 @pytest.mark.parametrize("component", ("ARG", "LYS", "HIS"))
