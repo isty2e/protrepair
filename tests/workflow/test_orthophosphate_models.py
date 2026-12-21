@@ -23,9 +23,7 @@ from protrepair.structure.provenance import FileFormat
 from protrepair.workflow.contracts import LigandPolicy, StructureIngressOptions
 
 _KEEP = StructureIngressOptions(ligand_policy=LigandPolicy.KEEP)
-_GOALS = whole_structure_requested_goals(
-    HydrogenCoverageState.COMPLETE, include_default_heavy_completion=False
-)
+_GOALS = whole_structure_requested_goals(HydrogenCoverageState.COMPLETE)
 _PARENT = ResidueId("A", 1)
 
 

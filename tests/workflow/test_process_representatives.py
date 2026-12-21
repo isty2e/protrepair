@@ -10,9 +10,9 @@ from tests.support.release_gate import (
 )
 from tests.support.representative_cases import REPRESENTATIVE_CASES
 from tests.support.request_builders import (
+    heavy_atom_completion_goals,
     ingress_options,
     transform_requests,
-    whole_structure_requested_goals,
 )
 from tests.support.structure_summary import (
     semantic_digest_for_structure,
@@ -106,7 +106,7 @@ def hydrogenated_2dn2_result() -> ProcessResult:
         source.output_path,
         ingress=ingress_options(ligand_policy=LigandPolicy.KEEP),
         selected_source_chain_ids=(source.selected_source_chain_ids or None),
-        requested_goals=whole_structure_requested_goals(
+        requested_goals=heavy_atom_completion_goals(
             HydrogenCoverageState.COMPLETE,
         ),
     )
@@ -119,7 +119,7 @@ def hydrogenated_2qls_result() -> ProcessResult:
         source.output_path,
         ingress=ingress_options(ligand_policy=LigandPolicy.KEEP),
         selected_source_chain_ids=(source.selected_source_chain_ids or None),
-        requested_goals=whole_structure_requested_goals(
+        requested_goals=heavy_atom_completion_goals(
             HydrogenCoverageState.COMPLETE,
         ),
     )
@@ -481,7 +481,7 @@ def test_process_structure_6nbb_nad_output_stays_no_conect_rdkit_readable() -> N
         source.output_path,
         ingress=ingress_options(ligand_policy=LigandPolicy.KEEP),
         selected_source_chain_ids=(source.selected_source_chain_ids or None),
-        requested_goals=whole_structure_requested_goals(
+        requested_goals=heavy_atom_completion_goals(
             HydrogenCoverageState.COMPLETE,
         ),
     )
@@ -509,7 +509,7 @@ def run_workflow_representative_case(
     if case_id == "1aho-hydrogen-default":
         return process_structure(
             source,
-            requested_goals=whole_structure_requested_goals(
+            requested_goals=heavy_atom_completion_goals(
                 HydrogenCoverageState.COMPLETE,
             ),
         )
@@ -518,7 +518,7 @@ def run_workflow_representative_case(
         return process_structure(
             source,
             ingress=ingress_options(ligand_policy=LigandPolicy.KEEP),
-            requested_goals=whole_structure_requested_goals(
+            requested_goals=heavy_atom_completion_goals(
                 HydrogenCoverageState.COMPLETE,
             ),
         )
@@ -526,7 +526,7 @@ def run_workflow_representative_case(
     if case_id == "1afc-hydrogen-his-protonated":
         return process_structure(
             source,
-            requested_goals=whole_structure_requested_goals(
+            requested_goals=heavy_atom_completion_goals(
                 HydrogenCoverageState.COMPLETE,
             ),
             transform_requests=transform_requests(

@@ -25,6 +25,7 @@ from tests.support.refinement_cases import (
 from tests.support.refinement_corpus import ALL_CORPUS_METADATA
 from tests.support.request_builders import (
     c_terminal_oxt_requested_goals,
+    heavy_atom_completion_goals,
     whole_structure_requested_goals,
 )
 from tests.support.retained_non_polymer_components import (
@@ -218,7 +219,7 @@ def test_plan_workflow_actions_emits_hydrogen_after_heavy_adoption() -> None:
     outcome = plan_workflow_actions(
         structure,
         requested_goals=RequestedGoalSet(
-            whole_structure_requested_goals(HydrogenCoverageState.COMPLETE)
+            heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE)
         ),
         transform_requests=WorkflowTransformRequests(),
         planner_memory=WorkflowPlannerMemory(
@@ -409,7 +410,7 @@ def test_plan_workflow_actions_emits_retained_non_polymer_hydrogen_completion() 
     outcome = plan_workflow_actions(
         structure,
         requested_goals=RequestedGoalSet(
-            whole_structure_requested_goals(HydrogenCoverageState.COMPLETE)
+            heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE)
         ),
         transform_requests=WorkflowTransformRequests(),
         component_library=build_retained_non_polymer_component_library(),
@@ -452,7 +453,7 @@ def test_plan_workflow_actions_emits_glycan_h_for_partial_template_surface() -> 
     outcome = plan_workflow_actions(
         structure,
         requested_goals=RequestedGoalSet(
-            whole_structure_requested_goals(HydrogenCoverageState.COMPLETE)
+            heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE)
         ),
         transform_requests=WorkflowTransformRequests(),
         component_library=component_library,
@@ -574,7 +575,7 @@ def test_plan_workflow_actions_emits_override_retained_non_polymer_h_completion(
     outcome = plan_workflow_actions(
         structure,
         requested_goals=RequestedGoalSet(
-            whole_structure_requested_goals(HydrogenCoverageState.COMPLETE)
+            heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE)
         ),
         transform_requests=WorkflowTransformRequests(),
         component_library=build_retained_non_polymer_component_library(),
@@ -617,7 +618,7 @@ def test_plan_workflow_actions_emits_rdkit_retained_non_polymer_h_completion() -
     outcome = plan_workflow_actions(
         structure,
         requested_goals=RequestedGoalSet(
-            whole_structure_requested_goals(HydrogenCoverageState.COMPLETE)
+            heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE)
         ),
         transform_requests=WorkflowTransformRequests(),
         component_library=build_retained_non_polymer_component_library(),
@@ -1265,7 +1266,7 @@ def test_plan_workflow_actions_prioritizes_chemistry_before_interactions() -> No
     outcome = plan_workflow_actions(
         structure,
         requested_goals=RequestedGoalSet(
-            whole_structure_requested_goals(HydrogenCoverageState.COMPLETE)
+            heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE)
         ),
         transform_requests=WorkflowTransformRequests(
             repair_refinement=RepairRefinementSpec(

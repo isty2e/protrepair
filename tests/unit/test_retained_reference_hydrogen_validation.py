@@ -9,7 +9,7 @@ from tests.support.canonical_builders import (
     build_bonded_structure,
     residue_payload,
 )
-from tests.support.request_builders import whole_structure_requested_goals
+from tests.support.request_builders import heavy_atom_completion_goals
 from tests.support.retained_reference_fixtures import LIGAND, reference_structure
 
 import protrepair.state.reference_hydrogen as reference_chemistry
@@ -86,7 +86,7 @@ def test_complete_reference_inventory_satisfies_only_h_coverage(
     result = process_structure(
         source,
         ingress=StructureIngressOptions(ligand_policy=LigandPolicy.KEEP),
-        requested_goals=whole_structure_requested_goals(HydrogenCoverageState.COMPLETE),
+        requested_goals=heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE),
     )
     assert result.structure == source
     assert result.requested_goal_report is not None
@@ -267,7 +267,7 @@ def test_same_state_h_names_do_not_block_read_only_verification(
     result = process_structure(
         source,
         ingress=StructureIngressOptions(ligand_policy=LigandPolicy.KEEP),
-        requested_goals=whole_structure_requested_goals(HydrogenCoverageState.COMPLETE),
+        requested_goals=heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE),
     )
     assert result.structure == source
     assert result.requested_goals_fully_satisfied()
@@ -289,7 +289,7 @@ def test_arbitrary_source_h_names_survive_file_round_trips(
     result = process_structure(
         source,
         ingress=StructureIngressOptions(ligand_policy=LigandPolicy.KEEP),
-        requested_goals=whole_structure_requested_goals(HydrogenCoverageState.COMPLETE),
+        requested_goals=heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE),
     )
     assert result.structure == original
     assert result.requested_goals_fully_satisfied()
@@ -524,7 +524,7 @@ def test_name_parent_consistency_does_not_override_connections(
     result = process_structure(
         source,
         ingress=StructureIngressOptions(ligand_policy=LigandPolicy.KEEP),
-        requested_goals=whole_structure_requested_goals(HydrogenCoverageState.COMPLETE),
+        requested_goals=heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE),
     )
     assert result.structure == source
     assert not result.requested_goals_fully_satisfied()
@@ -851,7 +851,7 @@ def test_unreferenced_inventory_is_indeterminate_locally_and_for_the_goal(
         source,
         component_library=library,
         chemistry_observation=observation,
-        requested_goals=whole_structure_requested_goals(HydrogenCoverageState.COMPLETE),
+        requested_goals=heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE),
     )
     outcome = next(
         o
@@ -868,7 +868,7 @@ def test_unreferenced_inventory_is_indeterminate_locally_and_for_the_goal(
     public = process_structure(
         unknown,
         ingress=StructureIngressOptions(ligand_policy=LigandPolicy.KEEP),
-        requested_goals=whole_structure_requested_goals(HydrogenCoverageState.COMPLETE),
+        requested_goals=heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE),
     )
     assert not public.requested_goals_fully_satisfied()
     assert public.structure == unknown
@@ -981,7 +981,7 @@ def test_complete_heavy_scaffold_is_required_for_reference_verification(
     result = process_structure(
         source,
         ingress=StructureIngressOptions(ligand_policy=LigandPolicy.KEEP),
-        requested_goals=whole_structure_requested_goals(HydrogenCoverageState.COMPLETE),
+        requested_goals=heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE),
     )
     assert result.structure == source
     assert result.requested_goal_report is not None

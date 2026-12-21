@@ -47,9 +47,7 @@ from protrepair.workflow.contracts import (
 DATA = Path(__file__).resolve().parents[1] / "fixtures/chemistry/named-ccd"
 SITE = ResidueId("A", 999)
 KEEP = StructureIngressOptions(ligand_policy=LigandPolicy.KEEP)
-GOALS = whole_structure_requested_goals(
-    HydrogenCoverageState.COMPLETE, include_default_heavy_completion=False
-)
+GOALS = whole_structure_requested_goals(HydrogenCoverageState.COMPLETE)
 
 
 def _source(text):

@@ -11,7 +11,7 @@ from tests.support.canonical_builders import (
     chain_payload,
     residue_payload,
 )
-from tests.support.request_builders import whole_structure_requested_goals
+from tests.support.request_builders import heavy_atom_completion_goals
 
 from protrepair.api import process_structure
 from protrepair.chemistry import build_default_component_library
@@ -608,7 +608,7 @@ def test_mixed_workflow_permits_independent_h_without_futile_repeat() -> None:
         source_atoms=(*RES2_BACKBONE, dx),
         include_neighbor_h=False,
     )
-    goals = whole_structure_requested_goals(HydrogenCoverageState.COMPLETE)
+    goals = heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE)
 
     run1 = process_structure(
         mixed,
@@ -688,7 +688,7 @@ def test_linked_lys_shared_unmapped_pool_across_disjoint_sites() -> None:
         is HydrogenCoverageState.PARTIAL
     )
 
-    goals = whole_structure_requested_goals(HydrogenCoverageState.COMPLETE)
+    goals = heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE)
     run_two = process_structure(
         two_dx,
         ingress=StructureIngressOptions(ligand_policy=LigandPolicy.DROP),

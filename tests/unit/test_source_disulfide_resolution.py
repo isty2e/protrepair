@@ -12,7 +12,7 @@ from tests.support.canonical_builders import (
     residue_payload,
 )
 from tests.support.cysteine_michael_adduct import assert_original_preserved, with_bonds
-from tests.support.request_builders import whole_structure_requested_goals
+from tests.support.request_builders import heavy_atom_completion_goals
 
 from protrepair.api import process_structure
 from protrepair.chemistry import build_default_component_library
@@ -311,7 +311,7 @@ def test_conect_only_bpti_completes_hydrogens_and_roundtrips():
 
     result = process_structure(
         source,
-        requested_goals=whole_structure_requested_goals(HydrogenCoverageState.COMPLETE),
+        requested_goals=heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE),
     )
 
     assert result.requested_goals_fully_satisfied() is True

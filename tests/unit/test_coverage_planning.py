@@ -9,8 +9,8 @@ from tests.support.canonical_builders import (
     build_bonded_structure as build_structure,
 )
 from tests.support.request_builders import (
+    heavy_atom_completion_goals,
     transform_requests,
-    whole_structure_requested_goals,
 )
 
 from protrepair.geometry import Vec3
@@ -53,7 +53,7 @@ def test_plan_coverage_transformers_splits_internal_gap_from_atom_completion() -
     outcome = plan_coverage_transformers(
         structure,
         requested_goals=RequestedGoalSet(
-            whole_structure_requested_goals(HydrogenCoverageState.COMPLETE)
+            heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE)
         ),
         transform_requests=transform_requests(
             external_span_reconstructions=(reconstruction_spec,)
@@ -87,7 +87,7 @@ def test_plan_workflow_actions_emits_span_before_atom_completion() -> None:
     outcome = plan_workflow_actions(
         structure,
         requested_goals=RequestedGoalSet(
-            whole_structure_requested_goals(HydrogenCoverageState.COMPLETE)
+            heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE)
         ),
         transform_requests=transform_requests(
             external_span_reconstructions=(reconstruction_spec,)
@@ -110,7 +110,7 @@ def test_plan_workflow_actions_emits_atom_completion_after_span_adoption() -> No
     outcome = plan_workflow_actions(
         structure,
         requested_goals=RequestedGoalSet(
-            whole_structure_requested_goals(HydrogenCoverageState.COMPLETE)
+            heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE)
         ),
         transform_requests=transform_requests(
             external_span_reconstructions=(reconstruction_spec,)
@@ -132,7 +132,7 @@ def test_plan_workflow_actions_keeps_residue_gaps_in_atom_completion_phase() -> 
     outcome = plan_workflow_actions(
         structure,
         requested_goals=RequestedGoalSet(
-            whole_structure_requested_goals(HydrogenCoverageState.COMPLETE)
+            heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE)
         ),
         transform_requests=transform_requests(),
     )
@@ -172,7 +172,7 @@ def test_plan_workflow_actions_reaches_hydrogen_after_coverage_phases() -> None:
     first_outcome = plan_workflow_actions(
         structure,
         requested_goals=RequestedGoalSet(
-            whole_structure_requested_goals(HydrogenCoverageState.COMPLETE)
+            heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE)
         ),
         transform_requests=transform_requests(),
     )
@@ -183,7 +183,7 @@ def test_plan_workflow_actions_reaches_hydrogen_after_coverage_phases() -> None:
     second_outcome = plan_workflow_actions(
         terminal,
         requested_goals=RequestedGoalSet(
-            whole_structure_requested_goals(HydrogenCoverageState.COMPLETE)
+            heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE)
         ),
         transform_requests=transform_requests(),
         planner_memory=WorkflowPlannerMemory(

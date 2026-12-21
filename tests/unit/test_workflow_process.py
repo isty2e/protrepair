@@ -17,6 +17,7 @@ from tests.support.canonical_builders import (
 )
 from tests.support.request_builders import (
     c_terminal_oxt_requested_goals,
+    heavy_atom_completion_goals,
     ingress_options,
     whole_structure_requested_goals,
 )
@@ -736,10 +737,7 @@ def test_process_structure_threads_typed_histidine_request_to_hydrogen_completio
 
     result = process_structure(
         structure,
-        requested_goals=whole_structure_requested_goals(
-            HydrogenCoverageState.COMPLETE,
-            include_default_heavy_completion=False,
-        ),
+        requested_goals=whole_structure_requested_goals(HydrogenCoverageState.COMPLETE),
         transform_requests=WorkflowTransformRequests(
             histidine_protonation=histidine_request,
         ),
@@ -894,7 +892,7 @@ def test_process_structure_routes_stereochemistry_correction_before_refinement()
     result = process_structure(
         structure,
         requested_goals=RequestedGoalSet(
-            whole_structure_requested_goals(HydrogenCoverageState.COMPLETE)
+            heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE)
         ),
         transform_requests=WorkflowTransformRequests(
             repair_refinement=RepairRefinementSpec(
@@ -988,11 +986,11 @@ def test_process_structure_can_preserve_orphan_fragments_by_option() -> None:
 
     rebuilt = process_structure(
         structure,
-        requested_goals=whole_structure_requested_goals(),
+        requested_goals=heavy_atom_completion_goals(),
     )
     preserved = process_structure(
         structure,
-        requested_goals=whole_structure_requested_goals(),
+        requested_goals=heavy_atom_completion_goals(),
         transform_requests=WorkflowTransformRequests(
             orphan_fragment_policy=OrphanFragmentPolicy.PRESERVE
         ),
@@ -1104,12 +1102,12 @@ def test_process_structure_keeps_heavy_repair_and_terminal_augmentation_separate
 
     preserved = process_structure(
         structure,
-        requested_goals=whole_structure_requested_goals(),
+        requested_goals=heavy_atom_completion_goals(),
     )
     augmented = process_structure(
         structure,
         requested_goals=(
-            *whole_structure_requested_goals(),
+            *heavy_atom_completion_goals(),
             *c_terminal_oxt_requested_goals(ResidueId(chain_id="A", seq_num=1)),
         ),
     )
@@ -1151,7 +1149,7 @@ def test_process_structure_can_augment_c_terminal_oxt_before_hydrogenation() -> 
     result = process_structure(
         structure,
         requested_goals=(
-            *whole_structure_requested_goals(
+            *heavy_atom_completion_goals(
                 HydrogenCoverageState.COMPLETE,
             ),
             *c_terminal_oxt_requested_goals(ResidueId(chain_id="A", seq_num=1)),
@@ -1391,7 +1389,7 @@ def test_process_structure_uses_packed_reference_for_missing_heavy_atoms(
 
     result = process_structure(
         structure,
-        requested_goals=whole_structure_requested_goals(),
+        requested_goals=heavy_atom_completion_goals(),
         transform_requests=WorkflowTransformRequests(
             reference_sidechain_packing=PackingSpec(
                 backend_name="faspr",
@@ -1861,7 +1859,7 @@ def test_process_structure_applies_local_refinement_after_heavy_repair(
 
     result = process_structure(
         structure,
-        requested_goals=whole_structure_requested_goals(),
+        requested_goals=heavy_atom_completion_goals(),
         transform_requests=WorkflowTransformRequests(
             repair_refinement=RepairRefinementSpec(
                 scope_spec=local_refinement.scope_spec,
@@ -3877,7 +3875,7 @@ def test_process_structure_applies_local_refinement_after_hydrogenation(
 
     result = process_structure(
         structure,
-        requested_goals=whole_structure_requested_goals(
+        requested_goals=heavy_atom_completion_goals(
             HydrogenCoverageState.COMPLETE,
         ),
         transform_requests=WorkflowTransformRequests(
@@ -4169,7 +4167,7 @@ def test_process_structure_recommended_policy_defers_binding_until_hydrogens_exi
 
     result = process_structure(
         structure,
-        requested_goals=whole_structure_requested_goals(
+        requested_goals=heavy_atom_completion_goals(
             HydrogenCoverageState.COMPLETE,
         ),
         transform_requests=WorkflowTransformRequests(
@@ -4275,7 +4273,7 @@ def test_process_structure_does_not_hydrogenate_after_failed_heavy_completion(
 
     result = process_structure(
         structure,
-        requested_goals=whole_structure_requested_goals(
+        requested_goals=heavy_atom_completion_goals(
             HydrogenCoverageState.COMPLETE,
         ),
     )
@@ -4343,7 +4341,7 @@ def test_process_structure_uses_partitioned_hydrogen_route_for_heterogeneous_inp
 
     result = process_structure(
         structure,
-        requested_goals=whole_structure_requested_goals(
+        requested_goals=heavy_atom_completion_goals(
             HydrogenCoverageState.COMPLETE,
         ),
     )
@@ -4387,7 +4385,7 @@ def test_process_structure_reports_refinement_refusal_for_unsupported_domain(
     )
     result = process_structure(
         structure,
-        requested_goals=whole_structure_requested_goals(
+        requested_goals=heavy_atom_completion_goals(
             HydrogenCoverageState.COMPLETE,
         ),
         transform_requests=WorkflowTransformRequests(
@@ -4585,7 +4583,7 @@ def test_process_structure_recommended_policy_defers_binding_for_heavy_only_refi
 
     result = process_structure(
         structure,
-        requested_goals=whole_structure_requested_goals(),
+        requested_goals=heavy_atom_completion_goals(),
         transform_requests=WorkflowTransformRequests(
             repair_refinement=RepairRefinementSpec(
                 scope_spec=local_refinement.scope_spec,

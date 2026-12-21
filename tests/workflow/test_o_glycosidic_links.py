@@ -39,7 +39,7 @@ from tests.support.glycosidic_links import (
 )
 from tests.support.request_builders import (
     c_terminal_oxt_requested_goals,
-    whole_structure_requested_goals,
+    heavy_atom_completion_goals,
 )
 
 from protrepair import process_structure
@@ -198,7 +198,7 @@ def test_prepared_link_is_one_native_molecule_and_can_be_refined_locally(
         source,
         ingress=StructureIngressOptions(ligand_policy=LigandPolicy.KEEP),
         requested_goals=(
-            *whole_structure_requested_goals(HydrogenCoverageState.COMPLETE),
+            *heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE),
             *c_terminal_oxt_requested_goals(last),
         ),
         transform_requests=WorkflowTransformRequests(

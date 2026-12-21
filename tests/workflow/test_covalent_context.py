@@ -3,7 +3,7 @@
 from dataclasses import replace
 from pathlib import Path
 
-from tests.support.request_builders import whole_structure_requested_goals
+from tests.support.request_builders import heavy_atom_completion_goals
 
 from protrepair.api import process_structure
 from protrepair.io import read_structure
@@ -15,7 +15,7 @@ def test_disulfide_context_allows_2lyz_default_hydrogen_completion():
     source = read_structure(path)
     result = process_structure(
         path,
-        requested_goals=whole_structure_requested_goals(HydrogenCoverageState.COMPLETE),
+        requested_goals=heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE),
     )
     assert result.requested_goal_report is not None
     assert result.requested_goal_report.unmet_count() == 0

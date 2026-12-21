@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 from rdkit import Chem
-from tests.support.request_builders import whole_structure_requested_goals
+from tests.support.request_builders import heavy_atom_completion_goals
 
 from protrepair import process_structure
 from protrepair.errors import RdkitProjectionError
@@ -25,7 +25,7 @@ pytestmark = pytest.mark.corpus
 def test_public_preparation_exports_selected_protein_chemistry(fixture: str) -> None:
     result = process_structure(
         Path("tests/fixtures/pdb") / fixture,
-        requested_goals=whole_structure_requested_goals(HydrogenCoverageState.COMPLETE),
+        requested_goals=heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE),
     )
     assert not result.has_errors()
     source = result.structure
@@ -51,7 +51,7 @@ def test_public_preparation_exports_selected_protein_chemistry(fixture: str) -> 
 def test_native_export_refuses_unresolved_internal_backbone_boundaries() -> None:
     result = process_structure(
         Path("tests/fixtures/pdb/span-reconstruction/1ubq.pdb"),
-        requested_goals=whole_structure_requested_goals(HydrogenCoverageState.COMPLETE),
+        requested_goals=heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE),
     )
     assert not result.has_errors()
     assert result.has_warnings()

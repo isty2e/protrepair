@@ -11,8 +11,8 @@ from tests.support.canonical_builders import (
 )
 from tests.support.refinement_contract import build_continuous_relaxation_problem
 from tests.support.request_builders import (
+    heavy_atom_completion_goals,
     ingress_options,
-    whole_structure_requested_goals,
 )
 
 from protrepair.api import process_structure
@@ -369,7 +369,7 @@ def test_public_workflow_realizes_selected_neutrality_independent_of_smiles_orde
             ligand_policy=LigandPolicy.KEEP,
             retained_non_polymer_chemistry_overrides=(override,),
         ),
-        requested_goals=whole_structure_requested_goals(HydrogenCoverageState.COMPLETE),
+        requested_goals=heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE),
     )
     assert not result.has_errors()
     assert result.requested_goals_fully_satisfied()

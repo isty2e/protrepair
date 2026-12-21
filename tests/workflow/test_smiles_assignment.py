@@ -43,9 +43,7 @@ from protrepair.workflow.contracts import LigandPolicy, StructureIngressOptions
 DATA = Path(__file__).resolve().parents[1] / "fixtures/chemistry/named-ccd"
 SITE = ResidueId("A", 999)
 ERLOTINIB = "COCCOc1cc2ncnc(Nc3cccc(c3)C#C)c2cc1OCCOC"
-GOALS = whole_structure_requested_goals(
-    HydrogenCoverageState.COMPLETE, include_default_heavy_completion=False
-)
+GOALS = whole_structure_requested_goals(HydrogenCoverageState.COMPLETE)
 
 
 def test_smiles_alone_recovers_deposited_aq4_chemistry():

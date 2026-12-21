@@ -4,7 +4,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from tests.support.request_builders import whole_structure_requested_goals
+from tests.support.request_builders import heavy_atom_completion_goals
 
 from protrepair.api import process_structure
 from protrepair.chemistry import build_default_component_library
@@ -72,9 +72,7 @@ def test_4xlw_reports_current_linked_h_once_with_or_without_local_prerequisites(
         result = process_structure(
             FIXTURES / "pdb/linked_o_glycan_4xlw.pdb",
             ingress=StructureIngressOptions(ligand_policy=LigandPolicy.KEEP),
-            requested_goals=whole_structure_requested_goals(
-                HydrogenCoverageState.COMPLETE
-            ),
+            requested_goals=heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE),
             transform_requests=WorkflowTransformRequests(
                 repair_refinement=RepairRefinementSpec(
                     scope_spec=LocalScopeSpec.from_residues((ResidueId("A", 458),)),
