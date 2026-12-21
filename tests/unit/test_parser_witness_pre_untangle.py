@@ -1,4 +1,5 @@
 from math import isclose
+from unittest.mock import patch
 
 import pytest
 from tests.support.canonical_builders import (
@@ -12,6 +13,7 @@ from protrepair.chemistry import (
     UnknownElementRadiusError,
     build_default_component_library,
 )
+from protrepair.chemistry.component.library import ComponentLibrary
 from protrepair.diagnostics.clashes import (
     detect_clashes_from_context,
     prepare_clash_detection_basis,
@@ -23,6 +25,8 @@ from protrepair.diagnostics.near_covalent import (
 from protrepair.diagnostics.parser_readability import (
     RDKitProximityBondCluster,
     RDKitProximityBondWitness,
+    measure_rdkit_no_conect_extra_heavy_proximity_bond_count,
+    rdkit_no_conect_extra_proximity_bond_clusters,
 )
 from protrepair.geometry import Vec3
 from protrepair.io import FileFormat
@@ -33,6 +37,10 @@ from protrepair.structure import ProteinStructure
 from protrepair.structure.labels import AtomRef, ResidueId
 from protrepair.structure.snapshot import ProteinStructureSnapshot
 from protrepair.transformer.context import ProteinTransformationContext
+from protrepair.transformer.discrete import (
+    build_parser_witness_pre_untangle_candidate,
+    parser_witness_pre_untangle_score,
+)
 from protrepair.transformer.discrete import parser_witness_pre_untangle as parser_module
 from protrepair.transformer.discrete import (
     parser_witness_pre_untangle_materialization as parser_materialization_module,
@@ -40,9 +48,11 @@ from protrepair.transformer.discrete import (
 from protrepair.transformer.discrete import (
     parser_witness_pre_untangle_scoring as parser_scoring_module,
 )
-from protrepair.transformer.discrete.parser_witness_pre_untangle import (
-    build_parser_witness_pre_untangle_candidate,
-    parser_witness_pre_untangle_score,
+from protrepair.transformer.discrete.parser_witness_pre_untangle_scoring import (
+    ParserWitnessContactAssessmentBasis,
+)
+from protrepair.transformer.discrete.parser_witness_pre_untangle_types import (
+    ParserWitnessPreUntangleCandidateRank,
 )
 from protrepair.transformer.local import (
     LocalScopeSpec,
@@ -341,7 +351,7 @@ def test_parser_witness_pre_untangle_deduplicates_rotation_plans_per_residue(
         counted_plan_builder,
     )
 
-    plans = parser_module._deduplicated_sidechain_root_rotation_plans(
+    plans = parser_materialization_module.deduplicated_sidechain_root_rotation_plans(
         structure,
         cluster,
         component_library=component_library,
@@ -351,466 +361,170 @@ def test_parser_witness_pre_untangle_deduplicates_rotation_plans_per_residue(
     assert len([token for token in counted_atom_refs if token.startswith("A:1.")]) == 1
 
 
-def test_parser_extra_heavy_proximity_bond_count_uses_count_only_probe(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Pre-untangle ranking should not rebuild parser witness clusters just to count."""
+def _serine_witnesses(
+    component_library: ComponentLibrary, *, pairs: int
+) -> ProteinTransformationContext:
+    """Build independent OG...C parser witnesses with rotatable hydroxyls."""
 
-    calls: list[str] = []
-
-    def fake_count_only_probe(*_args, **_kwargs) -> int:
-        calls.append("count")
-        return 7
-
-    monkeypatch.setattr(
-        parser_scoring_module,
-        "measure_rdkit_no_conect_extra_heavy_proximity_bond_count",
-        fake_count_only_probe,
-    )
-    monkeypatch.setattr(
-        parser_scoring_module,
-        "rdkit_no_conect_extra_proximity_bond_clusters",
-        lambda *_args, **_kwargs: pytest.fail(
-            "cluster materialization should not be used for count-only ranking"
-        ),
-        raising=False,
-    )
-
-    assert (
-        parser_module._parser_extra_heavy_proximity_bond_count(
-            build_structure(chains=(), source_format=FileFormat.PDB),
-            component_library=build_default_component_library(),
+    chains = []
+    for index in range(pairs):
+        x = 12.0 * index
+        donor, obstacle = (("A", "B"), ("C", "D"))[index]
+        serine = residue_payload(
+            component_id="SER",
+            residue_id=ResidueId(donor, 1),
+            atoms=(
+                atom_payload("CA", "C", Vec3(x, 0.0, 0.0)),
+                atom_payload("CB", "C", Vec3(x + 1.5, 0.0, 0.0)),
+                atom_payload("OG", "O", Vec3(x + 2.1, 1.28, 0.0)),
+                atom_payload("HG", "H", Vec3(x + 3.04, 1.28, 0.0)),
+            ),
         )
-        == 7
-    )
-    assert calls == ["count"]
+        alanine = residue_payload(
+            component_id="ALA",
+            residue_id=ResidueId(obstacle, 1),
+            atoms=(atom_payload("C", "C", Vec3(x + 2.1, 2.2, 0.5)),),
+        )
+        chains.extend(
+            (chain_payload(donor, (serine,)), chain_payload(obstacle, (alanine,)))
+        )
 
-
-def test_transform_reuses_accepted_candidate_parser_burden_count(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Accepted pre-untangle candidates should carry the measured parser count."""
-
-    tyr_id = ResidueId("A", 1)
-    obstacle_id = ResidueId("B", 1)
-    component_library = build_default_component_library()
-    structure = build_structure(
-        chains=(
-            chain_payload(
-                "A",
-                (
-                    residue_payload(
-                        component_id="TYR",
-                        residue_id=tyr_id,
-                        atoms=(
-                            atom_payload("CA", "C", Vec3(0.0, 0.0, 0.0)),
-                            atom_payload("CB", "C", Vec3(1.5, 0.0, 0.0)),
-                        ),
-                    ),
-                ),
-            ),
-            chain_payload(
-                "B",
-                (
-                    residue_payload(
-                        component_id="ALA",
-                        residue_id=obstacle_id,
-                        atoms=(atom_payload("C", "C", Vec3(5.0, 0.5, 0.3)),),
-                    ),
-                ),
-            ),
-        ),
-        source_format=FileFormat.PDB,
-    )
-    cluster = RDKitProximityBondCluster(
-        residue_ids=(tyr_id, obstacle_id),
-        bonds=(
-            RDKitProximityBondWitness(
-                atom_ref_1=AtomRef(tyr_id, "CB"),
-                atom_ref_2=AtomRef(obstacle_id, "C"),
-                element_1="C",
-                element_2="C",
-                is_known_component_bond=False,
-            ),
-        ),
-    )
+    structure = build_structure(chains=tuple(chains), source_format=FileFormat.PDB)
     snapshot = ProteinStructureSnapshot.from_structure(structure)
     atom_input = atom_input_from_local_scope_spec(
         snapshot,
-        LocalScopeSpec.from_residues(cluster.residue_ids),
+        LocalScopeSpec.from_residues(
+            tuple(r.residue_id for r in structure.constitution.residue_slots)
+        ),
         component_library=component_library,
     )
-    observed_baseline_counts: list[int | None] = []
-    observed_baseline_ranks: list[
-        parser_module._ParserWitnessPreUntangleCandidateRank | None
-    ] = []
-    observed_pdb_block_projectors: list[object | None] = []
-    observed_contact_basis_caches: list[
-        parser_module._ParserWitnessContactBasisCache
-    ] = []
-    observed_contact_assessment_bases: list[
-        parser_scoring_module.ParserWitnessContactAssessmentBasis
-    ] = []
-    sentinel_pdb_block_projector = prepare_rdkit_no_conect_pdb_block_projector(
-        structure
-    )
-    assert sentinel_pdb_block_projector is not None
-    accepted_score = parser_module.ParserWitnessPreUntangleScore(
-        unresolved_contact_count=0,
-        total_overlap_angstrom=0.0,
-        worst_overlap_angstrom=0.0,
-    )
-    accepted_rank = parser_module._ParserWitnessPreUntangleCandidateRank(
-        parser_extra_heavy_proximity_bond_count=3,
-        focus_near_covalent_contact_count=0,
-        focus_total_near_covalent_overlap_angstrom=0.0,
-        focus_clash_count=0,
-        target_score=accepted_score,
-        absolute_angle_degrees=30,
-        angle_degrees=30,
-    )
+    return ProteinTransformationContext.from_snapshot_atom_input(snapshot, atom_input)
 
-    def fake_candidate_builder(*_args, **kwargs):
-        observed_baseline_counts.append(
-            kwargs["baseline_extra_heavy_proximity_bond_count"]
+
+def test_transform_reuses_parser_and_contact_work_across_two_clusters() -> None:
+    library = build_default_component_library()
+    context = _serine_witnesses(library, pairs=2)
+    source = context.source_snapshot.structure
+    projector = prepare_rdkit_no_conect_pdb_block_projector(source)
+    assert (
+        len(
+            rdkit_no_conect_extra_proximity_bond_clusters(
+                source, component_library=library
+            )
         )
-        observed_baseline_ranks.append(kwargs["baseline_rank"])
-        observed_pdb_block_projectors.append(kwargs["pdb_block_projector"])
-        contact_basis_cache = kwargs["contact_basis_cache"]
-        observed_contact_basis_caches.append(contact_basis_cache)
-        observed_contact_assessment_bases.append(
-            contact_basis_cache.basis_for(structure, cluster)
-        )
-        if len(observed_baseline_counts) > 1:
-            return None
-
-        return parser_module._RankedRotatedSidechainCandidate(
-            candidate=parser_module.ParserWitnessPreUntangleCandidate(
-                structure=structure,
-                moved_atom_indices=(),
-                score=accepted_score,
-                parser_extra_heavy_proximity_bond_count=3,
-            ),
-            payload=_placeholder_rotated_payload(
-                structure,
-                tyr_id,
-                score=accepted_score,
-            ),
-            rank=accepted_rank,
-        )
-
-    monkeypatch.setattr(
-        parser_module,
-        "rdkit_no_conect_extra_proximity_bond_clusters",
-        lambda *_args, **_kwargs: (cluster, cluster),
-    )
-    monkeypatch.setattr(
-        parser_module,
-        "_build_ranked_parser_witness_pre_untangle_candidate",
-        fake_candidate_builder,
-    )
-    monkeypatch.setattr(
-        parser_module,
-        "prepare_rdkit_no_conect_pdb_block_projector",
-        lambda *_args, **_kwargs: pytest.fail(
-            "the injected projector should be reused"
-        ),
-    )
-    monkeypatch.setattr(
-        parser_module,
-        "_parser_extra_heavy_proximity_bond_count",
-        lambda *_args, **_kwargs: pytest.fail(
-            "accepted candidate count should not be recomputed"
-        ),
+        == 2
     )
 
-    parser_module.ParserWitnessPreUntangleTransformer(
-        component_library,
-        pdb_block_projector=sentinel_pdb_block_projector,
-    ).transform(
-        ProteinTransformationContext(
-            source_snapshot=snapshot,
-            atom_input=atom_input,
-            supporting_structures=(),
-        )
+    with (
+        patch.object(
+            parser_module,
+            "prepare_near_covalent_contact_basis",
+            wraps=parser_module.prepare_near_covalent_contact_basis,
+        ) as prepare_contacts,
+        patch.object(
+            parser_module,
+            "prepare_rdkit_no_conect_pdb_block_projector",
+            wraps=prepare_rdkit_no_conect_pdb_block_projector,
+        ) as prepare_projection,
+        patch.object(
+            parser_scoring_module,
+            "measure_rdkit_no_conect_extra_heavy_proximity_bond_count",
+            wraps=measure_rdkit_no_conect_extra_heavy_proximity_bond_count,
+        ) as measure,
+        patch.object(
+            ParserWitnessContactAssessmentBasis,
+            "assess",
+            autospec=True,
+            side_effect=ParserWitnessContactAssessmentBasis.assess,
+        ) as assess,
+    ):
+        result = parser_module.ParserWitnessPreUntangleTransformer(
+            library,
+            pdb_block_projector=projector,
+        ).transform(context)
+
+    assert not rdkit_no_conect_extra_proximity_bond_clusters(
+        result.structure, component_library=library
+    )
+    prepare_contacts.assert_called_once()
+    prepare_projection.assert_not_called()
+    probed = [call.args[0].geometry for call in measure.call_args_list]
+    assert result.structure.geometry in probed
+    assert source.geometry not in probed
+    assert len(probed) == len(set(probed))
+    assert all(
+        call.kwargs["known_bond_lookup"] is not None for call in measure.call_args_list
+    )
+    assert all(
+        call.kwargs["pdb_block_projector"] is not None
+        for call in measure.call_args_list
     )
 
-    assert observed_baseline_counts == [2, 3, 3]
-    assert observed_baseline_ranks[0] is None
-    assert observed_pdb_block_projectors == [
-        sentinel_pdb_block_projector,
-        sentinel_pdb_block_projector,
-        sentinel_pdb_block_projector,
+    # A parser count belongs to a pose; a contact assessment also depends on the focus.
+    assessed = [
+        (call.args[0].focus_residue_ids, call.args[1].geometry)
+        for call in assess.call_args_list
     ]
-    assert observed_contact_basis_caches[0] is observed_contact_basis_caches[1]
-    assert observed_contact_basis_caches[0] is observed_contact_basis_caches[2]
-    assert observed_contact_assessment_bases[0] == observed_contact_assessment_bases[1]
-    assert (
-        observed_contact_assessment_bases[0].near_covalent_basis
-        is observed_contact_assessment_bases[2].near_covalent_basis
-    )
-    assert (
-        observed_contact_assessment_bases[0].clash_basis
-        is observed_contact_assessment_bases[2].clash_basis
-    )
-    expected_baseline_rank = parser_module._ParserWitnessPreUntangleCandidateRank(
-        parser_extra_heavy_proximity_bond_count=3,
-        focus_near_covalent_contact_count=0,
-        focus_total_near_covalent_overlap_angstrom=0.0,
-        focus_clash_count=0,
-        target_score=accepted_score,
-        absolute_angle_degrees=0,
-        angle_degrees=0,
-    )
-    assert observed_baseline_ranks[1] == expected_baseline_rank
-    assert observed_baseline_ranks[2] is None
+    assert len({focus for focus, _ in assessed}) == 2
+    assert len(assessed) == len(set(assessed))
 
 
-def test_exhaustive_pre_untangle_defers_full_rank_to_minimum_parser_burden(
+def test_exhaustive_search_ranks_only_poses_with_minimum_parser_burden(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Parser-burden reduction should avoid ranking non-selectable candidates."""
-
-    tyr_id = ResidueId("A", 1)
-    obstacle_id = ResidueId("B", 1)
-    component_library = build_default_component_library()
-    structure = build_structure(
-        chains=(
-            chain_payload(
-                "A",
-                (
-                    residue_payload(
-                        component_id="TYR",
-                        residue_id=tyr_id,
-                        atoms=(
-                            atom_payload("CA", "C", Vec3(0.0, 0.0, 0.0)),
-                            atom_payload("CB", "C", Vec3(1.5, 0.0, 0.0)),
-                            atom_payload("CG", "C", Vec3(2.4, 0.5, 0.0)),
-                            atom_payload("OH", "O", Vec3(3.2, 0.5, 0.0)),
-                        ),
-                    ),
-                ),
-            ),
-            chain_payload(
-                "B",
-                (
-                    residue_payload(
-                        component_id="ALA",
-                        residue_id=obstacle_id,
-                        atoms=(atom_payload("C", "C", Vec3(3.2, 0.5, 0.2)),),
-                    ),
-                ),
-            ),
-        ),
-        source_format=FileFormat.PDB,
-    )
-    cluster = RDKitProximityBondCluster(
-        residue_ids=(tyr_id, obstacle_id),
-        bonds=(
-            RDKitProximityBondWitness(
-                atom_ref_1=AtomRef(tyr_id, "OH"),
-                atom_ref_2=AtomRef(obstacle_id, "C"),
-                element_1="O",
-                element_2="C",
-                is_known_component_bond=False,
-            ),
-        ),
-    )
-    tyr_site = structure.constitution.residue_or_ligand(tyr_id)
-    assert tyr_site is not None
-    plan = parser_module._SidechainRootRotationPlan(
-        residue_site=tyr_site,
-        residue_geometry=structure.residue_geometry(
-            structure.constitution.residue_index(tyr_id)
-        ),
-        residue_index=structure.constitution.residue_index(tyr_id),
-        axis_atom_names=("CA", "CB"),
-        rotating_atom_names=frozenset({"CG", "OH"}),
-        formal_charge_by_atom_name=(),
-    )
-    baseline_score = parser_module.ParserWitnessPreUntangleScore(
-        unresolved_contact_count=3,
-        total_overlap_angstrom=3.0,
-        worst_overlap_angstrom=1.0,
-    )
-    improved_score = parser_module.ParserWitnessPreUntangleScore(
-        unresolved_contact_count=1,
-        total_overlap_angstrom=1.0,
-        worst_overlap_angstrom=1.0,
-    )
-    baseline_rank = parser_module._ParserWitnessPreUntangleCandidateRank(
-        parser_extra_heavy_proximity_bond_count=4,
-        focus_near_covalent_contact_count=0,
-        focus_total_near_covalent_overlap_angstrom=0.0,
-        focus_clash_count=0,
-        target_score=baseline_score,
-        absolute_angle_degrees=0,
-        angle_degrees=0,
-    )
-    parser_counts = iter((3, 1, 2))
-    ranked_parser_counts: list[int] = []
-
-    def fake_payload_builder(*_args, **kwargs):
-        return _placeholder_rotated_payload(
-            structure,
-            tyr_id,
-            score=improved_score,
-            angle_degrees=kwargs["angle_degrees"],
-        )
-
-    def fake_rank_builder(*_args, **kwargs):
-        parser_count = kwargs["parser_extra_heavy_proximity_bond_count"]
-        ranked_parser_counts.append(parser_count)
-        return parser_module._ParserWitnessPreUntangleCandidateRank(
-            parser_extra_heavy_proximity_bond_count=parser_count,
-            focus_near_covalent_contact_count=0,
-            focus_total_near_covalent_overlap_angstrom=0.0,
-            focus_clash_count=0,
-            target_score=improved_score,
-            absolute_angle_degrees=abs(kwargs["angle_degrees"]),
-            angle_degrees=kwargs["angle_degrees"],
-        )
-
-    monkeypatch.setattr(
-        parser_module,
-        "_build_rotated_sidechain_payload",
-        fake_payload_builder,
+    library = build_default_component_library()
+    context = _serine_witnesses(library, pairs=1)
+    snapshot = context.source_snapshot
+    (cluster,) = rdkit_no_conect_extra_proximity_bond_clusters(
+        snapshot.structure, component_library=library
     )
     monkeypatch.setattr(
-        parser_module,
-        "_parser_extra_heavy_proximity_bond_count",
-        lambda *_args, **_kwargs: next(parser_counts),
-    )
-    monkeypatch.setattr(
-        parser_module,
-        "_parser_witness_pre_untangle_candidate_rank",
-        fake_rank_builder,
+        parser_module, "PARSER_WITNESS_PRE_UNTANGLE_PRIMARY_ANGLE_DEGREES", ()
     )
 
-    candidates = parser_module._ranked_parser_witness_pre_untangle_candidates(
-        structure,
-        plans=(plan,),
-        angle_degrees_group=(-30, 30, 60),
-        exhaustive=True,
-        scoring_context=parser_module._parser_witness_scoring_context(
-            structure,
+    with (
+        patch.object(
+            parser_scoring_module,
+            "measure_rdkit_no_conect_extra_heavy_proximity_bond_count",
+            wraps=measure_rdkit_no_conect_extra_heavy_proximity_bond_count,
+        ) as measure,
+        patch.object(
+            ParserWitnessContactAssessmentBasis,
+            "assess",
+            autospec=True,
+            side_effect=ParserWitnessContactAssessmentBasis.assess,
+        ) as assess,
+    ):
+        candidate = build_parser_witness_pre_untangle_candidate(
+            snapshot,
+            context.atom_input,
             cluster,
-        ),
-        cluster=cluster,
-        baseline_score=baseline_score,
-        baseline_rank=baseline_rank,
-        component_library=component_library,
-        clash_basis=None,
-        known_bond_lookup=None,
-        pdb_block_projector=None,
-    )
-
-    assert len(candidates) == 1
-    assert candidates[0].rank.parser_extra_heavy_proximity_bond_count == 1
-    assert ranked_parser_counts == [1]
-
-
-def test_parser_extra_heavy_proximity_bond_count_accepts_known_bond_lookup(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Pre-untangle parser counts should reuse coordinate-invariant topology facts."""
-
-    component_library = build_default_component_library()
-    structure = build_structure(
-        chains=(
-            chain_payload(
-                "A",
-                (
-                    residue_payload(
-                        component_id="ALA",
-                        residue_id=ResidueId("A", 1),
-                        atoms=(
-                            atom_payload("N", "N", Vec3(0.0, 0.0, 0.0)),
-                            atom_payload("CA", "C", Vec3(1.0, 0.0, 0.0)),
-                        ),
-                    ),
-                ),
-            ),
-        ),
-        source_format=FileFormat.PDB,
-    )
-    known_bond_lookup = parser_module.prepare_rdkit_no_conect_known_bond_lookup(
-        structure,
-        component_library=component_library,
-    )
-    observed_known_bond_lookups: list[parser_module.RDKitKnownBondLookup | None] = []
-
-    def fake_measure(*_args, **kwargs):
-        observed_known_bond_lookups.append(kwargs["known_bond_lookup"])
-        return 9
-
-    monkeypatch.setattr(
-        parser_scoring_module,
-        "measure_rdkit_no_conect_extra_heavy_proximity_bond_count",
-        fake_measure,
-    )
-
-    assert (
-        parser_module._parser_extra_heavy_proximity_bond_count(
-            structure,
-            component_library=component_library,
-            known_bond_lookup=known_bond_lookup,
+            component_library=library,
+            baseline_extra_heavy_proximity_bond_count=len(cluster.bonds),
         )
-        == 9
-    )
-    assert observed_known_bond_lookups == [known_bond_lookup]
 
-
-def test_parser_extra_heavy_proximity_bond_count_accepts_pdb_projector(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Pre-untangle parser counts should reuse coordinate-only PDB projection."""
-
-    component_library = build_default_component_library()
-    structure = build_structure(
-        chains=(
-            chain_payload(
-                "A",
-                (
-                    residue_payload(
-                        component_id="ALA",
-                        residue_id=ResidueId("A", 1),
-                        atoms=(
-                            atom_payload("N", "N", Vec3(0.0, 0.0, 0.0)),
-                            atom_payload("CA", "C", Vec3(1.0, 0.0, 0.0)),
-                        ),
-                    ),
-                ),
-            ),
-        ),
-        source_format=FileFormat.PDB,
-    )
-    pdb_block_projector = parser_module.prepare_rdkit_no_conect_pdb_block_projector(
-        structure,
-    )
-    observed_pdb_block_projectors: list[
-        parser_module.RDKitNoConectPDBBlockProjector | None
-    ] = []
-
-    def fake_measure(*_args, **kwargs):
-        observed_pdb_block_projectors.append(kwargs["pdb_block_projector"])
-        return 9
-
-    monkeypatch.setattr(
-        parser_scoring_module,
-        "measure_rdkit_no_conect_extra_heavy_proximity_bond_count",
-        fake_measure,
-    )
-
-    assert (
-        parser_module._parser_extra_heavy_proximity_bond_count(
-            structure,
-            component_library=component_library,
-            pdb_block_projector=pdb_block_projector,
+    burdens = {
+        call.args[0].geometry: measure_rdkit_no_conect_extra_heavy_proximity_bond_count(
+            call.args[0],
+            component_library=library,
         )
-        == 9
+        for call in measure.call_args_list
+    }
+    assert set(burdens.values()) == {0, 1}
+    assert snapshot.structure.geometry not in burdens
+    ranked = {call.args[1].geometry for call in assess.call_args_list}
+    assert ranked - {snapshot.structure.geometry} == {
+        pose for pose, count in burdens.items() if count == 0
+    }
+    assert candidate is not None
+    assert (
+        candidate.parser_extra_heavy_proximity_bond_count
+        == burdens[candidate.structure.geometry]
+        == 0
     )
-    assert observed_pdb_block_projectors == [pdb_block_projector]
+    assert candidate.score < parser_witness_pre_untangle_score(
+        snapshot.structure, cluster
+    )
 
 
 @pytest.mark.parametrize("angle_degrees", (-30, 0, 30))
@@ -836,7 +550,7 @@ def test_parser_witness_contact_basis_preserves_candidate_rank(
         clash_context,
         focus_residue_ids=focus_residue_ids,
     )
-    expected_rank = parser_module._ParserWitnessPreUntangleCandidateRank(
+    expected_rank = ParserWitnessPreUntangleCandidateRank(
         parser_extra_heavy_proximity_bond_count=1,
         focus_near_covalent_contact_count=len(near_covalent_contacts),
         focus_total_near_covalent_overlap_angstrom=sum(
@@ -847,12 +561,10 @@ def test_parser_witness_contact_basis_preserves_candidate_rank(
         absolute_angle_degrees=abs(angle_degrees),
         angle_degrees=angle_degrees,
     )
-    contact_assessment_basis = (
-        parser_scoring_module.ParserWitnessContactAssessmentBasis.prepare(
-            structure,
-            cluster,
-            component_library=component_library,
-        )
+    contact_assessment_basis = ParserWitnessContactAssessmentBasis.prepare(
+        structure,
+        cluster,
+        component_library=component_library,
     )
     observed = contact_assessment_basis.assess(
         structure, component_library=component_library
@@ -886,13 +598,11 @@ def test_parser_witness_contact_basis_rejects_mismatched_cluster_and_basis() -> 
         structure,
         component_library=component_library,
     )
-    contact_assessment_basis = (
-        parser_scoring_module.ParserWitnessContactAssessmentBasis.prepare(
-            structure,
-            cluster,
-            component_library=component_library,
-            clash_basis=clash_basis,
-        )
+    contact_assessment_basis = ParserWitnessContactAssessmentBasis.prepare(
+        structure,
+        cluster,
+        component_library=component_library,
+        clash_basis=clash_basis,
     )
     target_score = parser_witness_pre_untangle_score(structure, cluster)
     mismatched_cluster = RDKitProximityBondCluster(
@@ -926,40 +636,6 @@ def test_parser_witness_contact_basis_rejects_mismatched_cluster_and_basis() -> 
             contact_assessment_basis=contact_assessment_basis,
             parser_extra_heavy_proximity_bond_count=1,
         )
-
-
-def test_parser_witness_search_session_prepares_contact_basis_once(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """One cluster search should reuse coordinate-independent contact facts."""
-
-    structure, cluster = _parser_witness_contact_fixture()
-    component_library = build_default_component_library()
-    preparation_count = 0
-    original_prepare = parser_scoring_module.prepare_near_covalent_contact_basis
-
-    def counted_prepare(*args, **kwargs):
-        nonlocal preparation_count
-        preparation_count += 1
-        return original_prepare(*args, **kwargs)
-
-    monkeypatch.setattr(
-        parser_scoring_module,
-        "prepare_near_covalent_contact_basis",
-        counted_prepare,
-    )
-    session = parser_module._ParserWitnessPreUntangleSearchSession(
-        snapshot=ProteinStructureSnapshot.from_structure(structure),
-        atom_input=None,
-        cluster=cluster,
-        component_library=component_library,
-    )
-
-    first_basis = session.resolved_contact_assessment_basis()
-    second_basis = session.resolved_contact_assessment_basis()
-
-    assert second_basis is first_basis
-    assert preparation_count == 1
 
 
 def test_transform_does_not_prepare_contact_basis_without_rotation_plan(
@@ -1054,33 +730,4 @@ def _parser_witness_contact_fixture() -> tuple[
                 is_known_component_bond=False,
             ),
         ),
-    )
-
-
-def _placeholder_rotated_payload(
-    structure: ProteinStructure,
-    residue_id: ResidueId,
-    *,
-    score: parser_module.ParserWitnessPreUntangleScore,
-    angle_degrees: int = 0,
-) -> parser_module._RotatedSidechainPayload:
-    """Return a minimal rotated payload for pre-untangle internal tests."""
-
-    residue_site = structure.constitution.residue_or_ligand(residue_id)
-    assert residue_site is not None
-    residue_index = structure.constitution.residue_index(residue_id)
-    residue_geometry = structure.residue_geometry(residue_index)
-    return parser_module._RotatedSidechainPayload(
-        plan=parser_module._SidechainRootRotationPlan(
-            residue_site=residue_site,
-            residue_geometry=residue_geometry,
-            residue_index=residue_index,
-            axis_atom_names=("CA", "CB"),
-            rotating_atom_names=frozenset(),
-            formal_charge_by_atom_name=(),
-        ),
-        angle_degrees=angle_degrees,
-        residue_geometry=residue_geometry,
-        moved_atom_names=(),
-        score=score,
     )

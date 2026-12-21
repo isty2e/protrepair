@@ -1,7 +1,6 @@
 """Topology-preserving pre-untangle for parser-witness local refinement."""
 
-from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from protrepair.chemistry.component.library import ComponentLibrary
 from protrepair.diagnostics.clashes import (
@@ -15,20 +14,15 @@ from protrepair.diagnostics.near_covalent import (
 from protrepair.diagnostics.parser_readability import (
     RDKitKnownBondLookup,
     RDKitProximityBondCluster,
-    RDKitProximityBondWitness,
     prepare_rdkit_no_conect_known_bond_lookup,
     rdkit_no_conect_extra_proximity_bond_clusters,
 )
-from protrepair.geometry import Vec3
 from protrepair.io.pdb_projection import (
     RDKitNoConectPDBBlockProjector,
     prepare_rdkit_no_conect_pdb_block_projector,
 )
 from protrepair.scope import ResidueSetScope
 from protrepair.structure.aggregate import ProteinStructure
-from protrepair.structure.constitution import ResidueSite
-from protrepair.structure.geometry import ResidueGeometry
-from protrepair.structure.labels import AtomRef, ResidueId
 from protrepair.structure.snapshot import ProteinStructureSnapshot
 from protrepair.transformer.atom_input import AtomInput
 from protrepair.transformer.base import DeterministicContextOperation
@@ -38,13 +32,10 @@ from protrepair.transformer.discrete import (
 )
 from protrepair.transformer.discrete.parser_witness_pre_untangle_scoring import (
     ParserWitnessContactAssessmentBasis,
-    atom_ref_position_from_scoring_context,
-    materialized_atom_ref_position,
     parser_extra_heavy_proximity_bond_count_for_structure,
     parser_witness_pre_untangle_candidate_rank,
     parser_witness_pre_untangle_score_from_context,
     parser_witness_scoring_context,
-    parser_witness_target_distance_angstrom,
 )
 from protrepair.transformer.discrete.parser_witness_pre_untangle_types import (
     MeasuredRotatedSidechainCandidate,
@@ -57,9 +48,6 @@ from protrepair.transformer.discrete.parser_witness_pre_untangle_types import (
     SidechainRootRotationPlan,
 )
 
-BACKBONE_ATOM_NAMES = frozenset({"N", "CA", "C", "O", "OXT"})
-SIDECHAIN_ROOT_AXIS_ATOM_NAMES = ("CA", "CB")
-PARSER_WITNESS_PRE_UNTANGLE_COVALENT_MARGIN_ANGSTROM = 0.45
 PARSER_WITNESS_PRE_UNTANGLE_PRIMARY_ANGLE_DEGREES = (-30, 30, -20, 20, -10, 10)
 PARSER_WITNESS_PRE_UNTANGLE_EXTENDED_ANGLE_DEGREES = (
     -90,
@@ -71,19 +59,7 @@ PARSER_WITNESS_PRE_UNTANGLE_EXTENDED_ANGLE_DEGREES = (
     -45,
     45,
 )
-PARSER_WITNESS_PRE_UNTANGLE_ANGLE_DEGREES = (
-    PARSER_WITNESS_PRE_UNTANGLE_PRIMARY_ANGLE_DEGREES
-    + PARSER_WITNESS_PRE_UNTANGLE_EXTENDED_ANGLE_DEGREES
-)
 PARSER_WITNESS_PRE_UNTANGLE_MAX_PASSES = 3
-
-
-_MeasuredRotatedSidechainCandidate = MeasuredRotatedSidechainCandidate
-_ParserWitnessPreUntangleCandidateRank = ParserWitnessPreUntangleCandidateRank
-_ParserWitnessScoringContext = ParserWitnessScoringContext
-_RankedRotatedSidechainCandidate = RankedRotatedSidechainCandidate
-_RotatedSidechainPayload = RotatedSidechainPayload
-_SidechainRootRotationPlan = SidechainRootRotationPlan
 
 
 @dataclass(slots=True)
@@ -140,12 +116,12 @@ class _ParserWitnessPreUntangleSearchSession:
     """Private search session for one parser-witness cluster and baseline."""
 
     snapshot: ProteinStructureSnapshot
-    atom_input: AtomInput | None
+    atom_input: AtomInput
     cluster: RDKitProximityBondCluster
     component_library: ComponentLibrary
     clash_basis: ClashDetectionBasis | None = None
     baseline_extra_heavy_proximity_bond_count: int | None = None
-    baseline_rank: _ParserWitnessPreUntangleCandidateRank | None = None
+    baseline_rank: ParserWitnessPreUntangleCandidateRank | None = None
     known_bond_lookup: RDKitKnownBondLookup | None = None
     pdb_block_projector: RDKitNoConectPDBBlockProjector | None = None
     contact_basis_cache: _ParserWitnessContactBasisCache | None = field(
@@ -155,6 +131,7 @@ class _ParserWitnessPreUntangleSearchSession:
     )
     contact_assessment_basis: ParserWitnessContactAssessmentBasis | None = field(
         default=None,
+        init=False,
         repr=False,
         compare=False,
     )
@@ -187,13 +164,10 @@ class _ParserWitnessPreUntangleSearchSession:
 
         return contact_assessment_basis
 
-    def build_ranked_candidate(self) -> _RankedRotatedSidechainCandidate | None:
+    def build_ranked_candidate(self) -> RankedRotatedSidechainCandidate | None:
         """Return the best ranked torsion move for this search session."""
 
         atom_input = self.atom_input
-        if atom_input is None:
-            return None
-
         if not _context_can_pre_untangle_parser_witness(atom_input):
             return None
 
@@ -201,14 +175,12 @@ class _ParserWitnessPreUntangleSearchSession:
         if not set(self.cluster.residue_ids) <= selected_residue_ids:
             return None
 
-        scoring_context = _parser_witness_scoring_context(
+        scoring_context = parser_witness_scoring_context(
             self.snapshot.structure,
             self.cluster,
         )
-        baseline_score = _parser_witness_pre_untangle_score_from_context(
-            scoring_context
-        )
-        plans = _deduplicated_sidechain_root_rotation_plans(
+        baseline_score = parser_witness_pre_untangle_score_from_context(scoring_context)
+        plans = parser_materialization.deduplicated_sidechain_root_rotation_plans(
             self.snapshot.structure,
             self.cluster,
             component_library=self.component_library,
@@ -229,20 +201,13 @@ class _ParserWitnessPreUntangleSearchSession:
                 True,
             ),
         ):
-            candidates = _ranked_parser_witness_pre_untangle_candidates(
-                self.snapshot.structure,
+            candidates = self.ranked_candidates_for_angle_group(
                 plans=plans,
                 angle_degrees_group=angle_degrees_group,
                 exhaustive=exhaustive,
                 scoring_context=scoring_context,
-                cluster=self.cluster,
                 baseline_score=baseline_score,
                 baseline_rank=baseline_rank,
-                component_library=self.component_library,
-                clash_basis=self.clash_basis,
-                known_bond_lookup=self.known_bond_lookup,
-                pdb_block_projector=self.pdb_block_projector,
-                _session=self,
             )
             if candidates:
                 return min(
@@ -260,7 +225,7 @@ class _ParserWitnessPreUntangleSearchSession:
         self,
         *,
         baseline_score: ParserWitnessPreUntangleScore,
-    ) -> _ParserWitnessPreUntangleCandidateRank:
+    ) -> ParserWitnessPreUntangleCandidateRank:
         """Return the baseline rank for this pass and target score."""
 
         if (
@@ -281,13 +246,13 @@ class _ParserWitnessPreUntangleSearchSession:
     def ranked_candidates_for_angle_group(
         self,
         *,
-        plans: tuple[_SidechainRootRotationPlan, ...],
+        plans: tuple[SidechainRootRotationPlan, ...],
         angle_degrees_group: tuple[int, ...],
         exhaustive: bool,
-        scoring_context: _ParserWitnessScoringContext,
+        scoring_context: ParserWitnessScoringContext,
         baseline_score: ParserWitnessPreUntangleScore,
-        baseline_rank: _ParserWitnessPreUntangleCandidateRank,
-    ) -> tuple[_RankedRotatedSidechainCandidate, ...]:
+        baseline_rank: ParserWitnessPreUntangleCandidateRank,
+    ) -> tuple[RankedRotatedSidechainCandidate, ...]:
         """Return safe ranked pre-untangle candidates for one angle group."""
 
         payloads = self.improved_payloads_for_angle_group(
@@ -320,12 +285,18 @@ class _ParserWitnessPreUntangleSearchSession:
         if not measured_candidates:
             return ()
 
-        rankable_candidates = self.rankable_minimum_parser_burden_candidates(
-            measured_candidates,
-            baseline_rank=baseline_rank,
+        minimum_burden = min(
+            measured.parser_extra_heavy_proximity_bond_count
+            for measured in measured_candidates
         )
-        candidates: list[_RankedRotatedSidechainCandidate] = []
-        for measured_candidate in rankable_candidates:
+        candidates: list[RankedRotatedSidechainCandidate] = []
+        for measured_candidate in measured_candidates:
+            if (
+                measured_candidate.parser_extra_heavy_proximity_bond_count
+                != minimum_burden
+            ):
+                continue
+
             candidate = measured_candidate.candidate
             payload = measured_candidate.payload
             candidate_rank = self.rank_structure(
@@ -340,11 +311,9 @@ class _ParserWitnessPreUntangleSearchSession:
                 continue
 
             candidates.append(
-                _RankedRotatedSidechainCandidate(
-                    candidate=ParserWitnessPreUntangleCandidate(
-                        structure=candidate.structure,
-                        moved_atom_indices=candidate.moved_atom_indices,
-                        score=candidate.score,
+                RankedRotatedSidechainCandidate(
+                    candidate=replace(
+                        candidate,
                         parser_extra_heavy_proximity_bond_count=(
                             candidate_rank.parser_extra_heavy_proximity_bond_count
                         ),
@@ -359,18 +328,17 @@ class _ParserWitnessPreUntangleSearchSession:
     def improved_payloads_for_angle_group(
         self,
         *,
-        plans: tuple[_SidechainRootRotationPlan, ...],
+        plans: tuple[SidechainRootRotationPlan, ...],
         angle_degrees_group: tuple[int, ...],
-        scoring_context: _ParserWitnessScoringContext,
+        scoring_context: ParserWitnessScoringContext,
         baseline_score: ParserWitnessPreUntangleScore,
-    ) -> tuple[_RotatedSidechainPayload, ...]:
+    ) -> tuple[RotatedSidechainPayload, ...]:
         """Return rotated payloads that improve the target witness score."""
 
-        payloads: list[_RotatedSidechainPayload] = []
+        payloads: list[RotatedSidechainPayload] = []
         for plan in plans:
             for angle_degrees in angle_degrees_group:
-                payload = _build_rotated_sidechain_payload(
-                    self.snapshot.structure,
+                payload = parser_materialization.build_rotated_sidechain_payload(
                     scoring_context,
                     plan,
                     angle_degrees=angle_degrees,
@@ -384,15 +352,15 @@ class _ParserWitnessPreUntangleSearchSession:
 
     def measured_candidates_not_worse_than_baseline(
         self,
-        payloads: tuple[_RotatedSidechainPayload, ...],
+        payloads: tuple[RotatedSidechainPayload, ...],
         *,
-        baseline_rank: _ParserWitnessPreUntangleCandidateRank,
-    ) -> tuple[_MeasuredRotatedSidechainCandidate, ...]:
+        baseline_rank: ParserWitnessPreUntangleCandidateRank,
+    ) -> tuple[MeasuredRotatedSidechainCandidate, ...]:
         """Materialize payloads and keep those not worsening parser burden."""
 
-        measured_candidates: list[_MeasuredRotatedSidechainCandidate] = []
+        measured_candidates: list[MeasuredRotatedSidechainCandidate] = []
         for payload in payloads:
-            candidate = _materialize_rotated_sidechain_candidate(
+            candidate = parser_materialization.materialize_rotated_sidechain_candidate(
                 self.snapshot.structure,
                 payload,
             )
@@ -406,7 +374,7 @@ class _ParserWitnessPreUntangleSearchSession:
                 continue
 
             measured_candidates.append(
-                _MeasuredRotatedSidechainCandidate(
+                MeasuredRotatedSidechainCandidate(
                     candidate=candidate,
                     payload=payload,
                     parser_extra_heavy_proximity_bond_count=(
@@ -417,29 +385,6 @@ class _ParserWitnessPreUntangleSearchSession:
 
         return tuple(measured_candidates)
 
-    def rankable_minimum_parser_burden_candidates(
-        self,
-        measured_candidates: tuple[_MeasuredRotatedSidechainCandidate, ...],
-        *,
-        baseline_rank: _ParserWitnessPreUntangleCandidateRank,
-    ) -> tuple[_MeasuredRotatedSidechainCandidate, ...]:
-        """Return candidates worth full ranking after parser-burden measurement."""
-
-        minimum_parser_extra_heavy_proximity_bond_count = min(
-            candidate.parser_extra_heavy_proximity_bond_count
-            for candidate in measured_candidates
-        )
-        return tuple(
-            candidate
-            for candidate in measured_candidates
-            if (
-                minimum_parser_extra_heavy_proximity_bond_count
-                == baseline_rank.parser_extra_heavy_proximity_bond_count
-                or candidate.parser_extra_heavy_proximity_bond_count
-                == minimum_parser_extra_heavy_proximity_bond_count
-            )
-        )
-
     def rank_structure(
         self,
         structure: ProteinStructure,
@@ -447,10 +392,10 @@ class _ParserWitnessPreUntangleSearchSession:
         target_score: ParserWitnessPreUntangleScore,
         angle_degrees: int,
         parser_extra_heavy_proximity_bond_count: int | None = None,
-    ) -> _ParserWitnessPreUntangleCandidateRank:
+    ) -> ParserWitnessPreUntangleCandidateRank:
         """Return whole-candidate rank for one materialized structure."""
 
-        return _parser_witness_pre_untangle_candidate_rank(
+        return parser_witness_pre_untangle_candidate_rank(
             structure,
             self.cluster,
             target_score=target_score,
@@ -468,7 +413,7 @@ class _ParserWitnessPreUntangleSearchSession:
     def parser_burden(self, structure: ProteinStructure) -> int:
         """Return whole-structure parser proximity burden for one candidate."""
 
-        return _parser_extra_heavy_proximity_bond_count(
+        return parser_extra_heavy_proximity_bond_count_for_structure(
             structure,
             component_library=self.component_library,
             known_bond_lookup=self.known_bond_lookup,
@@ -501,13 +446,11 @@ class ParserWitnessPreUntangleTransformer(
         if not _context_can_pre_untangle_parser_witness(context.atom_input):
             return False
 
-        return bool(
-            _eligible_parser_witness_clusters(
-                context.source_snapshot.structure,
-                context.atom_input,
-                component_library=self._component_library,
-            )
+        clusters = rdkit_no_conect_extra_proximity_bond_clusters(
+            context.source_snapshot.structure.without_waters(),
+            component_library=self._component_library,
         )
+        return bool(_eligible_parser_witness_clusters(clusters, context.atom_input))
 
     def transform(
         self,
@@ -530,7 +473,7 @@ class ParserWitnessPreUntangleTransformer(
             component_library=self._component_library,
             pdb_block_projector=pdb_block_projector,
         )
-        clusters = _eligible_parser_witness_clusters_from_candidates(
+        clusters = _eligible_parser_witness_clusters(
             parser_witness_clusters,
             context.atom_input,
         )
@@ -550,12 +493,12 @@ class ParserWitnessPreUntangleTransformer(
         )
         working_snapshot = context.source_snapshot
         for cluster in clusters:
-            baseline_rank: _ParserWitnessPreUntangleCandidateRank | None = None
+            baseline_rank: ParserWitnessPreUntangleCandidateRank | None = None
             for _ in range(PARSER_WITNESS_PRE_UNTANGLE_MAX_PASSES):
-                ranked_candidate = _build_ranked_parser_witness_pre_untangle_candidate(
-                    working_snapshot,
-                    context.atom_input,
-                    cluster,
+                ranked_candidate = _ParserWitnessPreUntangleSearchSession(
+                    snapshot=working_snapshot,
+                    atom_input=context.atom_input,
+                    cluster=cluster,
                     component_library=self._component_library,
                     clash_basis=self._clash_basis,
                     contact_basis_cache=contact_basis_cache,
@@ -565,28 +508,19 @@ class ParserWitnessPreUntangleTransformer(
                     baseline_rank=baseline_rank,
                     known_bond_lookup=known_bond_lookup,
                     pdb_block_projector=pdb_block_projector,
-                )
+                ).build_ranked_candidate()
                 if ranked_candidate is None:
                     break
 
-                candidate = ranked_candidate.candidate
-                working_snapshot = working_snapshot.with_structure(candidate.structure)
-                baseline_rank = _baseline_rank_from_accepted_candidate_rank(
-                    ranked_candidate.rank
+                working_snapshot = working_snapshot.with_structure(
+                    ranked_candidate.candidate.structure
                 )
-                if candidate.parser_extra_heavy_proximity_bond_count is None:
-                    baseline_extra_heavy_proximity_bond_count = (
-                        _parser_extra_heavy_proximity_bond_count(
-                            working_snapshot.structure,
-                            component_library=self._component_library,
-                            known_bond_lookup=known_bond_lookup,
-                            pdb_block_projector=pdb_block_projector,
-                        )
-                    )
-                    continue
-
+                # The accepted pose is the zero-angle baseline for the next pass.
+                baseline_rank = replace(
+                    ranked_candidate.rank, absolute_angle_degrees=0, angle_degrees=0
+                )
                 baseline_extra_heavy_proximity_bond_count = (
-                    candidate.parser_extra_heavy_proximity_bond_count
+                    baseline_rank.parser_extra_heavy_proximity_bond_count
                 )
 
         return working_snapshot
@@ -603,153 +537,20 @@ def build_parser_witness_pre_untangle_candidate(
 ) -> ParserWitnessPreUntangleCandidate | None:
     """Return the best single torsion move for one parser-witness cluster."""
 
-    ranked_candidate = _build_ranked_parser_witness_pre_untangle_candidate(
-        snapshot,
-        atom_input,
-        cluster,
-        component_library=component_library,
-        clash_basis=clash_basis,
-        baseline_extra_heavy_proximity_bond_count=(
-            baseline_extra_heavy_proximity_bond_count
-        ),
-    )
-    if ranked_candidate is None:
-        return None
-
-    return ranked_candidate.candidate
-
-
-def _build_ranked_parser_witness_pre_untangle_candidate(
-    snapshot: ProteinStructureSnapshot,
-    atom_input: AtomInput,
-    cluster: RDKitProximityBondCluster,
-    *,
-    component_library: ComponentLibrary,
-    clash_basis: ClashDetectionBasis | None = None,
-    contact_basis_cache: _ParserWitnessContactBasisCache | None = None,
-    contact_assessment_basis: ParserWitnessContactAssessmentBasis | None = None,
-    baseline_extra_heavy_proximity_bond_count: int | None = None,
-    baseline_rank: _ParserWitnessPreUntangleCandidateRank | None = None,
-    known_bond_lookup: RDKitKnownBondLookup | None = None,
-    pdb_block_projector: RDKitNoConectPDBBlockProjector | None = None,
-) -> _RankedRotatedSidechainCandidate | None:
-    """Return the best ranked torsion move for one parser-witness cluster."""
-
-    return _ParserWitnessPreUntangleSearchSession(
+    ranked_candidate = _ParserWitnessPreUntangleSearchSession(
         snapshot=snapshot,
         atom_input=atom_input,
         cluster=cluster,
         component_library=component_library,
         clash_basis=clash_basis,
-        contact_basis_cache=contact_basis_cache,
-        contact_assessment_basis=contact_assessment_basis,
         baseline_extra_heavy_proximity_bond_count=(
             baseline_extra_heavy_proximity_bond_count
         ),
-        baseline_rank=baseline_rank,
-        known_bond_lookup=known_bond_lookup,
-        pdb_block_projector=pdb_block_projector,
     ).build_ranked_candidate()
+    if ranked_candidate is None:
+        return None
 
-
-def _deduplicated_sidechain_root_rotation_plans(
-    structure: ProteinStructure,
-    cluster: RDKitProximityBondCluster,
-    *,
-    component_library: ComponentLibrary,
-) -> tuple[_SidechainRootRotationPlan, ...]:
-    """Return at most one CA-CB sidechain rotation plan per residue."""
-
-    return parser_materialization.deduplicated_sidechain_root_rotation_plans(
-        structure,
-        cluster,
-        component_library=component_library,
-    )
-
-
-def _ranked_parser_witness_pre_untangle_candidates(
-    structure: ProteinStructure,
-    *,
-    plans: tuple[_SidechainRootRotationPlan, ...],
-    angle_degrees_group: tuple[int, ...],
-    exhaustive: bool,
-    scoring_context: _ParserWitnessScoringContext,
-    cluster: RDKitProximityBondCluster,
-    baseline_score: ParserWitnessPreUntangleScore,
-    baseline_rank: _ParserWitnessPreUntangleCandidateRank,
-    component_library: ComponentLibrary,
-    clash_basis: ClashDetectionBasis | None,
-    known_bond_lookup: RDKitKnownBondLookup | None,
-    pdb_block_projector: RDKitNoConectPDBBlockProjector | None,
-    _session: _ParserWitnessPreUntangleSearchSession | None = None,
-) -> tuple[_RankedRotatedSidechainCandidate, ...]:
-    """Return safe ranked pre-untangle candidates for one angle group."""
-
-    if _session is None:
-        _session = _ParserWitnessPreUntangleSearchSession(
-            snapshot=ProteinStructureSnapshot.from_structure(structure),
-            atom_input=None,
-            cluster=cluster,
-            component_library=component_library,
-            clash_basis=clash_basis,
-            known_bond_lookup=known_bond_lookup,
-            pdb_block_projector=pdb_block_projector,
-        )
-
-    return _session.ranked_candidates_for_angle_group(
-        plans=plans,
-        angle_degrees_group=angle_degrees_group,
-        exhaustive=exhaustive,
-        scoring_context=scoring_context,
-        baseline_score=baseline_score,
-        baseline_rank=baseline_rank,
-    )
-
-
-def _baseline_rank_from_accepted_candidate_rank(
-    rank: _ParserWitnessPreUntangleCandidateRank,
-) -> _ParserWitnessPreUntangleCandidateRank:
-    """Return an accepted candidate rank normalized for the next baseline state."""
-
-    return _ParserWitnessPreUntangleCandidateRank(
-        parser_extra_heavy_proximity_bond_count=(
-            rank.parser_extra_heavy_proximity_bond_count
-        ),
-        focus_near_covalent_contact_count=rank.focus_near_covalent_contact_count,
-        focus_total_near_covalent_overlap_angstrom=(
-            rank.focus_total_near_covalent_overlap_angstrom
-        ),
-        focus_clash_count=rank.focus_clash_count,
-        target_score=rank.target_score,
-        absolute_angle_degrees=0,
-        angle_degrees=0,
-    )
-
-
-def parser_witness_pre_untangle_score(
-    structure: ProteinStructure,
-    cluster: RDKitProximityBondCluster,
-) -> ParserWitnessPreUntangleScore:
-    """Return unresolved false-proximity score for one witness cluster."""
-
-    return parser_witness_pre_untangle_score_from_context(
-        parser_witness_scoring_context(structure, cluster)
-    )
-
-
-def _parser_witness_pre_untangle_score_from_context(
-    scoring_context: _ParserWitnessScoringContext,
-    *,
-    residue_id: ResidueId | None = None,
-    residue_geometry: ResidueGeometry | None = None,
-) -> ParserWitnessPreUntangleScore:
-    """Return unresolved false-proximity score from cached witness data."""
-
-    return parser_witness_pre_untangle_score_from_context(
-        scoring_context,
-        residue_id=residue_id,
-        residue_geometry=residue_geometry,
-    )
+    return ranked_candidate.candidate
 
 
 def _context_can_pre_untangle_parser_witness(atom_input: AtomInput) -> bool:
@@ -764,23 +565,6 @@ def _context_can_pre_untangle_parser_witness(atom_input: AtomInput) -> bool:
 
 
 def _eligible_parser_witness_clusters(
-    structure: ProteinStructure,
-    atom_input: AtomInput,
-    *,
-    component_library: ComponentLibrary,
-) -> tuple[RDKitProximityBondCluster, ...]:
-    """Return parser-witness clusters fully covered by the selected residues."""
-
-    return _eligible_parser_witness_clusters_from_candidates(
-        rdkit_no_conect_extra_proximity_bond_clusters(
-            structure.without_waters(),
-            component_library=component_library,
-        ),
-        atom_input,
-    )
-
-
-def _eligible_parser_witness_clusters_from_candidates(
     clusters: tuple[RDKitProximityBondCluster, ...],
     atom_input: AtomInput,
 ) -> tuple[RDKitProximityBondCluster, ...]:
@@ -792,180 +576,3 @@ def _eligible_parser_witness_clusters_from_candidates(
         for cluster in clusters
         if set(cluster.residue_ids) <= selected_residue_ids
     )
-
-
-def _ordered_cluster_endpoint_atom_refs(
-    cluster: RDKitProximityBondCluster,
-) -> tuple[AtomRef, ...]:
-    """Return deduplicated witness endpoints in deterministic order."""
-
-    return parser_materialization.ordered_cluster_endpoint_atom_refs(cluster)
-
-
-def _sidechain_root_rotation_plan(
-    structure: ProteinStructure,
-    atom_ref: AtomRef,
-    *,
-    component_library: ComponentLibrary,
-) -> _SidechainRootRotationPlan | None:
-    """Return a safe CA-CB side-chain rotation plan for one witness endpoint."""
-
-    return parser_materialization.sidechain_root_rotation_plan(
-        structure,
-        atom_ref,
-        component_library=component_library,
-    )
-
-
-def _sidechain_root_rotating_atom_names(
-    residue_site: ResidueSite,
-    residue_geometry: ResidueGeometry,
-    *,
-    atom_ref: AtomRef,
-    component_bonded_atom_names: Callable[[str], frozenset[str]],
-) -> frozenset[str]:
-    """Return atoms that can rotate around CA-CB without moving backbone atoms."""
-
-    return parser_materialization.sidechain_root_rotating_atom_names(
-        residue_site,
-        residue_geometry,
-        atom_ref=atom_ref,
-        component_bonded_atom_names=component_bonded_atom_names,
-    )
-
-
-def _reachable_component_atom_names_after_cut(
-    *,
-    start_atom_name: str,
-    blocked_atom_name: str,
-    present_atom_names: set[str],
-    component_bonded_atom_names: Callable[[str], frozenset[str]],
-) -> set[str]:
-    """Return present component atoms reachable after cutting one graph edge."""
-
-    return parser_materialization.reachable_component_atom_names_after_cut(
-        start_atom_name=start_atom_name,
-        blocked_atom_name=blocked_atom_name,
-        present_atom_names=present_atom_names,
-        component_bonded_atom_names=component_bonded_atom_names,
-    )
-
-
-def _build_rotated_sidechain_payload(
-    structure: ProteinStructure,
-    scoring_context: _ParserWitnessScoringContext,
-    plan: _SidechainRootRotationPlan,
-    *,
-    angle_degrees: int,
-) -> _RotatedSidechainPayload:
-    """Return one parser-witness payload after a bounded side-chain rotation."""
-
-    del structure
-    return parser_materialization.build_rotated_sidechain_payload(
-        scoring_context,
-        plan,
-        angle_degrees=angle_degrees,
-    )
-
-
-def _materialize_rotated_sidechain_candidate(
-    structure: ProteinStructure,
-    payload: _RotatedSidechainPayload,
-) -> ParserWitnessPreUntangleCandidate:
-    """Return one fully materialized parser-witness pre-untangle candidate."""
-
-    return parser_materialization.materialize_rotated_sidechain_candidate(
-        structure,
-        payload,
-    )
-
-
-def _parser_witness_pre_untangle_candidate_rank(
-    structure: ProteinStructure,
-    cluster: RDKitProximityBondCluster,
-    *,
-    target_score: ParserWitnessPreUntangleScore,
-    angle_degrees: int,
-    component_library: ComponentLibrary,
-    clash_basis: ClashDetectionBasis | None = None,
-    contact_assessment_basis: ParserWitnessContactAssessmentBasis | None = None,
-    parser_extra_heavy_proximity_bond_count: int | None = None,
-    known_bond_lookup: RDKitKnownBondLookup | None = None,
-    pdb_block_projector: RDKitNoConectPDBBlockProjector | None = None,
-) -> _ParserWitnessPreUntangleCandidateRank:
-    """Return whole-candidate rank for one parser-witness pre-untangle state."""
-
-    return parser_witness_pre_untangle_candidate_rank(
-        structure,
-        cluster,
-        target_score=target_score,
-        angle_degrees=angle_degrees,
-        component_library=component_library,
-        clash_basis=clash_basis,
-        contact_assessment_basis=contact_assessment_basis,
-        parser_extra_heavy_proximity_bond_count=(
-            parser_extra_heavy_proximity_bond_count
-        ),
-        known_bond_lookup=known_bond_lookup,
-        pdb_block_projector=pdb_block_projector,
-    )
-
-
-def _parser_extra_heavy_proximity_bond_count(
-    structure: ProteinStructure,
-    *,
-    component_library: ComponentLibrary,
-    known_bond_lookup: RDKitKnownBondLookup | None = None,
-    pdb_block_projector: RDKitNoConectPDBBlockProjector | None = None,
-) -> int:
-    """Return whole-structure extra heavy-heavy parser proximity bond count."""
-
-    return parser_extra_heavy_proximity_bond_count_for_structure(
-        structure,
-        component_library=component_library,
-        known_bond_lookup=known_bond_lookup,
-        pdb_block_projector=pdb_block_projector,
-    )
-
-
-def _parser_witness_scoring_context(
-    structure: ProteinStructure,
-    cluster: RDKitProximityBondCluster,
-) -> _ParserWitnessScoringContext:
-    """Return cached geometry and target distances for one witness cluster."""
-
-    return parser_witness_scoring_context(structure, cluster)
-
-
-def _atom_ref_position_from_scoring_context(
-    scoring_context: _ParserWitnessScoringContext,
-    atom_ref: AtomRef,
-    *,
-    residue_id: ResidueId | None,
-    residue_geometry: ResidueGeometry | None,
-) -> Vec3 | None:
-    """Return an atom-ref position with one residue-local geometry override."""
-
-    return atom_ref_position_from_scoring_context(
-        scoring_context,
-        atom_ref,
-        residue_id=residue_id,
-        residue_geometry=residue_geometry,
-    )
-
-
-def _materialized_atom_ref_position(
-    structure: ProteinStructure,
-    atom_ref: AtomRef,
-) -> Vec3 | None:
-    """Return an atom-ref position from the materialized structure."""
-
-    return materialized_atom_ref_position(structure, atom_ref)
-
-
-def _parser_witness_target_distance_angstrom(
-    witness: RDKitProximityBondWitness,
-) -> float:
-    """Return the clearance target for one RDKit false-proximity witness."""
-
-    return parser_witness_target_distance_angstrom(witness)
