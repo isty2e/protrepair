@@ -1,6 +1,6 @@
 """FASPR preparation preserves atom custody while avoiding repeated membership work."""
 
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
 from random import Random
@@ -307,41 +307,30 @@ def test_preparation_keeps_full_polymer_context_for_packing_overrides(
     assert execution.plan.structure is source
 
 
-class _ObservedIndices(frozenset[AtomIndex]):
-    traversals: int = 0
-
-    def __iter__(self) -> Iterator[AtomIndex]:
-        self.traversals += 1
-        return super().__iter__()
-
-
 @pytest.mark.parametrize("hydrogens", (False, True))
-def test_removal_membership_is_not_rebuilt_for_each_atom(
+def test_removal_passes_do_not_grow_with_the_carrier(
     monkeypatch: pytest.MonkeyPatch, hydrogens: bool
 ) -> None:
     source = _source(hydrogens=hydrogens, seed=7)
-    plan = PackingPlan.from_inputs(source, PackingSpec(backend_name="faspr"))
-    observed = _ObservedIndices()
-    calls = 0
+    # Only the retained ligand changes. The polymer removal set stays identical.
+    smaller = source.without_atom_refs((AtomRef(ResidueId("Z", 10), "H1"),))
+    passes: list[int] = []
 
-    def observe(
-        values: Iterable[AtomRef | AtomIndex],
-    ) -> frozenset[AtomRef | AtomIndex]:
-        nonlocal calls, observed
-        calls += 1
-        result = frozenset(values)
-        if calls == 2:
-            assert all(isinstance(value, AtomIndex) for value in result)
-            observed = _ObservedIndices(
-                value for value in result if isinstance(value, AtomIndex)
-            )
-            return observed
-        return result
+    class ObservedMembership(frozenset[AtomIndex | AtomRef | ResidueId]):
+        def __iter__(self) -> Iterator[AtomIndex | AtomRef | ResidueId]:
+            passes.append(len(self))
+            return super().__iter__()
 
-    monkeypatch.setattr(backend, "frozenset", observe, raising=False)
-    prepared = backend.prepare_structure_for_faspr(plan)
-    assert prepared.topology == _expected(source).topology
-    assert observed.traversals == 2
+    monkeypatch.setattr(backend, "frozenset", ObservedMembership, raising=False)
+
+    def traversal_count(structure: ProteinStructure) -> int:
+        plan = PackingPlan.from_inputs(structure, PackingSpec(backend_name="faspr"))
+        passes.clear()
+        prepared = backend.prepare_structure_for_faspr(plan)
+        assert prepared.topology == _expected(structure).topology
+        return len(passes)
+
+    assert traversal_count(smaller) == traversal_count(source) > 0
 
 
 def test_packing_preserves_mixed_chain_insertion_isotope_and_retained_chemistry(

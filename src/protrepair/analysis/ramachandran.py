@@ -18,7 +18,7 @@ def build_ramachandran_analysis(
 
     points: list[RamachandranPoint] = []
     for chain in structure.constitution.chains:
-        residues = tuple(residue for residue in chain.residues if not residue.is_hetero)
+        residues = chain.residues
         for index, residue in enumerate(residues):
             previous_residue = residues[index - 1] if index > 0 else None
             next_residue = residues[index + 1] if index + 1 < len(residues) else None

@@ -1,6 +1,6 @@
 """Backbone-window refinement executor."""
 
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from typing import TypeVar
 
 from protrepair.chemistry import ComponentLibrary, RestraintLibrary
@@ -24,30 +24,6 @@ from protrepair.transformer.refinement.spec import BackboneWindowRefinementSpec
 
 OPTIONAL_BACKBONE_WINDOW_ATOM_NAMES = frozenset({"OXT"})
 ResultT = TypeVar("ResultT", bound=RegionTransformationResult)
-
-
-@dataclass(frozen=True, slots=True)
-class BackboneWindowRefinementExecutor:
-    """Executor for ordered same-chain backbone-window refinement specs."""
-
-    spec: ContinuousRelaxationSettings
-    component_library: ComponentLibrary | None = None
-    restraint_library: RestraintLibrary | None = None
-
-    def transform(
-        self,
-        structure: ProteinStructure,
-        window_spec: BackboneWindowRefinementSpec,
-    ) -> LocalRefinementResult:
-        """Run backbone-window refinement over one source structure."""
-
-        return execute_backbone_window_refinement(
-            structure,
-            window_spec,
-            spec=self.spec,
-            component_library=self.component_library,
-            restraint_library=self.restraint_library,
-        )
 
 
 def execute_backbone_window_refinement(

@@ -7,10 +7,8 @@ from protrepair.chemistry.microstate.bound_protonation import active_site_proton
 from protrepair.chemistry.microstate.context import PolymerMicrostateContext
 from protrepair.chemistry.microstate.preparation import AminoAcidPreparation
 from protrepair.diagnostics import (
-    ClashPolicy,
     ClashReport,
     StericClash,
-    detect_clashes_involving_residues,
 )
 from protrepair.structure.aggregate import ProteinStructure
 from protrepair.structure.backbone_availability import unresolved_backbone
@@ -137,41 +135,6 @@ def cleanup_targets_from_report(
             )
 
     return tuple(targets_by_key.values())
-
-
-def targeted_hydrogen_clash_score(
-    structure: ProteinStructure,
-    *,
-    component_library: ComponentLibrary,
-    residue_id: ResidueId,
-    hydrogen_atom_name: str,
-    policy: ClashPolicy,
-) -> tuple[int, float, float]:
-    """Return a clash score tuple for one specific hydrogen atom."""
-
-    report = detect_clashes_involving_residues(
-        structure,
-        residue_ids=frozenset((residue_id,)),
-        component_library=component_library,
-        policy=policy,
-    )
-    relevant_overlaps = [
-        clash.overlap_angstrom
-        for clash in report.clashes
-        if clash_involves_hydrogen(
-            clash,
-            residue_id=residue_id,
-            hydrogen_atom_name=hydrogen_atom_name,
-        )
-    ]
-    if not relevant_overlaps:
-        return (0, 0.0, 0.0)
-
-    return (
-        len(relevant_overlaps),
-        sum(relevant_overlaps),
-        max(relevant_overlaps),
-    )
 
 
 def unresolved_rotatable_hydrogen_report(

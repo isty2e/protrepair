@@ -9,7 +9,6 @@ from protrepair.chemistry.restraint.library import RestraintLibrary
 from protrepair.diagnostics.clashes import (
     ClashDetectionBasis,
     ClashPolicy,
-    ClashReport,
     StericClash,
     prepare_clash_detection_basis,
 )
@@ -428,36 +427,6 @@ def measure_refinement_with_contacts(
     return metrics, observed
 
 
-def count_focus_clashes(
-    *,
-    clash_report: ClashReport,
-    focus_residue_ids: frozenset[ResidueId],
-) -> int:
-    """Return clash-pair count involving at least one selected residue."""
-
-    return sum(
-        1
-        for clash in clash_report.clashes
-        if clash.left_residue_id in focus_residue_ids
-        or clash.right_residue_id in focus_residue_ids
-    )
-
-
-def count_focus_clash_overlap_sum_angstrom(
-    *,
-    clash_report: ClashReport,
-    focus_residue_ids: frozenset[ResidueId],
-) -> float:
-    """Return total clash overlap involving at least one selected residue."""
-
-    return sum(
-        clash.overlap_angstrom
-        for clash in clash_report.clashes
-        if clash.left_residue_id in focus_residue_ids
-        or clash.right_residue_id in focus_residue_ids
-    )
-
-
 def _worst_contact_overlap_angstrom(
     contacts: Sequence[StericClash | NearCovalentContact],
 ) -> float:
@@ -576,21 +545,6 @@ def refinement_has_new_severe_restraint_backed_bond_length_failure(
     return (
         after_metrics.focus_quality.severe_restraint_backed_bond_length_outlier_count
         > before_metrics.focus_quality.severe_restraint_backed_bond_length_outlier_count
-    )
-
-
-def _clashes_involving_residues(
-    clash_report: ClashReport,
-    *,
-    focus_residue_ids: frozenset[ResidueId],
-) -> tuple[StericClash, ...]:
-    """Return clash pairs involving at least one focus residue."""
-
-    return tuple(
-        clash
-        for clash in clash_report.clashes
-        if clash.left_residue_id in focus_residue_ids
-        or clash.right_residue_id in focus_residue_ids
     )
 
 

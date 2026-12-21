@@ -6,9 +6,13 @@ from protrepair.diagnostics.events import ValidationIssue
 from protrepair.errors import PackingError, ResidueNotFoundError
 from protrepair.structure.aggregate import ProteinStructure
 from protrepair.structure.constitution import ChainSite, ResidueSite
-from protrepair.structure.geometry import ResidueGeometry
 from protrepair.structure.labels import ResidueId
-from protrepair.transformer.packing.spec import PackingMode, PackingScope, PackingSpec
+from protrepair.transformer.packing.spec import (
+    PackingMode,
+    PackingScope,
+    PackingSpec,
+    normalize_packing_residue_ids,
+)
 
 _MEANINGFUL_HEAVY_ATOM_DISPLACEMENT_ANGSTROM = 0.05
 
@@ -82,7 +86,7 @@ class PackingPlan:
         )
 
     def __post_init__(self) -> None:
-        polymer_residue_ids = _normalize_residue_id_tuple(self.polymer_residue_ids)
+        polymer_residue_ids = normalize_packing_residue_ids(self.polymer_residue_ids)
         if polymer_residue_ids is None:
             raise ValueError("packing plan requires at least one polymer residue")
 
@@ -214,7 +218,8 @@ class PackingPlan:
                 )
 
             residue_id = packed_residue_site.residue_id
-            if _has_semantic_packing_change(
+            if packing_heavy_atoms_changed(
+                tolerance_angstrom=_MEANINGFUL_HEAVY_ATOM_DISPLACEMENT_ANGSTROM,
                 original_structure=self.structure,
                 packed_structure=packed_structure,
                 original_residue_site=original_residue_site,
@@ -225,47 +230,44 @@ class PackingPlan:
         return tuple(changed_residue_ids)
 
 
-def _has_semantic_packing_change(
+def packing_heavy_atoms_changed(
     *,
     original_structure: ProteinStructure,
     packed_structure: ProteinStructure,
     original_residue_site: ResidueSite,
     packed_residue_site: ResidueSite,
+    tolerance_angstrom: float,
 ) -> bool:
-    """Return whether one residue changed in packing-owned heavy-atom state."""
+    """Compare ordered heavy-atom identity, charge and motion at the caller's tolerance."""
 
     if _heavy_atom_site_signature(original_residue_site) != _heavy_atom_site_signature(
         packed_residue_site
     ):
         return True
 
-    residue_id = original_residue_site.residue_id
-    original_residue_index = original_structure.constitution.residue_index(residue_id)
-    packed_residue_index = packed_structure.constitution.residue_index(residue_id)
-    original_geometry = original_structure.geometry.residue_geometry(
-        constitution=original_structure.constitution,
-        residue_index=original_residue_index,
+    before = original_structure.constitution.residue_index(
+        original_residue_site.residue_id
     )
-    packed_geometry = packed_structure.geometry.residue_geometry(
-        constitution=packed_structure.constitution,
-        residue_index=packed_residue_index,
-    )
-
-    if _heavy_atom_coordinates_moved_meaningfully(
-        original_residue_site=original_residue_site,
-        packed_residue_site=packed_residue_site,
-        original_geometry=original_geometry,
-        packed_geometry=packed_geometry,
+    after = packed_structure.constitution.residue_index(packed_residue_site.residue_id)
+    if _heavy_atom_formal_charge_by_name(
+        structure=original_structure, residue_site=original_residue_site
+    ) != _heavy_atom_formal_charge_by_name(
+        structure=packed_structure, residue_site=packed_residue_site
     ):
         return True
-
-    return _heavy_atom_formal_charge_by_name(
-        structure=original_structure,
-        residue_site=original_residue_site,
-    ) != _heavy_atom_formal_charge_by_name(
-        structure=packed_structure,
-        residue_site=packed_residue_site,
-    )
+    geometry_before = original_structure.residue_geometry(before)
+    geometry_after = packed_structure.residue_geometry(after)
+    for atom in original_residue_site.atom_sites:
+        if atom.is_hydrogen():
+            continue
+        if (
+            geometry_before.atom_geometry(atom.name).distance_to(
+                geometry_after.atom_geometry(atom.name)
+            )
+            > tolerance_angstrom
+        ):
+            return True
+    return False
 
 
 def _heavy_atom_site_signature(
@@ -282,33 +284,6 @@ def _heavy_atom_site_signature(
             if not atom_site.is_hydrogen()
         ),
     )
-
-
-def _heavy_atom_coordinates_moved_meaningfully(
-    *,
-    original_residue_site: ResidueSite,
-    packed_residue_site: ResidueSite,
-    original_geometry: ResidueGeometry,
-    packed_geometry: ResidueGeometry,
-) -> bool:
-    """Return whether retained heavy atoms moved beyond backend output noise."""
-
-    packed_heavy_atom_names = {
-        atom_site.name
-        for atom_site in packed_residue_site.atom_sites
-        if not atom_site.is_hydrogen()
-    }
-    for atom_site in original_residue_site.atom_sites:
-        if atom_site.is_hydrogen() or atom_site.name not in packed_heavy_atom_names:
-            continue
-
-        distance = original_geometry.atom_geometry(atom_site.name).distance_to(
-            packed_geometry.atom_geometry(atom_site.name)
-        )
-        if distance > _MEANINGFUL_HEAVY_ATOM_DISPLACEMENT_ANGSTROM:
-            return True
-
-    return False
 
 
 def _heavy_atom_formal_charge_by_name(
@@ -355,7 +330,7 @@ class PackingResult:
         if backend_version is not None:
             backend_version = backend_version.strip() or None
 
-        changed_residue_ids = _normalize_residue_id_tuple(self.changed_residue_ids)
+        changed_residue_ids = normalize_packing_residue_ids(self.changed_residue_ids)
         issues = tuple(self.issues)
 
         if changed_residue_ids is not None:
@@ -391,21 +366,3 @@ class PackingResult:
         """Return whether the backend reported any validation issue."""
 
         return bool(self.issues)
-
-
-def _normalize_residue_id_tuple(
-    residue_ids: tuple[ResidueId, ...] | None,
-) -> tuple[ResidueId, ...] | None:
-    """Normalize one optional residue-identifier tuple."""
-
-    if residue_ids is None:
-        return None
-
-    normalized_residue_ids: list[ResidueId] = []
-    seen_residue_ids: set[ResidueId] = set()
-    for residue_id in residue_ids:
-        if residue_id not in seen_residue_ids:
-            normalized_residue_ids.append(residue_id)
-            seen_residue_ids.add(residue_id)
-
-    return tuple(normalized_residue_ids) or None

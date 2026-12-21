@@ -139,14 +139,6 @@ class ExternalSpanReconstructionSpec:
                 "external span reconstruction donor residues must occupy a "
                 "polymer chain"
             )
-        if any(
-            donor_chain.residue(residue_id).is_hetero
-            for residue_id in donor_residue_ids
-        ):
-            raise ValueError(
-                "external span reconstruction donor residues must be canonical "
-                "polymer residues"
-            )
         donor_positions = tuple(
             donor_chain_residue_ids.index(residue_id)
             for residue_id in donor_residue_ids
@@ -170,22 +162,6 @@ class ExternalSpanReconstructionSpec:
             if donor_positions[-1] + 1 == len(donor_chain_residue_ids)
             else donor_chain_residue_ids[donor_positions[-1] + 1]
         )
-        required_donor_flanking_residue_ids = tuple(
-            residue_id
-            for source_anchor_id, residue_id in (
-                (self.scope.preceding_residue_id, preceding_donor_residue_id),
-                (self.scope.following_residue_id, following_donor_residue_id),
-            )
-            if source_anchor_id is not None and residue_id is not None
-        )
-        if any(
-            donor_chain.residue(residue_id).is_hetero
-            for residue_id in required_donor_flanking_residue_ids
-        ):
-            raise ValueError(
-                "external span reconstruction donor flanks must be canonical "
-                "polymer residues"
-            )
         if (
             self.scope.preceding_residue_id is not None
             and preceding_donor_residue_id is None
