@@ -7,11 +7,6 @@ from protrepair.diagnostics.geometry import (
     detect_heavy_geometry,
     severe_intrinsic_geometry_residues,
 )
-from protrepair.diagnostics.parser_readability import (
-    rdkit_no_conect_parser_failing_residue_ids,
-)
-from protrepair.state import HydrogenCoverageState
-from protrepair.structure.labels import ResidueId
 from protrepair.transformer.continuous.binding import (
     RecommendedContinuousRelaxationBinding,
 )
@@ -73,7 +68,7 @@ class LocalRefinementProposalPolicy:
 
         requested_residue_ids = repair_refinement.scope_spec.referenced_residue_ids()
         joint_focus_residue_ids = requested_residue_ids
-        if domain.memory.has_prior_augmentation_adoption():
+        if domain.memory.prior_augmentation:
             prerequisite_residue_ids = domain.explicit_repair.prerequisite_residue_ids()
             if prerequisite_residue_ids:
                 joint_focus_residue_ids = prerequisite_residue_ids
@@ -83,9 +78,9 @@ class LocalRefinementProposalPolicy:
             focus_residue_ids=joint_focus_residue_ids,
             component_library=domain.component_library,
             chemistry_readiness_facts=domain.chemistry_readiness_facts,
-            include_ligands=domain.burden.is_holo_context(),
+            include_ligands=domain.is_holo_context(),
         )
-        if domain.memory.has_prior_augmentation_adoption():
+        if domain.memory.prior_augmentation:
             ordered_joint_scope_proposals = joint_scope_proposals
         else:
             ordered_joint_scope_proposals = batch_joint_correction_scope_proposals(
@@ -122,44 +117,24 @@ class LocalRefinementProposalPolicy:
         ordered_specs.append(repair_refinement)
         return tuple(ordered_specs)
 
-    def automatic_is_admissible(
-        self,
-        domain: WorkflowActionDomain,
-    ) -> bool:
-        """Return whether automatic local refinement may be proposed."""
-
-        return (
-            domain.burden.has_intrinsic_geometry_burden()
-            or domain.burden.has_parser_compatibility_burden()
-            or domain.burden.has_interaction_burden()
-        )
-
     def automatic_specs(
         self,
         domain: WorkflowActionDomain,
     ) -> tuple[RepairRefinementSpec, ...]:
         """Return automatic repair-refinement specs for parser-visible burdens."""
 
-        if not self.automatic_is_admissible(domain):
+        facts = domain.parser_compatibility_facts
+        if facts is None or not facts.has_parser_visible_proximity_burden():
             return ()
 
         automatic_specs: list[RepairRefinementSpec] = []
         seen_scope_specs: set[tuple[LocalScopeSpec, LocalScopeSpec | None]] = set()
 
-        parser_compatibility_facts = domain.parser_compatibility_facts
-        parser_visible_proximity_burden = (
-            parser_compatibility_facts is None
-            or parser_compatibility_facts.has_parser_visible_proximity_burden()
-        )
-        parser_candidates = (
-            iter_parser_witness_repair_candidates(
-                domain.structure,
-                component_library=domain.component_library,
-            )
-            if parser_visible_proximity_burden
-            else ()
-        )
-        for candidate in parser_candidates:
+        for candidate in iter_parser_witness_repair_candidates(
+            domain.structure,
+            component_library=domain.component_library,
+            clusters=facts.probe.extra_proximity_bond_clusters(),
+        ):
             scope_spec_key = (candidate.repair_refinement.scope_spec, None)
             if scope_spec_key in seen_scope_specs:
                 continue
@@ -183,18 +158,11 @@ class LocalRefinementProposalPolicy:
         if automatic_specs:
             return tuple(automatic_specs)
 
-        if not parser_visible_proximity_burden:
-            return tuple(automatic_specs)
-
-        if (
-            domain.chemistry_readiness_facts.hydrogen_coverage_state
-            is not HydrogenCoverageState.COMPLETE
-        ):
-            return tuple(automatic_specs)
-
-        failing_residue_ids = _parser_failing_residue_ids_for_domain(domain)
+        failing_residue_ids = tuple(
+            witness.residue_id for witness in facts.probe.parser_problem_witnesses()
+        )
         if not failing_residue_ids:
-            return tuple(automatic_specs)
+            return ()
 
         geometry_report = detect_heavy_geometry(
             domain.structure,
@@ -258,22 +226,6 @@ class LocalRefinementProposalPolicy:
             seen_scope_specs.add(scope_spec_key)
 
         return tuple(automatic_specs)
-
-
-def _parser_failing_residue_ids_for_domain(
-    domain: WorkflowActionDomain,
-) -> tuple[ResidueId, ...]:
-    """Return parser-visible residue ids for automatic refinement fallback."""
-
-    return tuple(
-        sorted(
-            rdkit_no_conect_parser_failing_residue_ids(
-                domain.structure.without_waters(),
-                component_library=domain.component_library,
-            ),
-            key=lambda residue_id: residue_id.display_token(),
-        )
-    )
 
 
 def _validate_candidate_limit(value: int, *, field_name: str) -> None:

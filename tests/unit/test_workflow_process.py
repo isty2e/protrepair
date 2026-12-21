@@ -15,6 +15,10 @@ from tests.support.canonical_builders import (
 from tests.support.canonical_builders import (
     build_bonded_structure as build_canonical_structure,
 )
+from tests.support.parser_observations import (
+    parser_probe_from_clusters,
+    parser_witness_clusters,
+)
 from tests.support.request_builders import (
     c_terminal_oxt_requested_goals,
     heavy_atom_completion_goals,
@@ -36,8 +40,6 @@ from protrepair.diagnostics import (
 from protrepair.diagnostics.geometry import detect_heavy_geometry
 from protrepair.diagnostics.parser_readability import (
     RDKitNoConectParserReadabilityProbe,
-    RDKitNoConectSanitizeReadabilityMetrics,
-    RDKitParserProblemWitness,
     RDKitProximityBondCluster,
     RDKitProximityBondWitness,
 )
@@ -57,7 +59,6 @@ from protrepair.scope import (
 from protrepair.state import (
     HydrogenCoverageState,
     OxtPresenceState,
-    StructureProjectionStateFacts,
 )
 from protrepair.state.chemistry_observation import StructureChemistryObservation
 from protrepair.structure import (
@@ -163,9 +164,6 @@ from protrepair.workflow.planning.planner import (
     WorkflowPlanningOutcome,
     plan_workflow_actions,
 )
-from protrepair.workflow.planning.transformation.runtime import (
-    StructurePlanningSignature,
-)
 
 try:
     from rdkit import Chem
@@ -173,56 +171,6 @@ except ImportError:  # pragma: no cover - required dependency import guard
     Chem = None
 
 RDKIT_AVAILABLE = Chem is not None
-
-
-def _fake_parser_witness_clusters(
-    residue_id: ResidueId,
-    extra_bond_count: int,
-) -> tuple[RDKitProximityBondCluster, ...]:
-    if extra_bond_count <= 0:
-        return ()
-
-    witnesses = tuple(
-        RDKitProximityBondWitness(
-            atom_ref_1=AtomRef(residue_id, f"N{index}"),
-            atom_ref_2=AtomRef(residue_id, f"CA{index}"),
-            element_1="N",
-            element_2="C",
-            is_known_component_bond=False,
-        )
-        for index in range(extra_bond_count)
-    )
-    return (
-        RDKitProximityBondCluster(
-            residue_ids=(residue_id,),
-            bonds=witnesses,
-        ),
-    )
-
-
-def _fake_parser_probe_from_clusters(
-    clusters: tuple[RDKitProximityBondCluster, ...],
-) -> RDKitNoConectParserReadabilityProbe:
-    if not clusters:
-        return RDKitNoConectParserReadabilityProbe(
-            sanitize_readable=True,
-            residue_problem_witnesses=(),
-            structure_messages=(),
-        )
-
-    return RDKitNoConectParserReadabilityProbe(
-        sanitize_readable=False,
-        residue_problem_witnesses=tuple(
-            RDKitParserProblemWitness(
-                residue_id=cluster.residue_ids[0],
-                atom_names=("N", "CA"),
-                messages=("fake parser problem",),
-                proximity_bonds=cluster.bonds,
-            )
-            for cluster in clusters
-        ),
-        structure_messages=(),
-    )
 
 
 def test_process_structure_rejects_source_chain_selection_for_canonical_input() -> None:
@@ -595,9 +543,6 @@ def test_execute_iterative_workflow_threads_retained_non_polymer_fallback_policy
         nonlocal planner_call_count
         planner_call_count += 1
         return WorkflowPlanningOutcome(
-            structure_planning_signature=StructurePlanningSignature.from_facts(
-                StructureProjectionStateFacts.from_structure(structure)
-            ),
             proposals=workflow_proposals(
                 (transformer,) if planner_call_count == 1 else ()
             ),
@@ -694,9 +639,6 @@ def test_process_structure_threads_typed_histidine_request_to_hydrogen_completio
         nonlocal planner_call_count
         planner_call_count += 1
         return WorkflowPlanningOutcome(
-            structure_planning_signature=StructurePlanningSignature.from_facts(
-                StructureProjectionStateFacts.from_structure(current_structure)
-            ),
             proposals=workflow_proposals(
                 (transformer,) if planner_call_count == 1 else ()
             ),
@@ -1514,48 +1456,17 @@ def test_planner_proposes_faspr_after_parser_refinement_stalls(
         )
     )
 
-    def fake_parser_metrics(
-        structure: ProteinStructure,
-        **kwargs,
-    ) -> RDKitNoConectSanitizeReadabilityMetrics:
-        del structure, kwargs
-        return RDKitNoConectSanitizeReadabilityMetrics(
-            sanitize_readable=False,
-            extra_proximity_bond_count=1,
-            extra_heavy_proximity_bond_count=1,
-        )
-
-    def fake_extra_proximity_bond_clusters(
-        structure: ProteinStructure,
-        **kwargs,
-    ) -> tuple[RDKitProximityBondCluster, ...]:
-        del structure, kwargs
-        return (
-            RDKitProximityBondCluster(
-                residue_ids=(residue_id,),
-                bonds=(
-                    RDKitProximityBondWitness(
-                        AtomRef(residue_id, "N"),
-                        AtomRef(residue_id, "CB"),
-                        "N",
-                        "C",
-                        False,
-                    ),
-                ),
+    cluster = RDKitProximityBondCluster(
+        residue_ids=(residue_id,),
+        bonds=(
+            RDKitProximityBondWitness(
+                AtomRef(residue_id, "N"), AtomRef(residue_id, "CB"), "N", "C", False
             ),
-        )
-
-    monkeypatch.setattr(
-        "protrepair.state.structure_parser.measure_rdkit_no_conect_sanitize_readability_metrics",
-        fake_parser_metrics,
+        ),
     )
     monkeypatch.setattr(
-        "protrepair.workflow.planning.default_action_registry.packing_proposals.rdkit_no_conect_extra_proximity_bond_clusters",
-        fake_extra_proximity_bond_clusters,
-    )
-    monkeypatch.setattr(
-        "protrepair.transformer.refinement.parser_witness.rdkit_no_conect_extra_proximity_bond_clusters",
-        fake_extra_proximity_bond_clusters,
+        "protrepair.state.structure_parser.probe_rdkit_no_conect_parser_readability",
+        lambda *args, **kwargs: parser_probe_from_clusters((cluster,)),
     )
 
     outcome = plan_workflow_actions(
@@ -1952,16 +1863,10 @@ def test_process_structure_expands_multi_node_workflow_frontier_fifo(
         )
         if not active_planner_memory.adopted_transformers:
             return WorkflowPlanningOutcome(
-                structure_planning_signature=StructurePlanningSignature.from_facts(
-                    StructureProjectionStateFacts.from_structure(current_structure)
-                ),
                 proposals=workflow_proposals((first_transformer, second_transformer)),
             )
 
         return WorkflowPlanningOutcome(
-            structure_planning_signature=StructurePlanningSignature.from_facts(
-                StructureProjectionStateFacts.from_structure(current_structure)
-            ),
             proposals=workflow_proposals(()),
         )
 
@@ -2171,9 +2076,6 @@ def test_workflow_children_retain_current_branch_when_child_regresses(
         state=child.state,
         result=child.state.result,
         planning_outcome=WorkflowPlanningOutcome(
-            structure_planning_signature=StructurePlanningSignature.from_facts(
-                StructureProjectionStateFacts.from_structure(child_structure)
-            ),
             proposals=workflow_proposals(()),
         ),
     )
@@ -2200,9 +2102,6 @@ def test_workflow_children_retain_current_branch_when_child_regresses(
         state=child.state,
         result=changed_result,
         planning_outcome=WorkflowPlanningOutcome(
-            structure_planning_signature=StructurePlanningSignature.from_facts(
-                StructureProjectionStateFacts.from_structure(child_structure)
-            ),
             proposals=workflow_proposals(()),
         ),
     )
@@ -2306,17 +2205,11 @@ def test_process_structure_executes_parser_witness_repair_inside_workflow_pass(
         )
         if not active_planner_memory.adopted_transformers:
             return WorkflowPlanningOutcome(
-                structure_planning_signature=StructurePlanningSignature.from_facts(
-                    StructureProjectionStateFacts.from_structure(current_structure)
-                ),
                 proposals=workflow_proposals((primary_transformer,)),
             )
 
         if current_structure.provenance.ingress.source_name == "after-primary":
             return WorkflowPlanningOutcome(
-                structure_planning_signature=StructurePlanningSignature.from_facts(
-                    StructureProjectionStateFacts.from_structure(current_structure)
-                ),
                 proposals=workflow_proposals(
                     (
                         LocalRefinementTransformer.from_repair_refinement(
@@ -2327,9 +2220,6 @@ def test_process_structure_executes_parser_witness_repair_inside_workflow_pass(
             )
 
         return WorkflowPlanningOutcome(
-            structure_planning_signature=StructurePlanningSignature.from_facts(
-                StructureProjectionStateFacts.from_structure(current_structure)
-            ),
             proposals=workflow_proposals(()),
         )
 
@@ -2357,11 +2247,9 @@ def test_process_structure_executes_parser_witness_repair_inside_workflow_pass(
         del component_library
         del pdb_block_projector
         if current_structure.provenance.ingress.source_name == "after-primary":
-            return _fake_parser_probe_from_clusters(
-                _fake_parser_witness_clusters(residue_id, 1)
-            )
+            return parser_probe_from_clusters(parser_witness_clusters(residue_id, 1))
 
-        return _fake_parser_probe_from_clusters(())
+        return parser_probe_from_clusters(())
 
     def fake_execute_workflow_transformer(
         result: ProcessResult,
@@ -2422,7 +2310,7 @@ def test_process_structure_executes_parser_witness_repair_inside_workflow_pass(
         ),
     ]
     assert result.structure.provenance.ingress.source_name == "after-parser-witness"
-    assert parser_candidate_clusters == [_fake_parser_witness_clusters(residue_id, 1)]
+    assert parser_candidate_clusters == [parser_witness_clusters(residue_id, 1)]
 
 
 def test_execute_iterative_workflow_caps_runaway_frontier(
@@ -2473,9 +2361,6 @@ def test_execute_iterative_workflow_caps_runaway_frontier(
         nonlocal planner_call_count
         planner_call_count += 1
         return WorkflowPlanningOutcome(
-            structure_planning_signature=StructurePlanningSignature.from_facts(
-                StructureProjectionStateFacts.from_structure(current_structure)
-            ),
             proposals=workflow_proposals((transformer,)),
         )
 
@@ -2571,9 +2456,6 @@ def test_execute_iterative_workflow_caps_current_proposal_batch(
         nonlocal planner_call_count
         planner_call_count += 1
         return WorkflowPlanningOutcome(
-            structure_planning_signature=StructurePlanningSignature.from_facts(
-                StructureProjectionStateFacts.from_structure(current_structure)
-            ),
             proposals=workflow_proposals(transformers),
         )
 
@@ -2696,17 +2578,11 @@ def test_process_structure_requeries_parser_witness_repair_between_passes(
         )
         if not active_planner_memory.adopted_transformers:
             return WorkflowPlanningOutcome(
-                structure_planning_signature=StructurePlanningSignature.from_facts(
-                    StructureProjectionStateFacts.from_structure(current_structure)
-                ),
                 proposals=workflow_proposals((primary_transformer,)),
             )
 
         if current_structure.provenance.ingress.source_name == "after-primary":
             return WorkflowPlanningOutcome(
-                structure_planning_signature=StructurePlanningSignature.from_facts(
-                    StructureProjectionStateFacts.from_structure(current_structure)
-                ),
                 proposals=workflow_proposals(
                     (
                         LocalRefinementTransformer.from_repair_refinement(
@@ -2717,9 +2593,6 @@ def test_process_structure_requeries_parser_witness_repair_between_passes(
             )
 
         return WorkflowPlanningOutcome(
-            structure_planning_signature=StructurePlanningSignature.from_facts(
-                StructureProjectionStateFacts.from_structure(current_structure)
-            ),
             proposals=workflow_proposals(()),
         )
 
@@ -2733,15 +2606,11 @@ def test_process_structure_requeries_parser_witness_repair_between_passes(
         del pdb_block_projector
         source_name = current_structure.provenance.ingress.source_name
         if source_name == "after-primary":
-            return _fake_parser_probe_from_clusters(
-                _fake_parser_witness_clusters(residue_id, 2)
-            )
+            return parser_probe_from_clusters(parser_witness_clusters(residue_id, 2))
         if source_name == "after-parser-witness-1":
-            return _fake_parser_probe_from_clusters(
-                _fake_parser_witness_clusters(residue_id, 1)
-            )
+            return parser_probe_from_clusters(parser_witness_clusters(residue_id, 1))
 
-        return _fake_parser_probe_from_clusters(())
+        return parser_probe_from_clusters(())
 
     def fake_parser_witness_repair_candidates(
         current_structure: ProteinStructure,
@@ -2899,9 +2768,6 @@ def test_process_structure_rolls_back_parser_witness_pass_that_worsens_witnesses
         )
         if not active_planner_memory.adopted_transformers:
             return WorkflowPlanningOutcome(
-                structure_planning_signature=StructurePlanningSignature.from_facts(
-                    StructureProjectionStateFacts.from_structure(current_structure)
-                ),
                 proposals=workflow_proposals((primary_transformer,)),
             )
 
@@ -2911,9 +2777,6 @@ def test_process_structure_rolls_back_parser_witness_pass_that_worsens_witnesses
             )
         ):
             return WorkflowPlanningOutcome(
-                structure_planning_signature=StructurePlanningSignature.from_facts(
-                    StructureProjectionStateFacts.from_structure(current_structure)
-                ),
                 proposals=workflow_proposals(
                     (
                         LocalRefinementTransformer.from_repair_refinement(
@@ -2924,9 +2787,6 @@ def test_process_structure_rolls_back_parser_witness_pass_that_worsens_witnesses
             )
 
         return WorkflowPlanningOutcome(
-            structure_planning_signature=StructurePlanningSignature.from_facts(
-                StructureProjectionStateFacts.from_structure(current_structure)
-            ),
             proposals=workflow_proposals(()),
         )
 
@@ -2940,15 +2800,11 @@ def test_process_structure_rolls_back_parser_witness_pass_that_worsens_witnesses
         del pdb_block_projector
         source_name = current_structure.provenance.ingress.source_name
         if source_name == "after-primary":
-            return _fake_parser_probe_from_clusters(
-                _fake_parser_witness_clusters(residue_id, 1)
-            )
+            return parser_probe_from_clusters(parser_witness_clusters(residue_id, 1))
         if source_name == "after-parser-witness-worse":
-            return _fake_parser_probe_from_clusters(
-                _fake_parser_witness_clusters(residue_id, 2)
-            )
+            return parser_probe_from_clusters(parser_witness_clusters(residue_id, 2))
 
-        return _fake_parser_probe_from_clusters(())
+        return parser_probe_from_clusters(())
 
     def fake_parser_witness_repair_candidates(
         current_structure: ProteinStructure,
@@ -3112,17 +2968,11 @@ def test_process_structure_skips_unproductive_parser_witness_cluster(
         )
         if not active_planner_memory.adopted_transformers:
             return WorkflowPlanningOutcome(
-                structure_planning_signature=StructurePlanningSignature.from_facts(
-                    StructureProjectionStateFacts.from_structure(current_structure)
-                ),
                 proposals=workflow_proposals((primary_transformer,)),
             )
 
         if current_structure.provenance.ingress.source_name == "after-primary":
             return WorkflowPlanningOutcome(
-                structure_planning_signature=StructurePlanningSignature.from_facts(
-                    StructureProjectionStateFacts.from_structure(current_structure)
-                ),
                 proposals=workflow_proposals(
                     (
                         LocalRefinementTransformer.from_repair_refinement(
@@ -3133,9 +2983,6 @@ def test_process_structure_skips_unproductive_parser_witness_cluster(
             )
 
         return WorkflowPlanningOutcome(
-            structure_planning_signature=StructurePlanningSignature.from_facts(
-                StructureProjectionStateFacts.from_structure(current_structure)
-            ),
             proposals=workflow_proposals(()),
         )
 
@@ -3149,19 +2996,19 @@ def test_process_structure_skips_unproductive_parser_witness_cluster(
         del pdb_block_projector
         source_name = current_structure.provenance.ingress.source_name
         if source_name == "after-primary":
-            return _fake_parser_probe_from_clusters(
-                _fake_parser_witness_clusters(first_residue_id, 2)
+            return parser_probe_from_clusters(
+                parser_witness_clusters(first_residue_id, 2)
             )
         if source_name == "after-parser-witness-noop":
-            return _fake_parser_probe_from_clusters(
-                _fake_parser_witness_clusters(first_residue_id, 2)
+            return parser_probe_from_clusters(
+                parser_witness_clusters(first_residue_id, 2)
             )
         if source_name == "after-parser-witness-improved":
-            return _fake_parser_probe_from_clusters(
-                _fake_parser_witness_clusters(second_residue_id, 1)
+            return parser_probe_from_clusters(
+                parser_witness_clusters(second_residue_id, 1)
             )
 
-        return _fake_parser_probe_from_clusters(())
+        return parser_probe_from_clusters(())
 
     def fake_parser_witness_repair_candidates(
         current_structure: ProteinStructure,
@@ -3387,16 +3234,10 @@ def test_process_structure_prefers_terminal_branch_that_satisfies_requested_stat
         )
         if not active_planner_memory.adopted_transformers:
             return WorkflowPlanningOutcome(
-                structure_planning_signature=StructurePlanningSignature.from_facts(
-                    StructureProjectionStateFacts.from_structure(current_structure)
-                ),
                 proposals=workflow_proposals((first_transformer, second_transformer)),
             )
 
         return WorkflowPlanningOutcome(
-            structure_planning_signature=StructurePlanningSignature.from_facts(
-                StructureProjectionStateFacts.from_structure(current_structure)
-            ),
             proposals=workflow_proposals(()),
         )
 
@@ -3538,16 +3379,10 @@ def test_process_structure_rejects_dominated_sibling_branch_by_issue_counts(
         )
         if not active_planner_memory.adopted_transformers:
             return WorkflowPlanningOutcome(
-                structure_planning_signature=StructurePlanningSignature.from_facts(
-                    StructureProjectionStateFacts.from_structure(current_structure)
-                ),
                 proposals=workflow_proposals((worse_transformer, better_transformer)),
             )
 
         return WorkflowPlanningOutcome(
-            structure_planning_signature=StructurePlanningSignature.from_facts(
-                StructureProjectionStateFacts.from_structure(current_structure)
-            ),
             proposals=workflow_proposals(()),
         )
 
@@ -3678,18 +3513,12 @@ def test_process_structure_prefers_goal_progress_when_pruning_siblings(
         )
         if not active_planner_memory.adopted_transformers:
             return WorkflowPlanningOutcome(
-                structure_planning_signature=StructurePlanningSignature.from_facts(
-                    StructureProjectionStateFacts.from_structure(current_structure)
-                ),
                 proposals=workflow_proposals(
                     (unmet_transformer, satisfying_transformer)
                 ),
             )
 
         return WorkflowPlanningOutcome(
-            structure_planning_signature=StructurePlanningSignature.from_facts(
-                StructureProjectionStateFacts.from_structure(current_structure)
-            ),
             proposals=workflow_proposals(()),
         )
 

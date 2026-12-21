@@ -1,6 +1,5 @@
 """Default workflow action registry assembly."""
 
-from protrepair.structure.bound_peptide_ports import active_peptide_ports
 from protrepair.workflow.actions.backbone_window_refinement import (
     BackboneWindowRefinementTransformer,
 )
@@ -40,7 +39,6 @@ from protrepair.workflow.actions.terminal_augmentation import (
 from protrepair.workflow.planning.action.domain import WorkflowActionDomain
 from protrepair.workflow.planning.action.registry import WorkflowActionRegistryEntry
 from protrepair.workflow.planning.default_action_registry.bonded_geometry_proposals import (
-    bonded_geometry_is_admissible,
     bonded_geometry_proposals,
 )
 from protrepair.workflow.planning.default_action_registry.capabilities import (
@@ -62,159 +60,117 @@ from protrepair.workflow.planning.default_action_registry.capabilities import (
     TERMINAL_AUGMENTATION_CAPABILITY,
 )
 from protrepair.workflow.planning.default_action_registry.completion_proposals import (
+    heavy_atom_completion_proposals,
+    hydrogen_completion_proposals,
+    retained_non_polymer_hydrogen_completion_proposals,
     site_protonation_proposals,
 )
-from protrepair.workflow.planning.default_action_registry.proposals import (
-    backbone_window_refinement_is_admissible,
-    backbone_window_refinement_proposals,
-    committed_packing_is_admissible,
+from protrepair.workflow.planning.default_action_registry.packing_proposals import (
     committed_packing_proposals,
-    disulfide_hydrogen_normalization_is_admissible,
-    disulfide_hydrogen_normalization_proposals,
-    disulfide_topology_resolution_is_admissible,
-    disulfide_topology_resolution_proposals,
-    external_span_reconstruction_is_admissible,
-    external_span_reconstruction_proposals,
-    heavy_atom_completion_is_admissible,
-    heavy_atom_completion_proposals,
-    hydrogen_completion_is_admissible,
-    hydrogen_completion_proposals,
-    local_refinement_is_admissible,
+)
+from protrepair.workflow.planning.default_action_registry.refinement_proposals import (
+    backbone_window_refinement_proposals,
     local_refinement_proposals,
-    retained_non_polymer_hydrogen_completion_is_admissible,
-    retained_non_polymer_hydrogen_completion_proposals,
-    stereochemistry_correction_is_admissible,
+)
+from protrepair.workflow.planning.default_action_registry.span_proposals import (
+    external_span_reconstruction_proposals,
+)
+from protrepair.workflow.planning.default_action_registry.stereochemistry_proposals import (
     stereochemistry_correction_proposals,
-    terminal_augmentation_is_admissible,
-    terminal_augmentation_proposals,
 )
 from protrepair.workflow.planning.default_action_registry.terminal_proposals import (
     peptide_cap_proposals,
+    terminal_augmentation_proposals,
 )
 from protrepair.workflow.planning.default_action_registry.topology_proposals import (
-    polymer_hydrogen_topology_resolution_is_admissible,
+    disulfide_hydrogen_normalization_proposals,
+    disulfide_topology_resolution_proposals,
     polymer_hydrogen_topology_resolution_proposals,
     retained_non_polymer_topology_resolution_proposals,
-)
-
-REQUEST_DRIVEN_WORKFLOW_ACTION_REGISTRY: tuple[
-    WorkflowActionRegistryEntry[WorkflowActionDomain],
-    ...,
-] = (
-    WorkflowActionRegistryEntry(
-        action_type=HeavyAtomCompletionTransformer,
-        capability=HEAVY_ATOM_COMPLETION_CAPABILITY,
-        is_admissible_for_domain=heavy_atom_completion_is_admissible,
-        proposals_for_domain=heavy_atom_completion_proposals,
-    ),
-    WorkflowActionRegistryEntry(
-        action_type=DisulfideTopologyResolutionTransformer,
-        capability=DISULFIDE_TOPOLOGY_RESOLUTION_CAPABILITY,
-        is_admissible_for_domain=disulfide_topology_resolution_is_admissible,
-        proposals_for_domain=disulfide_topology_resolution_proposals,
-    ),
-    WorkflowActionRegistryEntry(
-        action_type=DisulfideHydrogenNormalizationTransformer,
-        capability=DISULFIDE_HYDROGEN_NORMALIZATION_CAPABILITY,
-        is_admissible_for_domain=(disulfide_hydrogen_normalization_is_admissible),
-        proposals_for_domain=disulfide_hydrogen_normalization_proposals,
-    ),
-    WorkflowActionRegistryEntry(
-        action_type=PolymerHydrogenTopologyResolutionTransformer,
-        capability=POLYMER_HYDROGEN_TOPOLOGY_RESOLUTION_CAPABILITY,
-        is_admissible_for_domain=polymer_hydrogen_topology_resolution_is_admissible,
-        proposals_for_domain=polymer_hydrogen_topology_resolution_proposals,
-    ),
-    WorkflowActionRegistryEntry(
-        action_type=HydrogenCompletionTransformer,
-        capability=HYDROGEN_COMPLETION_CAPABILITY,
-        is_admissible_for_domain=hydrogen_completion_is_admissible,
-        proposals_for_domain=hydrogen_completion_proposals,
-    ),
-    WorkflowActionRegistryEntry(
-        action_type=RetainedNonPolymerHydrogenCompletionTransformer,
-        capability=RETAINED_NON_POLYMER_HYDROGEN_COMPLETION_CAPABILITY,
-        is_admissible_for_domain=(
-            retained_non_polymer_hydrogen_completion_is_admissible
-        ),
-        proposals_for_domain=retained_non_polymer_hydrogen_completion_proposals,
-    ),
-    WorkflowActionRegistryEntry(
-        action_type=RetainedNonPolymerTopologyResolutionTransformer,
-        capability=RETAINED_NON_POLYMER_TOPOLOGY_RESOLUTION_CAPABILITY,
-        is_admissible_for_domain=lambda domain: bool(
-            retained_non_polymer_topology_resolution_proposals(domain)
-        ),
-        proposals_for_domain=retained_non_polymer_topology_resolution_proposals,
-    ),
-    WorkflowActionRegistryEntry(
-        action_type=TerminalAugmentationTransformer,
-        capability=TERMINAL_AUGMENTATION_CAPABILITY,
-        is_admissible_for_domain=terminal_augmentation_is_admissible,
-        proposals_for_domain=terminal_augmentation_proposals,
-    ),
-    WorkflowActionRegistryEntry(
-        action_type=BondedGeometryRepairTransformer,
-        capability=BONDED_GEOMETRY_CAPABILITY,
-        is_admissible_for_domain=bonded_geometry_is_admissible,
-        proposals_for_domain=bonded_geometry_proposals,
-    ),
-)
-
-EXPLICIT_WORKFLOW_ACTION_REGISTRY: tuple[
-    WorkflowActionRegistryEntry[WorkflowActionDomain],
-    ...,
-] = (
-    WorkflowActionRegistryEntry(
-        action_type=PeptideCappingTransformer,
-        capability=PEPTIDE_CAPPING_CAPABILITY,
-        is_admissible_for_domain=lambda domain: active_peptide_ports() is not None,
-        proposals_for_domain=peptide_cap_proposals,
-    ),
-    WorkflowActionRegistryEntry(
-        action_type=ExternalSpanReconstructionTransformer,
-        capability=EXTERNAL_SPAN_RECONSTRUCTION_CAPABILITY,
-        is_admissible_for_domain=external_span_reconstruction_is_admissible,
-        proposals_for_domain=external_span_reconstruction_proposals,
-    ),
-    WorkflowActionRegistryEntry(
-        action_type=CommittedPackingTransformer,
-        capability=COMMITTED_PACKING_CAPABILITY,
-        is_admissible_for_domain=committed_packing_is_admissible,
-        proposals_for_domain=committed_packing_proposals,
-    ),
-    WorkflowActionRegistryEntry(
-        action_type=StereochemistryCorrectionTransformer,
-        capability=STEREOCHEMISTRY_CORRECTION_CAPABILITY,
-        is_admissible_for_domain=stereochemistry_correction_is_admissible,
-        proposals_for_domain=stereochemistry_correction_proposals,
-    ),
-    WorkflowActionRegistryEntry(
-        action_type=BackboneWindowRefinementTransformer,
-        capability=BACKBONE_WINDOW_REFINEMENT_CAPABILITY,
-        is_admissible_for_domain=backbone_window_refinement_is_admissible,
-        proposals_for_domain=backbone_window_refinement_proposals,
-    ),
-    WorkflowActionRegistryEntry(
-        action_type=LocalRefinementTransformer,
-        capability=LOCAL_REFINEMENT_CAPABILITY,
-        is_admissible_for_domain=local_refinement_is_admissible,
-        proposals_for_domain=local_refinement_proposals,
-    ),
-    WorkflowActionRegistryEntry(
-        action_type=SiteProtonationTransformer,
-        capability=SITE_PROTONATION_CAPABILITY,
-        is_admissible_for_domain=lambda domain: bool(
-            domain.transform_requests.site_protonations
-        ),
-        proposals_for_domain=site_protonation_proposals,
-    ),
 )
 
 WORKFLOW_ACTION_REGISTRY: tuple[
     WorkflowActionRegistryEntry[WorkflowActionDomain],
     ...,
 ] = (
-    *REQUEST_DRIVEN_WORKFLOW_ACTION_REGISTRY,
-    *EXPLICIT_WORKFLOW_ACTION_REGISTRY,
+    WorkflowActionRegistryEntry(
+        action_type=HeavyAtomCompletionTransformer,
+        capability=HEAVY_ATOM_COMPLETION_CAPABILITY,
+        proposals_for_domain=heavy_atom_completion_proposals,
+    ),
+    WorkflowActionRegistryEntry(
+        action_type=DisulfideTopologyResolutionTransformer,
+        capability=DISULFIDE_TOPOLOGY_RESOLUTION_CAPABILITY,
+        proposals_for_domain=disulfide_topology_resolution_proposals,
+    ),
+    WorkflowActionRegistryEntry(
+        action_type=DisulfideHydrogenNormalizationTransformer,
+        capability=DISULFIDE_HYDROGEN_NORMALIZATION_CAPABILITY,
+        proposals_for_domain=disulfide_hydrogen_normalization_proposals,
+    ),
+    WorkflowActionRegistryEntry(
+        action_type=PolymerHydrogenTopologyResolutionTransformer,
+        capability=POLYMER_HYDROGEN_TOPOLOGY_RESOLUTION_CAPABILITY,
+        proposals_for_domain=polymer_hydrogen_topology_resolution_proposals,
+    ),
+    WorkflowActionRegistryEntry(
+        action_type=HydrogenCompletionTransformer,
+        capability=HYDROGEN_COMPLETION_CAPABILITY,
+        proposals_for_domain=hydrogen_completion_proposals,
+    ),
+    WorkflowActionRegistryEntry(
+        action_type=RetainedNonPolymerHydrogenCompletionTransformer,
+        capability=RETAINED_NON_POLYMER_HYDROGEN_COMPLETION_CAPABILITY,
+        proposals_for_domain=retained_non_polymer_hydrogen_completion_proposals,
+    ),
+    WorkflowActionRegistryEntry(
+        action_type=RetainedNonPolymerTopologyResolutionTransformer,
+        capability=RETAINED_NON_POLYMER_TOPOLOGY_RESOLUTION_CAPABILITY,
+        proposals_for_domain=retained_non_polymer_topology_resolution_proposals,
+    ),
+    WorkflowActionRegistryEntry(
+        action_type=TerminalAugmentationTransformer,
+        capability=TERMINAL_AUGMENTATION_CAPABILITY,
+        proposals_for_domain=terminal_augmentation_proposals,
+    ),
+    WorkflowActionRegistryEntry(
+        action_type=BondedGeometryRepairTransformer,
+        capability=BONDED_GEOMETRY_CAPABILITY,
+        proposals_for_domain=bonded_geometry_proposals,
+    ),
+    WorkflowActionRegistryEntry(
+        action_type=PeptideCappingTransformer,
+        capability=PEPTIDE_CAPPING_CAPABILITY,
+        proposals_for_domain=peptide_cap_proposals,
+    ),
+    WorkflowActionRegistryEntry(
+        action_type=ExternalSpanReconstructionTransformer,
+        capability=EXTERNAL_SPAN_RECONSTRUCTION_CAPABILITY,
+        proposals_for_domain=external_span_reconstruction_proposals,
+    ),
+    WorkflowActionRegistryEntry(
+        action_type=CommittedPackingTransformer,
+        capability=COMMITTED_PACKING_CAPABILITY,
+        proposals_for_domain=committed_packing_proposals,
+    ),
+    WorkflowActionRegistryEntry(
+        action_type=StereochemistryCorrectionTransformer,
+        capability=STEREOCHEMISTRY_CORRECTION_CAPABILITY,
+        proposals_for_domain=stereochemistry_correction_proposals,
+    ),
+    WorkflowActionRegistryEntry(
+        action_type=BackboneWindowRefinementTransformer,
+        capability=BACKBONE_WINDOW_REFINEMENT_CAPABILITY,
+        proposals_for_domain=backbone_window_refinement_proposals,
+    ),
+    WorkflowActionRegistryEntry(
+        action_type=LocalRefinementTransformer,
+        capability=LOCAL_REFINEMENT_CAPABILITY,
+        proposals_for_domain=local_refinement_proposals,
+    ),
+    WorkflowActionRegistryEntry(
+        action_type=SiteProtonationTransformer,
+        capability=SITE_PROTONATION_CAPABILITY,
+        proposals_for_domain=site_protonation_proposals,
+    ),
 )

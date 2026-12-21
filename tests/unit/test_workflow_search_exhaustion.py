@@ -23,7 +23,6 @@ from protrepair.io import read_structure_string, write_structure_string
 from protrepair.scope import AtomSetScope, ResidueSetScope
 from protrepair.state import (
     HydrogenCoverageState,
-    StructureProjectionStateFacts,
 )
 from protrepair.structure import ProteinStructure
 from protrepair.structure.provenance import FileFormat
@@ -81,9 +80,6 @@ from protrepair.workflow.planning.action.registry import WorkflowStateAction
 from protrepair.workflow.planning.planner import (
     WorkflowPlannerMemory,
     WorkflowPlanningOutcome,
-)
-from protrepair.workflow.planning.transformation.runtime import (
-    StructurePlanningSignature,
 )
 
 
@@ -169,9 +165,6 @@ def test_exhaustion_selects_retained_branch_not_last_action_output(
         planned_labels.append(label)
         terminal = label in terminal_labels
         return WorkflowPlanningOutcome(
-            structure_planning_signature=StructurePlanningSignature.from_facts(
-                StructureProjectionStateFacts.from_structure(current_structure)
-            ),
             proposals=workflow_proposals(() if terminal else (first, second)),
         )
 
@@ -332,9 +325,6 @@ def test_exhaustion_preserves_final_parser_diagnostics(
     def plan(current_structure: ProteinStructure, **kwargs) -> WorkflowPlanningOutcome:
         del kwargs
         return WorkflowPlanningOutcome(
-            structure_planning_signature=StructurePlanningSignature.from_facts(
-                StructureProjectionStateFacts.from_structure(current_structure)
-            ),
             proposals=workflow_proposals((action,)),
         )
 
@@ -524,9 +514,6 @@ def test_exhaustion_keeps_regression_retained_parent_and_native_receipt(
         del kwargs
         memories.append(planner_memory)
         return WorkflowPlanningOutcome(
-            structure_planning_signature=StructurePlanningSignature.from_facts(
-                StructureProjectionStateFacts.from_structure(current_structure)
-            ),
             proposals=workflow_proposals(
                 (transformer,),
                 selection_mode=WorkflowProposalSelectionMode.QUALITY_ALTERNATIVE,

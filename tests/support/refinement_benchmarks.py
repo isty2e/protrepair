@@ -992,5 +992,6 @@ __all__ = [
     "focus_atom_displacement_metrics",
     "load_case_structure",
     "prepare_case_structure",
+    "resolve_fixture_path",
     "run_refinement_benchmark_case",
 ]

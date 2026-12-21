@@ -47,7 +47,7 @@ from protrepair.workflow.planning.assessment.goal_support import (
 )
 from protrepair.workflow.planning.capability import WorkflowCapabilityDeficitFamily
 from protrepair.workflow.planning.default_action_registry import (
-    REQUEST_DRIVEN_WORKFLOW_ACTION_REGISTRY,
+    WORKFLOW_ACTION_REGISTRY,
 )
 
 
@@ -63,8 +63,7 @@ def test_unsupported_requested_goals_uses_capability_registry() -> None:
     unsupported_goals = unsupported_requested_goals(
         RequestedGoalSet((requested_goal,)),
         capabilities=tuple(
-            registry_entry.capability
-            for registry_entry in REQUEST_DRIVEN_WORKFLOW_ACTION_REGISTRY
+            registry_entry.capability for registry_entry in WORKFLOW_ACTION_REGISTRY
         ),
     )
 
@@ -131,8 +130,7 @@ def test_blocked_goal_projection_marks_heavy_support_blockers() -> None:
         state_deficit=state_deficit,
         planning_context=WorkflowPlanningContext(),
         capabilities=tuple(
-            registry_entry.capability
-            for registry_entry in REQUEST_DRIVEN_WORKFLOW_ACTION_REGISTRY
+            registry_entry.capability for registry_entry in WORKFLOW_ACTION_REGISTRY
         ),
     )
 
@@ -227,8 +225,7 @@ def test_blocked_goal_projection_marks_chemistry_blockers() -> None:
         state_deficit=state_deficit,
         planning_context=WorkflowPlanningContext(),
         capabilities=tuple(
-            registry_entry.capability
-            for registry_entry in REQUEST_DRIVEN_WORKFLOW_ACTION_REGISTRY
+            registry_entry.capability for registry_entry in WORKFLOW_ACTION_REGISTRY
         ),
     )
 
@@ -249,8 +246,7 @@ def test_clash_goal_stays_unsupported_without_matching_capability() -> None:
     unsupported_goals = unsupported_requested_goals(
         RequestedGoalSet((requested_goal,)),
         capabilities=tuple(
-            registry_entry.capability
-            for registry_entry in REQUEST_DRIVEN_WORKFLOW_ACTION_REGISTRY
+            registry_entry.capability for registry_entry in WORKFLOW_ACTION_REGISTRY
         ),
     )
 

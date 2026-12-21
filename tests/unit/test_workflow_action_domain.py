@@ -82,8 +82,7 @@ from protrepair.workflow.contracts import (
 )
 from protrepair.workflow.planning.action.domain import WorkflowActionDomain
 from protrepair.workflow.planning.action.registry import (
-    action_adoption_for_registry,
-    action_registry_entry_for_type,
+    action_registry_capabilities,
 )
 from protrepair.workflow.planning.assessment.deficits import (
     WorkflowDeficitObservation,
@@ -94,7 +93,6 @@ from protrepair.workflow.planning.default_action_registry import (
     WORKFLOW_ACTION_REGISTRY,
 )
 from protrepair.workflow.planning.default_action_registry.completion_proposals import (
-    hydrogen_completion_is_admissible,
     hydrogen_completion_proposals,
 )
 from protrepair.workflow.planning.default_action_registry.terminal_proposals import (
@@ -104,7 +102,10 @@ from protrepair.workflow.planning.default_action_registry.topology_proposals imp
     polymer_hydrogen_topology_resolution_proposals,
 )
 from protrepair.workflow.planning.intrinsic_geometry import PlanningIntrinsicGeometry
-from protrepair.workflow.planning.planner import plan_workflow_actions
+from protrepair.workflow.planning.planner import (
+    WorkflowPlannerMemory,
+    plan_workflow_actions,
+)
 
 
 def test_heavy_completion_domain_is_admissible_for_required_atom_coverage() -> None:
@@ -347,18 +348,6 @@ def test_external_span_domain_requires_selected_gap_and_donor_context() -> None:
     assert _is_admissible(ExternalSpanReconstructionTransformer, admissible_domain)
 
 
-def test_workflow_action_domain_exposes_cohesive_read_views() -> None:
-    """Action-domain query families should be owned by focused read views."""
-
-    domain = _workflow_action_domain(_heavy_complete_structure())
-
-    assert domain.completion.requires_atom_completion() is False
-    assert domain.explicit_repair.prerequisite_residue_ids() == ()
-    assert domain.memory.has_prior_augmentation_adoption() is False
-    assert domain.burden.has_intrinsic_geometry_burden() is False
-    assert domain.span_reconstruction.allows_reconstruction() is False
-
-
 @pytest.mark.parametrize("change", ["carrier", "library"])
 def test_action_domain_rejects_geometry_from_a_different_context(change: str) -> None:
     domain = _workflow_action_domain(_heavy_complete_structure())
@@ -400,27 +389,6 @@ def test_local_refinement_domain_can_use_prior_augmentation_memory() -> None:
     )
 
     assert _is_admissible(LocalRefinementTransformer, domain)
-
-
-def test_automatic_local_refinement_stays_blocked_after_prior_refinement() -> None:
-    """Prior local refinement should block generic automatic re-entry."""
-
-    residue_id = ResidueId("A", 1)
-    adopted_refinement = LocalRefinementTransformer.from_repair_refinement(
-        RepairRefinementSpec(
-            scope_spec=LocalScopeSpec.from_residues((residue_id,)),
-            binding=ManualContinuousRelaxationBinding(
-                ContinuousRelaxationForceField.UFF
-            ),
-        )
-    )
-    structure = _heavy_complete_structure()
-    domain = _workflow_action_domain(
-        structure,
-        adopted_transformers=(adopted_refinement,),
-    )
-
-    assert not _is_admissible(LocalRefinementTransformer, domain)
 
 
 def test_explicit_repair_refinement_requires_local_atom_completion() -> None:
@@ -466,7 +434,7 @@ def test_explicit_repair_refinement_requires_local_hydrogen_completion() -> None
 
 @pytest.mark.parametrize("whole_h", (False, True))
 @pytest.mark.parametrize("local_h", (False, True))
-def test_hydrogen_preparation_activation_agrees_for_domain_and_cold_calls(
+def test_hydrogen_preparation_activation_follows_global_or_local_request(
     whole_h, local_h
 ):
     source = _heavy_complete_structure()
@@ -497,17 +465,10 @@ def test_hydrogen_preparation_activation_agrees_for_domain_and_cold_calls(
     assert goals.requests_hydrogen_preparation(required_residue_ids=required) is (
         whole_h or local_h
     )
-    cold = transformer_candidates.plan_hydrogen_completion_transformers(
-        source,
-        requested_goals=goals,
-        component_library=domain.component_library,
-        required_residue_ids=required,
-    )
-    assert domain.hydrogen_planning_outcome == cold
 
 
 @pytest.mark.parametrize("empty", (False, True))
-def test_hydrogen_admissibility_and_proposals_share_one_complete_plan(empty):
+def test_hydrogen_proposals_require_writable_targets(empty):
     source = augment_c_terminal_oxt(_heavy_complete_structure()).structure
     if empty:
         source = build_structure(chains=(), source_format=FileFormat.PDB)
@@ -521,19 +482,7 @@ def test_hydrogen_admissibility_and_proposals_share_one_complete_plan(empty):
             )
         ),
     )
-    original = transformer_candidates.plan_hydrogen_completion_transformers
-    with patch.object(
-        transformer_candidates, "plan_hydrogen_completion_transformers", wraps=original
-    ) as plan:
-        admissible = hydrogen_completion_is_admissible(domain)
-        first = hydrogen_completion_proposals(domain)
-        second = hydrogen_completion_proposals(domain)
-    assert admissible == bool(first)
-    assert bool(first) is not empty
-    assert first == second
-    assert plan.call_count == 1
-    assert plan.call_args.kwargs["observed_preparation"].context.source is source
-    assert domain.hydrogen_planning_outcome is domain.hydrogen_planning_outcome
+    assert bool(hydrogen_completion_proposals(domain)) is not empty
 
 
 def test_local_hydrogen_activation_does_not_select_other_residues_or_termini():
@@ -542,14 +491,16 @@ def test_local_hydrogen_activation_does_not_select_other_residues_or_termini():
     source = source.without_atom_refs((AtomRef(terminal_id, "OXT"),))
     selected = (ResidueId("A", 1),)
     library = build_default_component_library()
-    planned = transformer_candidates.plan_hydrogen_completion_transformers(
-        source,
-        requested_goals=RequestedGoalSet(),
-        component_library=library,
-        required_residue_ids=selected,
+    observation = StructureChemistryObservation(source, component_library=library)
+    assert (
+        transformer_candidates.hydrogen_completion_targets(
+            observation.whole_structure_facts()[1],
+            preparation=observation.hydrogen_expectation_model.polymer_preparation,
+            whole_structure=False,
+            required_residue_ids=selected,
+        )
+        == selected
     )
-    assert len(planned.transformers) == 1
-    assert planned.transformers[0].covered_residue_ids() == frozenset(selected)
     assert (
         TerminalAugmentationTransformer.planned_candidate(
             source,
@@ -605,32 +556,8 @@ def test_inactive_hydrogen_plan_never_acquires_preparation():
         "__init__",
         side_effect=AssertionError("inactive preparation"),
     ):
-        assert not hydrogen_completion_is_admissible(domain)
         assert not hydrogen_completion_proposals(domain)
         assert not terminal_augmentation_proposals(domain)
-    assert domain.hydrogen_planning_outcome is domain.hydrogen_planning_outcome
-
-
-def test_failed_hydrogen_plan_is_not_cached_as_an_empty_success():
-    domain = _workflow_action_domain(
-        _heavy_complete_structure(),
-        requested_goals=RequestedGoalSet(
-            (
-                requested_process_goal(
-                    scope=WholeStructureScope(), value=HydrogenCoverageState.COMPLETE
-                ),
-            )
-        ),
-    )
-    with patch.object(
-        transformer_candidates,
-        "plan_hydrogen_completion_transformers",
-        side_effect=ValueError("failed planning"),
-    ) as plan:
-        for _ in range(2):
-            with pytest.raises(ValueError, match="failed planning"):
-                hydrogen_completion_proposals(domain)
-    assert plan.call_count == 2
 
 
 @pytest.mark.parametrize("terminal_first", (False, True))
@@ -747,27 +674,19 @@ def _workflow_action_domain(
         explicit_repair_refinement_execution_projection=(
             explicit_repair_refinement_execution_projection
         ),
-        adopted_actions=tuple(
-            adoption
-            for adopted_transformer in adopted_transformers
-            if (
-                adoption := action_adoption_for_registry(
-                    adopted_transformer,
-                    registry=WORKFLOW_ACTION_REGISTRY,
-                )
-            )
-            is not None
+        memory=WorkflowPlannerMemory(
+            adopted_transformers=adopted_transformers
+        ).read_view(
+            capabilities=action_registry_capabilities(WORKFLOW_ACTION_REGISTRY)
         ),
     )
 
 
 def _is_admissible(action_type, domain: WorkflowActionDomain) -> bool:
-    entry = action_registry_entry_for_type(
-        action_type,
-        registry=WORKFLOW_ACTION_REGISTRY,
+    entry = next(
+        entry for entry in WORKFLOW_ACTION_REGISTRY if entry.action_type is action_type
     )
-    assert entry is not None
-    return entry.is_admissible(domain)
+    return bool(entry.proposals(domain))
 
 
 def _sidechain_incomplete_structure():

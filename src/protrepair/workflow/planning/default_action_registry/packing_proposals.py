@@ -2,7 +2,6 @@
 
 from protrepair.diagnostics.parser_readability import (
     RDKitProximityBondCluster,
-    rdkit_no_conect_extra_proximity_bond_clusters,
 )
 from protrepair.diagnostics.parser_topology import (
     ambiguous_disulfide_partner_residue_ids_by_residue,
@@ -21,25 +20,6 @@ from protrepair.workflow.planning.action.proposals import (
     WorkflowActionProposal,
     WorkflowProposalSelectionMode,
 )
-from protrepair.workflow.planning.default_action_registry.capabilities import (
-    COMMITTED_PACKING_CAPABILITY,
-)
-
-
-def committed_packing_is_admissible(domain: WorkflowActionDomain) -> bool:
-    """Return whether committed packing is admissible in the active domain."""
-
-    if (
-        CommittedPackingTransformer.planned_candidate(
-            domain.structure,
-            transform_requests=domain.transform_requests,
-            component_library=domain.component_library,
-        )
-        is not None
-    ):
-        return True
-
-    return bool(_automatic_committed_packing_specs(domain))
 
 
 def committed_packing_proposals(
@@ -56,7 +36,6 @@ def committed_packing_proposals(
         return (
             WorkflowActionProposal(
                 transformer=committed_packing_transformer,
-                capability=COMMITTED_PACKING_CAPABILITY,
                 explicitly_requested=True,
                 selection_mode=WorkflowProposalSelectionMode.QUALITY_ALTERNATIVE,
             ),
@@ -65,7 +44,6 @@ def committed_packing_proposals(
     return tuple(
         WorkflowActionProposal(
             transformer=CommittedPackingTransformer.from_planned_spec(packing_spec),
-            capability=COMMITTED_PACKING_CAPABILITY,
             explicitly_requested=False,
             selection_mode=WorkflowProposalSelectionMode.QUALITY_ALTERNATIVE,
         )
@@ -116,14 +94,13 @@ def _automatic_committed_packing_specs(
         )
     ):
         return ()
-    if not domain.relaxation_executions:
+    if not domain.memory.relaxation_executions:
         return ()
 
     memory = domain.memory
-    clusters = rdkit_no_conect_extra_proximity_bond_clusters(
-        domain.structure,
-        component_library=domain.component_library,
-    )
+    clusters = parser_compatibility_facts.probe.extra_proximity_bond_clusters()
+    if not clusters:
+        return ()
     ambiguous_partners = ambiguous_disulfide_partner_residue_ids_by_residue(
         domain.structure
     )
@@ -215,6 +192,5 @@ def _automatic_packing_parser_burden_residue_ids(
 
 
 __all__ = [
-    "committed_packing_is_admissible",
     "committed_packing_proposals",
 ]

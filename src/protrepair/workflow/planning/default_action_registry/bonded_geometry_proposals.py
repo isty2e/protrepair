@@ -13,15 +13,6 @@ from protrepair.workflow.planning.action.proposals import (
     WorkflowActionProposal,
     WorkflowProposalSelectionMode,
 )
-from protrepair.workflow.planning.default_action_registry.capabilities import (
-    BONDED_GEOMETRY_CAPABILITY,
-)
-
-
-def bonded_geometry_is_admissible(domain: WorkflowActionDomain) -> bool:
-    """Do not activate motion from report-only findings."""
-
-    return domain.requested_goals.requests_bonded_geometry_repair()
 
 
 def bonded_geometry_proposals(
@@ -29,6 +20,8 @@ def bonded_geometry_proposals(
 ) -> tuple[WorkflowActionProposal, ...]:
     """Offer one scope per planning step; the workflow meters each attempt."""
 
+    if not domain.requested_goals.requests_bonded_geometry_repair():
+        return ()
     observation = domain.chemistry_observation
     geometry = observation.bonded_geometry_for_scopes(
         domain.requested_goals.bonded_geometry_repair_scopes()
@@ -38,7 +31,7 @@ def bonded_geometry_proposals(
     )
     history: dict[BondedTerm, list[WorkflowActionAttempt]] = defaultdict(list)
     followups: set[BondedTerm] = set()
-    for attempt in domain.attempts:
+    for attempt in domain.memory.attempts:
         if isinstance(attempt.transformer, BondedGeometryRepairTransformer):
             focus = attempt.transformer.focus
             history[focus].append(attempt)
@@ -64,7 +57,6 @@ def bonded_geometry_proposals(
             return (
                 WorkflowActionProposal(
                     transformer=mover,
-                    capability=BONDED_GEOMETRY_CAPABILITY,
                     selection_mode=WorkflowProposalSelectionMode.QUALITY_ALTERNATIVE,
                 ),
             )

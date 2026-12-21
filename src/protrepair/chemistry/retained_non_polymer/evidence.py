@@ -93,6 +93,9 @@ def evidence_by_residue_id(
 
 
 __all__ = [
+    "BoundRetainedChemistry",
+    "CorrespondenceFailure",
+    "RefusedSmiles",
     "RetainedNonPolymerChemistryEvidence",
     "SelectedRetainedChemistry",
     "evidence_by_residue_id",

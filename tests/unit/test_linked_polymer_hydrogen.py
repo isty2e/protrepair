@@ -58,7 +58,6 @@ from protrepair.transformer.result import TransformationResult
 from protrepair.workflow.contracts import LigandPolicy, StructureIngressOptions
 from protrepair.workflow.contracts.planning import WorkflowPlanningContext
 from protrepair.workflow.contracts.request import (
-    RequestedGoalSet,
     WorkflowTransformRequests,
     requested_process_goal,
 )
@@ -68,7 +67,7 @@ from protrepair.workflow.engine.reporting import (
     evaluate_workflow_branch_quality_score,
 )
 from protrepair.workflow.planning.completion.transformer_candidates import (
-    plan_hydrogen_completion_transformers,
+    hydrogen_completion_targets,
 )
 
 SERINE = ResidueId("A", 1)
@@ -289,14 +288,13 @@ def test_pdb_conect_metal_is_not_promoted_to_typed_coordination(typed: bool) -> 
 
 def test_unresolved_only_does_not_repeatedly_propose_hydrogen_completion() -> None:
     structure = materialize_hydrogens_core(linked_serine()).structure
-    outcome = plan_hydrogen_completion_transformers(
-        structure,
-        requested_goals=RequestedGoalSet(
-            heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE)
-        ),
-        component_library=build_default_component_library(),
+    obs = StructureChemistryObservation(structure)
+    targets = hydrogen_completion_targets(
+        obs.whole_structure_facts()[1],
+        preparation=obs.hydrogen_expectation_model.polymer_preparation,
+        whole_structure=True,
     )
-    assert not outcome.transformers
+    assert not targets
 
 
 def test_heavy_only_workflow_does_not_add_unrequested_h_diagnostic() -> None:
@@ -610,14 +608,13 @@ def test_no_op_suppression_keeps_independent_fixed_h_failure_reason() -> None:
     ):
         preparation.fixed_hydrogen_atom_sites(SERINE)
     assert not preparation.has_pending_hydrogen_updates(SERINE)
-    outcome = plan_hydrogen_completion_transformers(
-        source,
-        requested_goals=RequestedGoalSet(
-            heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE)
-        ),
-        component_library=library,
+    obs = StructureChemistryObservation(source, component_library=library)
+    targets = hydrogen_completion_targets(
+        obs.whole_structure_facts()[1],
+        preparation=obs.hydrogen_expectation_model.polymer_preparation,
+        whole_structure=True,
     )
-    assert not outcome.transformers
+    assert not targets
     result = process_structure(
         source,
         ingress=StructureIngressOptions(ligand_policy=LigandPolicy.KEEP),

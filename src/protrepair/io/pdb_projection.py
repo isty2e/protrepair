@@ -134,7 +134,7 @@ def rdkit_pdb_projection_unavailability(
     RDKitPDBProjectionUnavailable or None
         First unsupported chain ID or residue number, or None.
     """
-    for residue in structure.constitution.iter_residues(include_ligands=True):
+    for residue in structure.constitution.residue_slots:
         residue_id = residue.residue_id
         chain = residue_id.chain_id
         if not pdb_text_field_fits(chain, width=2):

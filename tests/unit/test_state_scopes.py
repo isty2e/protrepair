@@ -43,11 +43,6 @@ from protrepair.structure.snapshot import (
 from protrepair.transformer.atom_input import AtomInput, AtomInputBasis
 from protrepair.transformer.context import ProteinTransformationContext
 from protrepair.transformer.local import LocalScopeSpec
-from protrepair.workflow.planning.completion import (
-    WorkflowAnchorAtomPairExecutionScope,
-    WorkflowCompositeExecutionScope,
-    WorkflowResidueSetExecutionScope,
-)
 
 
 def _single_residue_structure() -> ProteinStructure:
@@ -187,61 +182,6 @@ def test_local_and_semantic_scopes_project_into_canonical_state_scopes() -> None
                     "N",
                 ),
             ),
-        )
-    )
-
-
-def test_workflow_execution_scopes_project_into_canonical_state_scopes() -> None:
-    """Workflow execution scopes should share the canonical state-scope basis."""
-
-    residue_scope = WorkflowResidueSetExecutionScope(
-        residue_ids=(
-            ResidueId(chain_id="A", seq_num=10),
-            ResidueId(chain_id="A", seq_num=11),
-        )
-    )
-    anchor_scope = WorkflowAnchorAtomPairExecutionScope(
-        left_anchor_atom_ref=AtomRef(ResidueId(chain_id="A", seq_num=10), "C"),
-        right_anchor_atom_ref=AtomRef(ResidueId(chain_id="A", seq_num=11), "N"),
-    )
-    composite_scope = WorkflowCompositeExecutionScope(
-        scopes=(residue_scope, anchor_scope)
-    )
-
-    assert residue_scope.as_scope() == (
-        ResidueSetScope(
-            residue_ids=(
-                ResidueId(chain_id="A", seq_num=10),
-                ResidueId(chain_id="A", seq_num=11),
-            )
-        )
-    )
-    assert anchor_scope.as_scope() == (
-        AnchorAtomPairScope(
-            left_anchor_atom_ref=AtomRef(ResidueId(chain_id="A", seq_num=10), "C"),
-            right_anchor_atom_ref=AtomRef(ResidueId(chain_id="A", seq_num=11), "N"),
-        )
-    )
-    assert composite_scope.as_scope() == (
-        CompositeScope(
-            scopes=(
-                ResidueSetScope(
-                    residue_ids=(
-                        ResidueId(chain_id="A", seq_num=10),
-                        ResidueId(chain_id="A", seq_num=11),
-                    )
-                ),
-                AnchorAtomPairScope(
-                    left_anchor_atom_ref=AtomRef(
-                        ResidueId(chain_id="A", seq_num=10),
-                        "C",
-                    ),
-                    right_anchor_atom_ref=AtomRef(
-                        ResidueId(chain_id="A", seq_num=11),
-                        "N",
-                    ),
-                ),
-            )
         )
     )
 

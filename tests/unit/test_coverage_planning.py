@@ -14,7 +14,7 @@ from tests.support.request_builders import (
 )
 
 from protrepair.geometry import Vec3
-from protrepair.scope import AbsentResidueSpanScope
+from protrepair.scope import AbsentResidueSpanScope, ResidueSetScope
 from protrepair.state import HydrogenCoverageState
 from protrepair.structure.labels import ResidueId
 from protrepair.structure.polymer_blueprint import (
@@ -37,45 +37,10 @@ from protrepair.workflow.contracts import (
     ExternalSpanReconstructionSpec,
     RequestedGoalSet,
 )
-from protrepair.workflow.planning.coverage import plan_coverage_transformers
 from protrepair.workflow.planning.planner import (
     WorkflowPlannerMemory,
     plan_workflow_actions,
 )
-
-
-def test_plan_coverage_transformers_splits_internal_gap_from_atom_completion() -> None:
-    """Coverage planning should keep span and atom completion in separate phases."""
-
-    structure = _gap_and_sidechain_gap_structure()
-    reconstruction_spec = _internal_gap_reconstruction_spec()
-
-    outcome = plan_coverage_transformers(
-        structure,
-        requested_goals=RequestedGoalSet(
-            heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE)
-        ),
-        transform_requests=transform_requests(
-            external_span_reconstructions=(reconstruction_spec,)
-        ),
-        component_library=_component_library(),
-        coverage_facts=_coverage_facts(structure),
-        chemistry_readiness_facts=_chemistry_readiness_facts(structure),
-    )
-
-    assert len(outcome.span_reconstruction_transformers) == 1
-    assert isinstance(
-        outcome.span_reconstruction_transformers[0],
-        ExternalSpanReconstructionTransformer,
-    )
-    assert len(outcome.atom_completion_transformers) == 1
-    assert isinstance(
-        outcome.atom_completion_transformers[0],
-        HeavyAtomCompletionTransformer,
-    )
-    assert (
-        outcome.current_phase_transformers() == outcome.span_reconstruction_transformers
-    )
 
 
 def test_plan_workflow_actions_emits_span_before_atom_completion() -> None:
@@ -166,7 +131,7 @@ def test_plan_workflow_actions_reaches_hydrogen_after_coverage_phases() -> None:
 
     structure = _sidechain_gap_structure()
     adopted_heavy_transformer = HeavyAtomCompletionTransformer.from_completion_scope(
-        scope=_whole_chain_scope()
+        scope=ResidueSetScope(residue_ids=(ResidueId("A", 1),))
     )
 
     first_outcome = plan_workflow_actions(
@@ -432,27 +397,3 @@ def _atoms(*atom_names: str):
         )
         for name in atom_names
     )
-
-
-def _component_library():
-    from protrepair.chemistry import build_default_component_library
-
-    return build_default_component_library()
-
-
-def _coverage_facts(structure):
-    from protrepair.state import StructureCoverageFacts
-
-    return StructureCoverageFacts.from_structure(structure)
-
-
-def _chemistry_readiness_facts(structure):
-    from protrepair.state import StructureChemistryReadinessFacts
-
-    return StructureChemistryReadinessFacts.from_structure(structure)
-
-
-def _whole_chain_scope():
-    from protrepair.scope import ResidueSetScope
-
-    return ResidueSetScope(residue_ids=(ResidueId("A", 1),))

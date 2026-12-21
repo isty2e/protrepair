@@ -12,6 +12,10 @@ from tests.support.canonical_builders import (
     residue_payload,
 )
 from tests.support.correction_state_fixtures import load_refinement_fixture
+from tests.support.parser_observations import (
+    parser_probe_from_clusters,
+    parser_witness_clusters,
+)
 from tests.support.refinement_benchmarks import load_case_structure
 from tests.support.refinement_cases import REFINEMENT_BENCHMARK_CASES
 from tests.support.scenario_fixture_matrix import SCENARIO_FIXTURE_MATRIX
@@ -28,8 +32,6 @@ from protrepair.state import (
     ClashPresenceState,
     HydrogenCoverageState,
     OrientationCorrectionEligibilityState,
-    ParserCompatibilityProfile,
-    ParserCompatibilityState,
     ProteinStructureObservation,
     SidechainHeavyAtomCompletenessState,
     StereochemistryState,
@@ -643,10 +645,7 @@ def test_process_structure_defers_intrinsic_phase_report_for_hydrogen_complete_r
         "protrepair.workflow.engine.runtime.evaluate_workflow_branch_quality_score",
         lambda *_args, **_kwargs: WorkflowBranchQualityScore(),
     )
-    _patch_workflow_planning_parser_compatibility_facts(
-        monkeypatch,
-        ParserCompatibilityState.COMPATIBLE,
-    )
+    _patch_workflow_planning_parser_compatibility_facts(monkeypatch)
 
     result = process_structure(hydrogenated_structure)
 
@@ -701,11 +700,8 @@ def test_terminal_branch_phase_report_surfaces_parser_incompatibility_as_intrins
     ) -> StructureParserCompatibilityFacts:
         del component_library
         return StructureParserCompatibilityFacts(
-            carrier=current_structure,
-            profile=ParserCompatibilityProfile.RDKIT_NO_CONECT_SANITIZE,
-            compatibility_state=ParserCompatibilityState.INCOMPATIBLE,
-            extra_proximity_bond_count=1,
-            extra_heavy_proximity_bond_count=1,
+            current_structure,
+            parser_probe_from_clusters(parser_witness_clusters(ResidueId("A", 1), 1)),
         )
 
     def _intrinsic_geometry_clear(
@@ -743,10 +739,7 @@ def test_terminal_branch_phase_report_surfaces_parser_incompatibility_as_intrins
         "protrepair.workflow.planning.local_refinement_policy.propose_joint_correction_scopes",
         lambda *_args, **_kwargs: (),
     )
-    _patch_workflow_planning_parser_compatibility_facts(
-        monkeypatch,
-        ParserCompatibilityState.COMPATIBLE,
-    )
+    _patch_workflow_planning_parser_compatibility_facts(monkeypatch)
 
     result = process_structure(hydrogenated_structure)
 
@@ -803,11 +796,8 @@ def test_terminal_branch_phase_report_blocks_parser_incompatibility_on_topology(
     ) -> StructureParserCompatibilityFacts:
         del component_library
         return StructureParserCompatibilityFacts(
-            carrier=current_structure,
-            profile=ParserCompatibilityProfile.RDKIT_NO_CONECT_SANITIZE,
-            compatibility_state=ParserCompatibilityState.INCOMPATIBLE,
-            extra_proximity_bond_count=1,
-            extra_heavy_proximity_bond_count=1,
+            current_structure,
+            parser_probe_from_clusters(parser_witness_clusters(ResidueId("A", 1), 1)),
         )
 
     def _intrinsic_geometry_clear(
@@ -849,10 +839,7 @@ def test_terminal_branch_phase_report_blocks_parser_incompatibility_on_topology(
         "protrepair.workflow.planning.local_refinement_policy.propose_joint_correction_scopes",
         lambda *_args, **_kwargs: (),
     )
-    _patch_workflow_planning_parser_compatibility_facts(
-        monkeypatch,
-        ParserCompatibilityState.COMPATIBLE,
-    )
+    _patch_workflow_planning_parser_compatibility_facts(monkeypatch)
 
     result = process_structure(hydrogenated_structure)
 
@@ -870,7 +857,6 @@ def test_terminal_branch_phase_report_blocks_parser_incompatibility_on_topology(
 
 def _patch_workflow_planning_parser_compatibility_facts(
     monkeypatch: pytest.MonkeyPatch,
-    compatibility_state: ParserCompatibilityState,
 ) -> None:
     """Patch planner-time parser facts without replacing reporting facts."""
 
@@ -883,9 +869,7 @@ def _patch_workflow_planning_parser_compatibility_facts(
         ) -> StructureParserCompatibilityFacts:
             del component_library
             return StructureParserCompatibilityFacts(
-                carrier=current_structure,
-                profile=ParserCompatibilityProfile.RDKIT_NO_CONECT_SANITIZE,
-                compatibility_state=compatibility_state,
+                current_structure, parser_probe_from_clusters(())
             )
 
     monkeypatch.setattr(

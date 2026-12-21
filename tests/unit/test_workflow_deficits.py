@@ -6,14 +6,17 @@ from tests.support.canonical_builders import (
     chain_payload,
     residue_payload,
 )
+from tests.support.parser_observations import mixed_parser_probe
 
+from protrepair.diagnostics.parser_readability import (
+    RDKitNoConectParserReadabilityProbe,
+)
 from protrepair.geometry import Vec3
 from protrepair.io import FileFormat
 from protrepair.scope import WholeStructureScope
 from protrepair.state import (
     ClashObservationMode,
     HydrogenCoverageState,
-    ParserCompatibilityProfile,
     ParserCompatibilityState,
     StructureInteractionFacts,
     StructureIntrinsicGeometryFacts,
@@ -370,13 +373,7 @@ def test_parser_visible_proximity_burden_becomes_parser_compatibility_deficit() 
     coverage_facts, chemistry_readiness_facts = (
         derive_structure_coverage_and_chemistry_readiness_facts(structure)
     )
-    parser_facts = StructureParserCompatibilityFacts(
-        carrier=structure,
-        profile=ParserCompatibilityProfile.RDKIT_NO_CONECT_SANITIZE,
-        compatibility_state=ParserCompatibilityState.INCOMPATIBLE,
-        extra_proximity_bond_count=3,
-        extra_heavy_proximity_bond_count=2,
-    )
+    parser_facts = StructureParserCompatibilityFacts(structure, mixed_parser_probe())
 
     deficit = WorkflowStateDeficit.from_facts(
         coverage_facts=coverage_facts,
@@ -437,9 +434,7 @@ def test_parser_chemistry_failure_without_extra_proximity_is_not_geometry_defici
         derive_structure_coverage_and_chemistry_readiness_facts(structure)
     )
     parser_facts = StructureParserCompatibilityFacts(
-        carrier=structure,
-        profile=ParserCompatibilityProfile.RDKIT_NO_CONECT_SANITIZE,
-        compatibility_state=ParserCompatibilityState.INCOMPATIBLE,
+        structure, RDKitNoConectParserReadabilityProbe(False, (), ("unlocalized",))
     )
 
     deficit = WorkflowStateDeficit.from_facts(

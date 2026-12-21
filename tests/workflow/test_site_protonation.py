@@ -39,7 +39,6 @@ from protrepair.workflow.contracts import (
     PackingSpec,
     PolymerChemicalSite,
     PrasRatioHistidineProtonationRequest,
-    RequestedGoalSet,
     SiteProtonation,
     SiteProtonationReason,
     StructureIngressOptions,
@@ -53,7 +52,7 @@ from protrepair.workflow.contracts.planning import (
 )
 from protrepair.workflow.engine import reporting, runtime
 from protrepair.workflow.planning.completion.transformer_candidates import (
-    plan_hydrogen_completion_transformers,
+    hydrogen_completion_targets,
 )
 
 ASP = ResidueId("A", 43)
@@ -287,13 +286,14 @@ def test_general_h_proposal_depends_on_work_outside_the_requested_site(
         source = source.without_atom_refs((AtomRef(HIS, missing),))
     request = SiteProtonation(HIS, SIDE, site_charge=charge)
     with site_protonation_run(BoundSiteProtonations.bind(source, (request,))):
-        general = plan_hydrogen_completion_transformers(
-            source,
-            requested_goals=RequestedGoalSet(H_GOAL if whole_structure else ()),
+        obs = StructureChemistryObservation(source)
+        targets = hydrogen_completion_targets(
+            obs.whole_structure_facts()[1],
+            preparation=obs.hydrogen_expectation_model.polymer_preparation,
+            whole_structure=whole_structure,
             required_residue_ids=() if whole_structure else (HIS,),
-            component_library=build_default_component_library(),
         )
-    assert bool(general.transformers) is (missing is not None)
+    assert bool(targets) is (missing is not None)
 
 
 @pytest.mark.parametrize("fixed_h", (("HA",), ("HA", "HB1", "HB2")))

@@ -49,13 +49,15 @@ from protrepair.workflow.contracts.request import (
     WorkflowTransformRequests,
 )
 from protrepair.workflow.planning.action.attempt import WorkflowActionAttempt
-from protrepair.workflow.planning.action.domain import WorkflowActionDomain
+from protrepair.workflow.planning.action.domain import (
+    WorkflowActionDomain,
+    WorkflowPlanningMemoryReadView,
+)
 from protrepair.workflow.planning.action.proposals import WorkflowActionProposal
 from protrepair.workflow.planning.action.registry import (
-    WorkflowActionAdoption,
+    ActionCapabilities,
     WorkflowActionRegistryEntry,
     WorkflowStateAction,
-    action_adoption_for_registry,
     action_registry_capabilities,
 )
 from protrepair.workflow.planning.assessment.blockers import WorkflowBlocker
@@ -68,6 +70,7 @@ from protrepair.workflow.planning.assessment.goal_support import (
     blocked_requested_goal_projections,
     unsupported_requested_goals,
 )
+from protrepair.workflow.planning.capability import WorkflowActionEffectClass
 from protrepair.workflow.planning.context_projection import (
     planning_interaction_facts,
 )
@@ -76,9 +79,6 @@ from protrepair.workflow.planning.intrinsic_geometry import (
 )
 from protrepair.workflow.planning.peptide_capping import PeptideCapSchedule
 from protrepair.workflow.planning.policy import WorkflowPlanningPolicy
-from protrepair.workflow.planning.transformation.runtime import (
-    StructurePlanningSignature,
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,8 +108,6 @@ class WorkflowPlanningOutcome:
 
     Parameters
     ----------
-    structure_planning_signature : StructurePlanningSignature
-        Current chemistry, coverage and boundary signature.
     proposals : tuple[WorkflowActionProposal, ...]
         Selected family batch, retaining per-proposal selection semantics.
     blockers : tuple[WorkflowBlocker, ...]
@@ -131,7 +129,6 @@ class WorkflowPlanningOutcome:
         A batch member is not a canonical proposal.
     """
 
-    structure_planning_signature: StructurePlanningSignature
     proposals: tuple[WorkflowActionProposal, ...]
     blockers: tuple[WorkflowBlocker, ...] = ()
     unsupported_requested_goals: tuple[
@@ -179,7 +176,6 @@ class WorkflowPlanningOutcome:
     def from_candidates(
         cls,
         *,
-        structure_planning_signature: StructurePlanningSignature,
         candidate_proposals: list[WorkflowActionProposal],
         ordered_span_requests: tuple[ExternalSpanReconstructionSpec, ...] = (),
         peptide_cap_schedule: PeptideCapSchedule | None = None,
@@ -199,8 +195,6 @@ class WorkflowPlanningOutcome:
 
         Parameters
         ----------
-        structure_planning_signature : StructurePlanningSignature
-            Current assessed signature.
         candidate_proposals : list[WorkflowActionProposal]
             Already ranked proposals; order and duplicates remain meaningful.
         ordered_span_requests : tuple[ExternalSpanReconstructionSpec, ...]
@@ -225,7 +219,6 @@ class WorkflowPlanningOutcome:
         """
 
         return cls(
-            structure_planning_signature=structure_planning_signature,
             proposals=cls._current_proposal_batch(
                 candidate_proposals, ordered_span_requests=ordered_span_requests
             ),
@@ -554,22 +547,21 @@ class WorkflowPlannerMemory:
 
         return replace(self, relaxation_executions=combined)
 
-    def adoption_records(
-        self,
-        *,
-        registry: tuple[WorkflowActionRegistryEntry[WorkflowActionDomain], ...],
-    ) -> tuple[WorkflowActionAdoption, ...]:
-        """Return planner-readable adoption records for the current memory."""
+    def read_view(
+        self, capabilities: ActionCapabilities
+    ) -> WorkflowPlanningMemoryReadView:
+        """Project adopted effects separately from native returns and attempts."""
 
-        adoption_records: list[WorkflowActionAdoption] = []
-        for transformer in self.adopted_transformers:
-            adoption = action_adoption_for_registry(transformer, registry=registry)
-            if adoption is None or adoption in adoption_records:
-                continue
-
-            adoption_records.append(adoption)
-
-        return tuple(adoption_records)
+        return WorkflowPlanningMemoryReadView(
+            prior_augmentation=any(
+                capability.effect_class is WorkflowActionEffectClass.AUGMENTS_ABSENCE
+                for action in self.adopted_transformers
+                if (capability := capabilities.get(action.proposal_family()))
+                is not None
+            ),
+            relaxation_executions=self.relaxation_executions,
+            attempts=self.attempts,
+        )
 
 
 def plan_workflow_actions(
@@ -635,6 +627,8 @@ def plan_workflow_actions(
         if action_registry is None
         else action_registry
     )
+    capabilities = action_registry_capabilities(active_action_registry)
+    registry_capabilities = tuple(capabilities.values())
     active_component_library = (
         build_default_component_library()
         if component_library is None
@@ -705,14 +699,6 @@ def plan_workflow_actions(
             component_library=active_component_library,
         )
 
-    structure_planning_signature = (
-        StructurePlanningSignature.from_coverage_chemistry_and_boundary(
-            coverage_facts=coverage_facts,
-            chemistry_readiness_facts=chemistry_readiness_facts,
-            boundary_facts=boundary_facts,
-        )
-    )
-    registry_capabilities = action_registry_capabilities(active_action_registry)
     unsupported_goal_set = unsupported_requested_goals(
         requested_goals,
         capabilities=registry_capabilities,
@@ -766,16 +752,11 @@ def plan_workflow_actions(
         explicit_repair_refinement_execution_projection=(
             explicit_repair_refinement_execution_projection
         ),
-        adopted_actions=active_planner_memory.adoption_records(
-            registry=active_action_registry,
-        ),
-        relaxation_executions=active_planner_memory.relaxation_executions,
-        attempts=active_planner_memory.attempts,
+        memory=active_planner_memory.read_view(capabilities),
     )
     candidate_proposals = [
         proposal
         for registry_entry in active_action_registry
-        if registry_entry.is_admissible(action_domain)
         for proposal in registry_entry.proposals(action_domain)
         if not active_planner_memory.blocks_transformer_attempt(
             proposal.transformer, structure=structure
@@ -807,7 +788,7 @@ def plan_workflow_actions(
         if ports is None
         else PeptideCapSchedule.on_branch(ports, structure, candidate_proposals)
     )
-    ranked_candidate_proposals = WorkflowPlanningPolicy().rank_candidates(
+    ranked_candidate_proposals = WorkflowPlanningPolicy(capabilities).rank_candidates(
         candidate_proposals
         if cap_schedule is None
         else cap_schedule.ordered_proposals(candidate_proposals),
@@ -822,7 +803,6 @@ def plan_workflow_actions(
         else ()
     )
     return WorkflowPlanningOutcome.from_candidates(
-        structure_planning_signature=structure_planning_signature,
         candidate_proposals=list(ranked_candidate_proposals),
         ordered_span_requests=ordered_span_requests,
         peptide_cap_schedule=cap_schedule,

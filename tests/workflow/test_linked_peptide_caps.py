@@ -15,6 +15,7 @@ from protrepair.io import (
 )
 from protrepair.scope import WholeStructureScope
 from protrepair.state import BackboneHeavyAtomCompletenessState, HydrogenCoverageState
+from protrepair.state.chemistry_observation import StructureChemistryObservation
 from protrepair.structure import AtomRef, FileFormat, ProteinStructure, ResidueId
 from protrepair.structure.peptide import are_peptide_adjacent
 from protrepair.structure.topology import BondRelationshipType, TopologyBond
@@ -36,14 +37,13 @@ from protrepair.workflow.contracts import (
     LigandPolicy,
     ProcessResult,
     RequestedGoalOutcome,
-    RequestedGoalSet,
     RequestedGoalStatus,
     StructureIngressOptions,
     WorkflowTransformRequests,
     requested_process_goal,
 )
 from protrepair.workflow.planning.completion.transformer_candidates import (
-    plan_hydrogen_completion_transformers,
+    hydrogen_completion_targets,
 )
 
 pytestmark = pytest.mark.workflow
@@ -328,16 +328,16 @@ def test_unavailable_native_placement_does_not_undo_the_cap_graph(monkeypatch):
 
 def test_local_hydrogen_plan_preserves_ace_preparation_but_does_not_select_nme():
     ace = ResidueId("A", 1)
-    plan = plan_hydrogen_completion_transformers(
-        _input(),
-        requested_goals=RequestedGoalSet(()),
-        component_library=build_default_component_library(),
+    obs = StructureChemistryObservation(_input())
+    targets = hydrogen_completion_targets(
+        obs.whole_structure_facts()[1],
+        preparation=obs.hydrogen_expectation_model.polymer_preparation,
+        whole_structure=False,
         required_residue_ids=(ace, _ALA, _NME),
     )
-    (transformer,) = plan.transformers
-    assert ace in transformer.scope.residue_ids
-    assert _ALA in transformer.scope.residue_ids
-    assert _NME not in transformer.scope.residue_ids
+    assert ace in targets
+    assert _ALA in targets
+    assert _NME not in targets
 
 
 def test_hydrogen_support_does_not_grant_general_heavy_completion():

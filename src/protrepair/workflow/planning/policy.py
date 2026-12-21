@@ -20,7 +20,10 @@ from protrepair.workflow.actions.packing import CommittedPackingTransformer
 from protrepair.workflow.actions.site_protonation import SiteProtonationTransformer
 from protrepair.workflow.planning.action.domain import WorkflowActionDomain
 from protrepair.workflow.planning.action.proposals import WorkflowActionProposal
-from protrepair.workflow.planning.action.registry import WorkflowStateActionType
+from protrepair.workflow.planning.action.registry import (
+    ActionCapabilities,
+    WorkflowStateActionType,
+)
 from protrepair.workflow.planning.assessment.deficits import WorkflowDeficitDisposition
 from protrepair.workflow.planning.capability import (
     WorkflowActionCapability,
@@ -60,6 +63,8 @@ class _WorkflowCandidateGroup:
 @dataclass(frozen=True, slots=True)
 class WorkflowPlanningPolicy:
     """Soft lexicographic ranking policy over admissible workflow proposals."""
+
+    capabilities: ActionCapabilities
 
     def rank_candidates(
         self,
@@ -155,7 +160,7 @@ class WorkflowPlanningPolicy:
 
         groups: list[_WorkflowCandidateGroup] = []
         for original_index, (action_family, proposals) in enumerate(grouped.items()):
-            capability = proposals[0].capability
+            capability = self.capabilities[action_family]
             groups.append(
                 _WorkflowCandidateGroup(
                     action_family=action_family,
@@ -219,17 +224,18 @@ class WorkflowPlanningPolicy:
             WorkflowCapabilityDeficitFamily.CHEMISTRY_READINESS
         ):
             return WorkflowPolicyFamily.CHEMISTRY_READINESS
-        if capability.can_reduce_deficit_family(
-            WorkflowCapabilityDeficitFamily.INTERACTION
-        ) and (
-            domain.burden.is_holo_context() and domain.burden.has_interaction_burden()
+        if (
+            capability.can_reduce_deficit_family(
+                WorkflowCapabilityDeficitFamily.INTERACTION
+            )
+            and domain.has_holo_interaction_burden()
         ):
             return WorkflowPolicyFamily.INTERACTION
         if (
             capability.can_reduce_deficit_family(
                 WorkflowCapabilityDeficitFamily.PARSER_COMPATIBILITY
             )
-            and domain.burden.has_parser_compatibility_burden()
+            and domain.deficits.non_geometry.parser_compatibility is not None
         ):
             return WorkflowPolicyFamily.PARSER_COMPATIBILITY
         if capability.can_reduce_deficit_family(
@@ -270,7 +276,7 @@ class WorkflowPlanningPolicy:
             WorkflowPolicyFamily.INTRINSIC_GEOMETRY: 8,
             WorkflowPolicyFamily.INTERACTION: 9,
         }
-        if domain.burden.is_holo_context() and domain.burden.has_interaction_burden():
+        if domain.has_holo_interaction_burden():
             family_order = {
                 **family_order,
                 WorkflowPolicyFamily.INTERACTION: 6,
@@ -424,7 +430,7 @@ class WorkflowPlanningPolicy:
         offered_ranks: list[int] = []
         for proposal in group.proposals:
             locality = proposal.target_locality()
-            if locality is None:
+            if locality is None or not group.capability.supports_locality(locality):
                 return min(
                     locality_order[supported]
                     for supported in group.capability.supported_localities

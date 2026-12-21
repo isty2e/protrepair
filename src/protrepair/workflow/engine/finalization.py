@@ -30,7 +30,6 @@ from protrepair.diagnostics.stereochemistry import (
     sidechain_warnings,
     without_stereochemistry_warnings,
 )
-from protrepair.io.pdb_projection import prepare_rdkit_no_conect_pdb_block_projector
 from protrepair.state.chemistry_observation import StructureChemistryObservation
 from protrepair.state.structure_topology import (
     DisulfideEndpointMultiplicityContradiction,
@@ -392,11 +391,9 @@ def final_parser_readability_issues(
         Parser defects and topology blockers for final reporting.
     """
 
-    pdb_block_projector = prepare_rdkit_no_conect_pdb_block_projector(structure)
     parser_probe = probe_rdkit_no_conect_parser_readability(
         structure,
         component_library=component_library,
-        pdb_block_projector=pdb_block_projector,
     )
     parser_readability_issues = parser_probe.issues()
     if not parser_readability_issues:

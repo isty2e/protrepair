@@ -7,7 +7,6 @@ from protrepair.chemistry.microstate.preparation import AminoAcidPreparation
 from protrepair.scope import AtomSetScope
 from protrepair.scope.relations import scopes_overlap
 from protrepair.state import (
-    ResidueChemistryReadinessFacts,
     ResidueCoverageFacts,
     StructureBoundaryStateFacts,
     StructureChemistryReadinessFacts,
@@ -17,6 +16,7 @@ from protrepair.state import (
     StructureParserCompatibilityFacts,
 )
 from protrepair.state.chemistry_observation import StructureChemistryObservation
+from protrepair.state.structure_residue import ResidueCompletionStateFacts
 from protrepair.state.structure_topology import (
     StructureDisulfideHydrogenFacts,
     StructureDisulfideTopologyFacts,
@@ -27,9 +27,6 @@ from protrepair.transformer.continuous.execution import ContinuousRelaxationExec
 from protrepair.transformer.local.projection import (
     LocalContinuousExecutionResidueProjection,
 )
-from protrepair.workflow.contracts.external_reference import (
-    ExternalSpanReconstructionSpec,
-)
 from protrepair.workflow.contracts.planning import WorkflowPlanningContext
 from protrepair.workflow.contracts.request import (
     RequestedGoalSet,
@@ -37,17 +34,11 @@ from protrepair.workflow.contracts.request import (
 )
 from protrepair.workflow.planning.action.attempt import WorkflowActionAttempt
 from protrepair.workflow.planning.action.proposals import WorkflowExecutableAction
-from protrepair.workflow.planning.action.registry import WorkflowActionAdoption
 from protrepair.workflow.planning.assessment.deficits import (
     WorkflowDeficitDisposition,
     WorkflowDeficitObservation,
     WorkflowStateDeficit,
 )
-from protrepair.workflow.planning.capability import (
-    WorkflowActionEffectClass,
-    WorkflowCapabilityDeficitFamily,
-)
-from protrepair.workflow.planning.completion import transformer_candidates
 from protrepair.workflow.planning.context_projection import (
     planning_context_is_holo_for_structure,
 )
@@ -58,7 +49,7 @@ from protrepair.workflow.planning.intrinsic_geometry import PlanningIntrinsicGeo
 class WorkflowPlanningMemoryReadView:
     """Planner-memory read view over adopted workflow action families."""
 
-    adopted_actions: tuple[WorkflowActionAdoption, ...] = ()
+    prior_augmentation: bool = False
     relaxation_executions: tuple[ContinuousRelaxationExecution, ...] = ()
     attempts: tuple[WorkflowActionAttempt, ...] = ()
 
@@ -70,11 +61,6 @@ class WorkflowPlanningMemoryReadView:
         return any(attempt.blocks(transformer, structure) for attempt in self.attempts)
 
     def __post_init__(self) -> None:
-        object.__setattr__(
-            self,
-            "adopted_actions",
-            tuple(self.adopted_actions),
-        )
         object.__setattr__(
             self,
             "relaxation_executions",
@@ -92,49 +78,13 @@ class WorkflowPlanningMemoryReadView:
             if scopes_overlap(execution.movable_scope, scope)
         )
 
-    def has_prior_augmentation_adoption(self) -> bool:
-        """Return whether one prior augment-absence action already ran."""
-
-        for adopted_action in self.adopted_actions:
-            if (
-                adopted_action.capability.effect_class
-                is WorkflowActionEffectClass.AUGMENTS_ABSENCE
-            ):
-                return True
-
-        return False
-
-    def has_reducer_for_deficit_family(
-        self,
-        deficit_family: WorkflowCapabilityDeficitFamily,
-    ) -> bool:
-        """Return whether one adopted action can reduce a specific deficit family."""
-
-        for adopted_action in self.adopted_actions:
-            if adopted_action.capability.can_reduce_deficit_family(deficit_family):
-                return True
-
-        return False
-
-    def has_action_family(
-        self,
-        action_family: type,
-    ) -> bool:
-        """Return whether one action family already appears in planner memory."""
-
-        return any(
-            adopted_action.action_family is action_family
-            for adopted_action in self.adopted_actions
-        )
-
 
 @dataclass(frozen=True, slots=True)
 class WorkflowExplicitRepairReadView:
     """Explicit local-refinement repair read view over request projections."""
 
     transform_requests: WorkflowTransformRequests
-    coverage_facts: StructureCoverageFacts
-    chemistry_readiness_facts: StructureChemistryReadinessFacts
+    observation: StructureChemistryObservation
     geometry: PlanningIntrinsicGeometry | None = None
     execution_projection: LocalContinuousExecutionResidueProjection | None = None
 
@@ -158,17 +108,6 @@ class WorkflowExplicitRepairReadView:
 
         return self.transform_requests.repair_refinement is not None
 
-    def execution_residue_ids(self) -> tuple[ResidueId, ...]:
-        """Return execution-scope residue ids requested by explicit repair."""
-
-        repair_refinement = self.transform_requests.repair_refinement
-        if repair_refinement is None:
-            return ()
-
-        return (
-            repair_refinement.resolved_execution_scope_spec().referenced_residue_ids()
-        )
-
     def prerequisite_residue_ids(
         self,
     ) -> tuple[ResidueId, ...]:
@@ -188,8 +127,8 @@ class WorkflowExplicitRepairReadView:
         return tuple(
             residue_facts.residue_id
             for residue_facts in self._completion_facts()
-            if _coverage_requires_heavy_completion(residue_facts.coverage)
-            and residue_facts.chemistry.is_supported()
+            if _coverage_requires_heavy_completion(residue_facts.coverage_facts)
+            and residue_facts.is_supported()
         )
 
     def hydrogen_missing_residue_ids(
@@ -201,174 +140,24 @@ class WorkflowExplicitRepairReadView:
             residue_facts.residue_id
             for residue_facts in self._completion_facts()
             if (
-                not _coverage_requires_heavy_completion(residue_facts.coverage)
-                and residue_facts.chemistry.is_supported()
+                not _coverage_requires_heavy_completion(residue_facts.coverage_facts)
+                and residue_facts.is_supported()
                 and (
-                    residue_facts.chemistry.needs_hydrogenation()
-                    or residue_facts.chemistry.requires_microstate_realization()
+                    residue_facts.needs_hydrogenation()
+                    or residue_facts.chemistry_readiness_facts.requires_microstate_realization()
                 )
             )
         )
 
-    def hydrogen_prerequisite_residue_ids(
-        self,
-    ) -> tuple[ResidueId, ...]:
-        """Return explicit-repair residues that need heavy completion first."""
+    def _completion_facts(self) -> tuple[ResidueCompletionStateFacts, ...]:
+        """Project the existing polymer observations in execution-scope order."""
 
-        return tuple(
-            residue_facts.residue_id
-            for residue_facts in self._completion_facts()
-            if (
-                _coverage_requires_heavy_completion(residue_facts.coverage)
-                and residue_facts.chemistry.is_supported()
-                and (
-                    residue_facts.chemistry.needs_hydrogenation()
-                    or residue_facts.chemistry.requires_microstate_realization()
-                )
-            )
-        )
-
-    def _completion_facts(
-        self,
-    ) -> tuple["_ExplicitRepairRefinementCompletionFacts", ...]:
-        """Return completion facts projected onto the explicit repair scope."""
-
-        prerequisite_residue_ids = self.prerequisite_residue_ids()
-        if not prerequisite_residue_ids:
+        required = self.prerequisite_residue_ids()
+        if not required or (
+            self.geometry is not None and self.geometry.stereochemistry_candidate_ids
+        ):
             return ()
-        if self.geometry is not None and self.geometry.stereochemistry_candidate_ids:
-            return ()
-
-        coverage_by_residue_id = {
-            residue_fact.residue_id: residue_fact
-            for residue_fact in self.coverage_facts.residue_facts
-        }
-        chemistry_by_residue_id = {
-            residue_fact.residue_id: residue_fact
-            for residue_fact in self.chemistry_readiness_facts.residue_facts
-        }
-
-        completion_facts: list[_ExplicitRepairRefinementCompletionFacts] = []
-        for residue_id in prerequisite_residue_ids:
-            coverage_facts = coverage_by_residue_id.get(residue_id)
-            chemistry_facts = chemistry_by_residue_id.get(residue_id)
-            if coverage_facts is None or chemistry_facts is None:
-                continue
-
-            completion_facts.append(
-                _ExplicitRepairRefinementCompletionFacts(
-                    residue_id=residue_id,
-                    coverage=coverage_facts,
-                    chemistry=chemistry_facts,
-                )
-            )
-
-        return tuple(completion_facts)
-
-
-@dataclass(frozen=True, slots=True)
-class WorkflowCompletionReadView:
-    """Completion-family read view over coverage and chemistry deficits."""
-
-    requested_goals: RequestedGoalSet
-    deficits: WorkflowDeficitObservation
-    chemistry_readiness_facts: StructureChemistryReadinessFacts
-    explicit_repair: WorkflowExplicitRepairReadView
-
-    @property
-    def state_deficit(self) -> WorkflowStateDeficit:
-        return self.deficits.resolved
-
-    def requires_atom_completion(self) -> bool:
-        """Return whether unblocked required atom coverage remains."""
-
-        return any(
-            atom_deficit.disposition is WorkflowDeficitDisposition.REQUIRED
-            and not atom_deficit.blocked_by_component_support
-            for atom_deficit in self.deficits.non_geometry.coverage.atom_deficits
-        ) or bool(self.explicit_repair.atom_completion_residue_ids())
-
-    def requires_retained_non_polymer_hydrogen_completion(self) -> bool:
-        """Return whether retained non-polymer hydrogen completion is admissible."""
-
-        if not self.requested_goals.requests_whole_structure_hydrogen_population():
-            return False
-
-        return any(
-            retained_fact.requires_hydrogen_completion(for_hydrogen_goal=True)
-            for retained_fact in (
-                self.chemistry_readiness_facts.retained_non_polymer_facts
-            )
-        )
-
-
-@dataclass(frozen=True, slots=True)
-class WorkflowBurdenReadView:
-    """Read view over active intrinsic/parser/interaction planning burdens."""
-
-    structure: ProteinStructure
-    planning_context: WorkflowPlanningContext
-    deficits: WorkflowDeficitObservation
-
-    @property
-    def state_deficit(self) -> WorkflowStateDeficit:
-        return self.deficits.resolved
-
-    def has_intrinsic_geometry_burden(self) -> bool:
-        """Return whether intrinsic geometry burden is present."""
-
-        return self.deficits.intrinsic_geometry_disposition is not None
-
-    def has_parser_compatibility_burden(self) -> bool:
-        """Return whether parser-profile compatibility burden is present."""
-
-        parser_compatibility = self.deficits.non_geometry.parser_compatibility
-        return parser_compatibility is not None and parser_compatibility.has_burden()
-
-    def has_interaction_burden(self) -> bool:
-        """Return whether ligand-aware interaction burden is present."""
-
-        interaction = self.deficits.non_geometry.interaction
-        return interaction is not None and interaction.has_burden()
-
-    def is_holo_context(self) -> bool:
-        """Return whether the active planning context is holo for this structure."""
-
-        return planning_context_is_holo_for_structure(
-            self.planning_context,
-            self.structure,
-        )
-
-
-@dataclass(frozen=True, slots=True)
-class WorkflowSpanReconstructionReadView:
-    """Read view over explicit span reconstruction request availability."""
-
-    structure: ProteinStructure
-    planning_context: WorkflowPlanningContext
-    transform_requests: WorkflowTransformRequests
-
-    def pending_reconstructions(
-        self,
-    ) -> tuple[ExternalSpanReconstructionSpec, ...]:
-        """Return donor requests whose target span is not fully materialized."""
-
-        if not self.planning_context.allows_span_reconstruction():
-            return ()
-
-        return tuple(
-            reconstruction
-            for reconstruction in self.transform_requests.external_span_reconstructions
-            if any(
-                self.structure.constitution.residue_or_ligand(residue_id) is None
-                for residue_id in reconstruction.scope.absent_residue_ids
-            )
-        )
-
-    def allows_reconstruction(self) -> bool:
-        """Return whether donor-backed span reconstruction is admissible."""
-
-        return bool(self.pending_reconstructions())
+        return tuple(self.observation.residue_completion_facts(rid) for rid in required)
 
 
 @dataclass(frozen=True, slots=True)
@@ -388,15 +177,12 @@ class WorkflowActionDomain:
     explicit_repair_refinement_execution_projection: (
         LocalContinuousExecutionResidueProjection | None
     ) = None
-    adopted_actions: tuple[WorkflowActionAdoption, ...] = ()
-    relaxation_executions: tuple[ContinuousRelaxationExecution, ...] = ()
-    attempts: tuple[WorkflowActionAttempt, ...] = ()
+    memory: WorkflowPlanningMemoryReadView = field(
+        default_factory=WorkflowPlanningMemoryReadView
+    )
     _observed_preparation: AminoAcidPreparation | None = field(
         default=None, init=False, compare=False, hash=False, repr=False
     )
-    _hydrogen_planning_outcome: (
-        transformer_candidates.CompletionTransformerPlanningOutcome | None
-    ) = field(default=None, init=False, compare=False, hash=False, repr=False)
 
     def __post_init__(self) -> None:
         if (
@@ -430,21 +216,15 @@ class WorkflowActionDomain:
                 "workflow action domains require geometry for the active "
                 "structure and component library"
             )
-        object.__setattr__(
-            self,
-            "adopted_actions",
-            tuple(self.adopted_actions),
-        )
 
-    @property
-    def memory(self) -> WorkflowPlanningMemoryReadView:
-        """Return the planner-memory read view."""
+    def requires_atom_completion(self) -> bool:
+        """Return whether a goal or a local repair requires a supported heavy gap."""
 
-        return WorkflowPlanningMemoryReadView(
-            adopted_actions=self.adopted_actions,
-            relaxation_executions=self.relaxation_executions,
-            attempts=self.attempts,
-        )
+        return any(
+            deficit.disposition is WorkflowDeficitDisposition.REQUIRED
+            and not deficit.blocked_by_component_support
+            for deficit in self.deficits.non_geometry.coverage.atom_deficits
+        ) or bool(self.explicit_repair.atom_completion_residue_ids())
 
     @property
     def state_deficit(self) -> WorkflowStateDeficit:
@@ -512,87 +292,30 @@ class WorkflowActionDomain:
         )
 
     @property
-    def hydrogen_planning_outcome(
-        self,
-    ) -> transformer_candidates.CompletionTransformerPlanningOutcome:
-        """Compute one complete H family plan, including an empty outcome.
-
-        Returns
-        -------
-        CompletionTransformerPlanningOutcome
-            Candidates shared by admissibility and proposal queries. An inactive
-            H path does not acquire observed or requested preparation.
-        """
-        outcome = self._hydrogen_planning_outcome
-        if outcome is None:
-            required = self.explicit_repair.prerequisite_residue_ids()
-            if not self.hydrogen_preparation_is_requested():
-                outcome = transformer_candidates.CompletionTransformerPlanningOutcome()
-            else:
-                outcome = transformer_candidates.plan_hydrogen_completion_transformers(
-                    self.structure,
-                    requested_goals=self.requested_goals,
-                    component_library=self.component_library,
-                    required_residue_ids=required,
-                    coverage_facts=self.coverage_facts,
-                    chemistry_readiness_facts=self.chemistry_readiness_facts,
-                    histidine_protonation=self.transform_requests.histidine_protonation_request(),
-                    observed_preparation=self.observed_preparation,
-                )
-            object.__setattr__(self, "_hydrogen_planning_outcome", outcome)
-        return outcome
-
-    @property
     def explicit_repair(self) -> WorkflowExplicitRepairReadView:
         """Return the explicit repair read view."""
 
         return WorkflowExplicitRepairReadView(
             transform_requests=self.transform_requests,
-            coverage_facts=self.coverage_facts,
-            chemistry_readiness_facts=self.chemistry_readiness_facts,
+            observation=self.chemistry_observation,
             geometry=self.geometry,
             execution_projection=self.explicit_repair_refinement_execution_projection,
         )
 
-    @property
-    def completion(self) -> WorkflowCompletionReadView:
-        """Return the completion-family read view."""
-
-        return WorkflowCompletionReadView(
-            requested_goals=self.requested_goals,
-            deficits=self.deficits,
-            chemistry_readiness_facts=self.chemistry_readiness_facts,
-            explicit_repair=self.explicit_repair,
+    def is_holo_context(self) -> bool:
+        """Return whether the planning context includes this structure's ligands."""
+        return planning_context_is_holo_for_structure(
+            self.planning_context, self.structure
         )
 
-    @property
-    def burden(self) -> WorkflowBurdenReadView:
-        """Return the active burden/context read view."""
-
-        return WorkflowBurdenReadView(
-            structure=self.structure,
-            planning_context=self.planning_context,
-            deficits=self.deficits,
+    def has_holo_interaction_burden(self) -> bool:
+        """Return whether ligand interactions affect the current ranking."""
+        interaction = self.deficits.non_geometry.interaction
+        return (
+            interaction is not None
+            and interaction.has_burden()
+            and self.is_holo_context()
         )
-
-    @property
-    def span_reconstruction(self) -> WorkflowSpanReconstructionReadView:
-        """Return the donor-backed span reconstruction read view."""
-
-        return WorkflowSpanReconstructionReadView(
-            structure=self.structure,
-            planning_context=self.planning_context,
-            transform_requests=self.transform_requests,
-        )
-
-
-@dataclass(frozen=True, slots=True)
-class _ExplicitRepairRefinementCompletionFacts:
-    """Coverage/chemistry facts over one explicit-repair target residue."""
-
-    residue_id: ResidueId
-    coverage: ResidueCoverageFacts
-    chemistry: ResidueChemistryReadinessFacts
 
 
 def _coverage_requires_heavy_completion(

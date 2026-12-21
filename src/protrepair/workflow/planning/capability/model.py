@@ -5,12 +5,10 @@ from enum import Enum
 
 from protrepair.scope import Scope
 from protrepair.workflow.planning.capability.families import (
-    WorkflowActionActivationMode,
     WorkflowActionDonorRequirement,
     WorkflowActionEffectClass,
     WorkflowActionLocality,
     WorkflowCapabilityDeficitFamily,
-    WorkflowCapabilityFactFamily,
 )
 from protrepair.workflow.planning.capability.goals import WorkflowGoalDescriptor
 
@@ -20,8 +18,6 @@ class WorkflowActionCapability:
     """Planner-readable capability contract for one workflow action family."""
 
     reducible_deficit_families: tuple[WorkflowCapabilityDeficitFamily, ...]
-    read_fact_families: tuple[WorkflowCapabilityFactFamily, ...]
-    activation_mode: WorkflowActionActivationMode
     effect_class: WorkflowActionEffectClass
     supported_localities: tuple[WorkflowActionLocality, ...]
     blocking_deficit_families: tuple[WorkflowCapabilityDeficitFamily, ...] = ()
@@ -40,11 +36,6 @@ class WorkflowActionCapability:
             self,
             "blocking_deficit_families",
             tuple(self.blocking_deficit_families),
-        )
-        object.__setattr__(
-            self,
-            "read_fact_families",
-            tuple(self.read_fact_families),
         )
         object.__setattr__(
             self,
@@ -89,11 +80,3 @@ class WorkflowActionCapability:
         """Return whether this capability supports one locality scale."""
 
         return locality in self.supported_localities
-
-    def reads_fact_family(
-        self,
-        fact_family: WorkflowCapabilityFactFamily,
-    ) -> bool:
-        """Return whether this capability reads one canonical fact family."""
-
-        return fact_family in self.read_fact_families

@@ -16,10 +16,6 @@ from protrepair.workflow.planning.action.proposals import (
     WorkflowActionProposal,
     WorkflowProposalSelectionMode,
 )
-from protrepair.workflow.planning.default_action_registry.capabilities import (
-    BACKBONE_WINDOW_REFINEMENT_CAPABILITY,
-    LOCAL_REFINEMENT_CAPABILITY,
-)
 from protrepair.workflow.planning.local_refinement_policy import (
     LocalRefinementProposalPolicy,
 )
@@ -27,41 +23,17 @@ from protrepair.workflow.planning.local_refinement_policy import (
 DEFAULT_LOCAL_REFINEMENT_PROPOSAL_POLICY = LocalRefinementProposalPolicy()
 
 
-def local_refinement_is_admissible(domain: WorkflowActionDomain) -> bool:
-    """Return whether local refinement is admissible in the active domain."""
-
-    if (
-        domain.explicit_repair.is_requested()
-        and domain.explicit_repair.execution_projection is None
-    ):
-        return True
-    if domain.geometry is not None and domain.geometry.stereochemistry_candidate_ids:
-        return False
-
-    if domain.explicit_repair.is_requested():
-        return True
-
-    return DEFAULT_LOCAL_REFINEMENT_PROPOSAL_POLICY.automatic_is_admissible(domain)
-
-
-def backbone_window_refinement_is_admissible(
-    domain: WorkflowActionDomain,
-) -> bool:
-    """Return whether requested backbone-window operator work is admissible."""
-
-    return bool(domain.deficits.non_geometry.backbone_window_operator)
-
-
 def backbone_window_refinement_proposals(
     domain: WorkflowActionDomain,
 ) -> tuple[WorkflowActionProposal, ...]:
     """Return explicit backbone-window refinement proposals."""
 
+    if not domain.deficits.non_geometry.backbone_window_operator:
+        return ()
     snapshot = ProteinStructureSnapshot.from_structure(domain.structure)
     return tuple(
         WorkflowActionProposal(
             transformer=transformer,
-            capability=BACKBONE_WINDOW_REFINEMENT_CAPABILITY,
             explicitly_requested=True,
         )
         for operator_deficit in domain.deficits.non_geometry.backbone_window_operator
@@ -84,37 +56,29 @@ def local_refinement_proposals(
     """Return explicit or automatic local-refinement proposals."""
 
     repair_refinement = domain.transform_requests.repair_refinement
-    if repair_refinement is None:
-        repair_refinement_specs = (
-            DEFAULT_LOCAL_REFINEMENT_PROPOSAL_POLICY.automatic_specs(domain)
+    # An unbound explicit request still needs an execution-time disposition.
+    if (
+        (
+            repair_refinement is None
+            or domain.explicit_repair.execution_projection is not None
         )
-        return tuple(
-            WorkflowActionProposal(
-                transformer=LocalRefinementTransformer.from_repair_refinement(
-                    repair_refinement_spec
-                ),
-                capability=LOCAL_REFINEMENT_CAPABILITY,
-                explicitly_requested=False,
-                selection_mode=WorkflowProposalSelectionMode.QUALITY_ALTERNATIVE,
-            )
-            for repair_refinement_spec in repair_refinement_specs
-            if not _refinement_spec_has_known_disulfide_conflict(
-                domain,
-                repair_refinement_spec,
-            )
-        )
+        and domain.geometry is not None
+        and domain.geometry.stereochemistry_candidate_ids
+    ):
+        return ()
 
-    repair_refinement_specs = DEFAULT_LOCAL_REFINEMENT_PROPOSAL_POLICY.explicit_specs(
-        domain,
-        repair_refinement=repair_refinement,
+    policy = DEFAULT_LOCAL_REFINEMENT_PROPOSAL_POLICY
+    repair_refinement_specs = (
+        policy.automatic_specs(domain)
+        if repair_refinement is None
+        else policy.explicit_specs(domain, repair_refinement=repair_refinement)
     )
     return tuple(
         WorkflowActionProposal(
             transformer=LocalRefinementTransformer.from_repair_refinement(
                 repair_refinement_spec
             ),
-            capability=LOCAL_REFINEMENT_CAPABILITY,
-            explicitly_requested=True,
+            explicitly_requested=repair_refinement is not None,
             selection_mode=WorkflowProposalSelectionMode.QUALITY_ALTERNATIVE,
         )
         for repair_refinement_spec in repair_refinement_specs
@@ -210,8 +174,6 @@ def _atom_input_has_realizable_disulfide_topology(
 
 
 __all__ = [
-    "backbone_window_refinement_is_admissible",
     "backbone_window_refinement_proposals",
-    "local_refinement_is_admissible",
     "local_refinement_proposals",
 ]
