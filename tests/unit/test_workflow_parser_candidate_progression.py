@@ -4,18 +4,15 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from tests.support.parser_observations import parser_probe_from_clusters
 
 from protrepair.chemistry import build_default_component_library
 from protrepair.diagnostics.parser_readability import (
+    RDKitNoConectParserReadabilityProbe,
     RDKitProximityBondCluster,
     RDKitProximityBondWitness,
 )
 from protrepair.io import read_structure, read_structure_string, write_structure_string
-from protrepair.state import (
-    ParserCompatibilityProfile,
-    ParserCompatibilityState,
-    StructureParserCompatibilityFacts,
-)
 from protrepair.structure.aggregate import ProteinStructure
 from protrepair.structure.labels import AtomRef
 from protrepair.structure.provenance import FileFormat
@@ -67,23 +64,13 @@ def candidates(prepared_structure, monkeypatch):
         for left, right in zip(ids[::2], ids[1::2], strict=True)
     )
     monkeypatch.setattr(
-        parser_witness,
-        "rdkit_no_conect_extra_proximity_bond_clusters",
-        lambda *args, **kwargs: clusters,
+        RDKitNoConectParserReadabilityProbe,
+        "extra_proximity_bond_clusters",
+        lambda self: clusters,
     )
-
-    def facts(cls, structure, **kwargs):
-        del cls, kwargs
-        return StructureParserCompatibilityFacts(
-            structure,
-            ParserCompatibilityProfile.RDKIT_NO_CONECT_SANITIZE,
-            ParserCompatibilityState.INCOMPATIBLE,
-            len(clusters),
-            len(clusters),
-        )
-
     monkeypatch.setattr(
-        StructureParserCompatibilityFacts, "from_structure", classmethod(facts)
+        "protrepair.state.structure_parser.probe_rdkit_no_conect_parser_readability",
+        lambda *args, **kwargs: parser_probe_from_clusters(clusters),
     )
     return tuple(
         LocalRefinementTransformer.from_repair_refinement(
@@ -184,8 +171,8 @@ def test_duplicate_candidate_scopes_do_not_consume_proposal_slots(
         )
     )
     monkeypatch.setattr(
-        parser_witness,
-        "rdkit_no_conect_extra_proximity_bond_clusters",
+        RDKitNoConectParserReadabilityProbe,
+        "extra_proximity_bond_clusters",
         lambda *args, **kwargs: (
             (stream[0].cluster,) * 5
             + tuple(candidate.cluster for candidate in stream[1:])

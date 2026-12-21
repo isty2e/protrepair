@@ -11,9 +11,9 @@ from tests.support.canonical_builders import (
     residue_payload,
 )
 from tests.support.request_builders import (
+    heavy_atom_completion_goals,
     ingress_options,
     transform_requests,
-    whole_structure_requested_goals,
 )
 
 from protrepair.chemistry import (
@@ -448,7 +448,7 @@ def test_request_contracts_normalize_requested_states_and_transforms() -> None:
         selected_chain_ids=("A", "A", "B"),
     )
     requested_goals = RequestedGoalSet(
-        whole_structure_requested_goals(
+        heavy_atom_completion_goals(
             HydrogenCoverageState.NONE,
         )
     )

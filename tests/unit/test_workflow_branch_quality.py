@@ -12,7 +12,7 @@ from tests.support.canonical_builders import (
 )
 from tests.support.refinement_benchmarks import load_case_structure
 from tests.support.refinement_cases import REFINEMENT_BENCHMARK_CASES
-from tests.support.request_builders import whole_structure_requested_goals
+from tests.support.request_builders import heavy_atom_completion_goals
 
 from protrepair.chemistry import (
     ComponentLibrary,
@@ -86,7 +86,7 @@ def test_branch_score_preserves_all_axes_without_searching_for_actions(
     )
     goals = evaluate_requested_goal_report(
         structure,
-        requested_goals=whole_structure_requested_goals(HydrogenCoverageState.COMPLETE),
+        requested_goals=heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE),
         component_library=library,
     )
     full_facts = intrinsic_geometry.derive_structure_intrinsic_geometry_facts(

@@ -64,8 +64,8 @@ class PackingSpec:
                     "packing target_sequence must contain only alphabetic codes"
                 )
 
-        mutable_residue_ids = _normalize_residue_id_tuple(self.mutable_residue_ids)
-        frozen_residue_ids = _normalize_residue_id_tuple(self.frozen_residue_ids)
+        mutable_residue_ids = normalize_packing_residue_ids(self.mutable_residue_ids)
+        frozen_residue_ids = normalize_packing_residue_ids(self.frozen_residue_ids)
         mutable_residue_id_set = (
             set(mutable_residue_ids) if mutable_residue_ids is not None else set()
         )
@@ -146,22 +146,17 @@ class PackingSpec:
         )
 
 
-def _normalize_residue_id_tuple(
+def normalize_packing_residue_ids(
     residue_ids: tuple[ResidueId, ...] | None,
 ) -> tuple[ResidueId, ...] | None:
     """Normalize one optional residue-identifier tuple."""
 
-    if residue_ids is None:
-        return None
-
-    normalized_residue_ids: list[ResidueId] = []
-    seen_residue_ids: set[ResidueId] = set()
-    for residue_id in residue_ids:
-        if residue_id not in seen_residue_ids:
-            normalized_residue_ids.append(residue_id)
-            seen_residue_ids.add(residue_id)
-
-    return tuple(normalized_residue_ids) or None
+    return None if residue_ids is None else tuple(dict.fromkeys(residue_ids)) or None
 
 
-__all__ = ["PackingMode", "PackingScope", "PackingSpec"]
+__all__ = [
+    "PackingMode",
+    "PackingScope",
+    "PackingSpec",
+    "normalize_packing_residue_ids",
+]

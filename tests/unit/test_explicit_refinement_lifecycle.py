@@ -277,7 +277,7 @@ def test_custom_action_and_deficit_share_one_orientation_answer(
     )
     observed: list[WorkflowStateDeficit] = []
 
-    def inspect(domain: WorkflowActionDomain) -> bool:
+    def inspect(domain: WorkflowActionDomain) -> tuple[()]:
         actual = domain.state_deficit
         facts = domain.intrinsic_geometry_facts
         assert facts is not None
@@ -300,17 +300,14 @@ def test_custom_action_and_deficit_share_one_orientation_answer(
         assert replace(actual, intrinsic_geometry=None) == replace(
             eager, intrinsic_geometry=None
         )
-        assert domain.burden.has_intrinsic_geometry_burden() is eligible
-        assert domain.burden.state_deficit == domain.completion.state_deficit == eager
         observed.append(eager)
-        return False
+        return ()
 
     entry: WorkflowActionRegistryEntry[WorkflowActionDomain] = (
         WorkflowActionRegistryEntry(
             action_type=LocalRefinementTransformer,
             capability=LOCAL_REFINEMENT_CAPABILITY,
-            is_admissible_for_domain=inspect,
-            proposals_for_domain=lambda _: (),
+            proposals_for_domain=inspect,
         )
     )
     with patch.object(

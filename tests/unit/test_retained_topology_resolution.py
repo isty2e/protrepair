@@ -14,8 +14,8 @@ from tests.support.canonical_builders import (
 )
 from tests.support.refinement_contract import build_continuous_relaxation_problem
 from tests.support.request_builders import (
+    heavy_atom_completion_goals,
     ingress_options,
-    whole_structure_requested_goals,
 )
 from tests.support.retained_non_polymer_components import (
     build_retained_non_polymer_component_library,
@@ -555,7 +555,7 @@ def test_public_workflow_resolves_topology_without_replacing_existing_h():
     result = process_structure(
         source,
         ingress=ingress_options(ligand_policy=LigandPolicy.KEEP),
-        requested_goals=whole_structure_requested_goals(HydrogenCoverageState.COMPLETE),
+        requested_goals=heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE),
     )
     assert result.structure.geometry == source.geometry
     assert result.structure.constitution == source.constitution
@@ -563,7 +563,7 @@ def test_public_workflow_resolves_topology_without_replacing_existing_h():
     repeated = process_structure(
         result.structure,
         ingress=ingress_options(ligand_policy=LigandPolicy.KEEP),
-        requested_goals=whole_structure_requested_goals(HydrogenCoverageState.COMPLETE),
+        requested_goals=heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE),
     )
     assert repeated.structure.topology == result.structure.topology
     assert repeated.structure.geometry == source.geometry

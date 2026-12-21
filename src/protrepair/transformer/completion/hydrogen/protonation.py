@@ -201,6 +201,7 @@ __all__ = [
     "HistidineDeltaProtonationAssignment",
     "HistidineProtonationRequest",
     "PrasRatioHistidineProtonationRequest",
+    "histidine_microstate_requests",
     "normalize_histidine_protonation_request",
     "resolve_histidine_protonation_assignments",
 ]

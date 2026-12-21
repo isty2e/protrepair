@@ -370,9 +370,7 @@ def test_actual_1kgb_long_ligands_remain_chemically_observable_after_public_h():
     result = process_structure(
         source,
         ingress=ingress_options(ligand_policy=LigandPolicy.KEEP),
-        requested_goals=whole_structure_requested_goals(
-            HydrogenCoverageState.COMPLETE, include_default_heavy_completion=False
-        ),
+        requested_goals=whole_structure_requested_goals(HydrogenCoverageState.COMPLETE),
     )
     library = build_default_component_library()
     for number, expected_h in ((602, 78), (610, 76), (607, 72)):

@@ -30,29 +30,24 @@ from protrepair.workflow.contracts import (
 
 def whole_structure_requested_goals(
     *values: WorkflowGoalStateValue,
-    include_default_heavy_completion: bool = True,
 ) -> tuple[WorkflowGoal, ...]:
-    """Return canonical whole-structure requested goals for tests."""
+    """Request exactly the supplied states on the whole structure."""
 
-    requested_values: list[WorkflowGoalStateValue] = []
-    if include_default_heavy_completion:
-        requested_values.extend(
-            (
-                BackboneHeavyAtomCompletenessState.COMPLETE,
-                SidechainHeavyAtomCompletenessState.COMPLETE,
-            )
-        )
-
-    for value in values:
-        if isinstance(value, OxtPresenceState):
-            raise TypeError(
-                "whole_structure_requested_goals does not accept residue-boundary "
-                "OXT requests"
-            )
-        requested_values.append(value)
     return tuple(
         requested_process_goal(scope=WholeStructureScope(), value=value)
-        for value in requested_values
+        for value in values
+    )
+
+
+def heavy_atom_completion_goals(
+    *additional: WorkflowGoalStateValue,
+) -> tuple[WorkflowGoal, ...]:
+    """Request complete backbone and sidechain atoms plus any additional goals."""
+
+    return whole_structure_requested_goals(
+        BackboneHeavyAtomCompletenessState.COMPLETE,
+        SidechainHeavyAtomCompletenessState.COMPLETE,
+        *additional,
     )
 
 

@@ -42,6 +42,7 @@ from protrepair.transformer.packing.domain import (
     PackingCapabilities,
     PackingPlan,
     PackingResult,
+    packing_heavy_atoms_changed,
 )
 from protrepair.transformer.packing.faspr.paths import (
     faspr_executable_path,
@@ -1305,43 +1306,13 @@ def _should_preserve_hydrogens(
     if not _hydrogen_atom_sites(original_residue_site):
         return False
 
-    if _heavy_atom_site_signature(original_residue_site) != _heavy_atom_site_signature(
-        packed_residue_site
-    ):
-        return False
-
-    if _heavy_atom_formal_charge_by_name(
-        structure=original_structure,
-        residue_site=original_residue_site,
-    ) != _heavy_atom_formal_charge_by_name(
-        structure=packed_core,
-        residue_site=packed_residue_site,
-    ):
-        return False
-
-    original_geometry = original_structure.geometry.residue_geometry(
-        constitution=original_structure.constitution,
-        residue_index=original_structure.constitution.residue_index(
-            original_residue_site.residue_id
-        ),
+    return not packing_heavy_atoms_changed(
+        original_structure=original_structure,
+        packed_structure=packed_core,
+        original_residue_site=original_residue_site,
+        packed_residue_site=packed_residue_site,
+        tolerance_angstrom=FASPR_HYDROGEN_PRESERVATION_HEAVY_ATOM_TOLERANCE_ANGSTROM,
     )
-    packed_geometry = packed_core.geometry.residue_geometry(
-        constitution=packed_core.constitution,
-        residue_index=packed_core.constitution.residue_index(
-            packed_residue_site.residue_id
-        ),
-    )
-    for atom_site in original_residue_site.atom_sites:
-        if atom_site.is_hydrogen():
-            continue
-
-        distance = original_geometry.atom_geometry(atom_site.name).distance_to(
-            packed_geometry.atom_geometry(atom_site.name)
-        )
-        if distance > FASPR_HYDROGEN_PRESERVATION_HEAVY_ATOM_TOLERANCE_ANGSTROM:
-            return False
-
-    return True
 
 
 def _packed_residue_with_original_hydrogens(
@@ -1361,47 +1332,6 @@ def _hydrogen_atom_sites(residue_site: ResidueSite) -> tuple[AtomSite, ...]:
 
     return tuple(
         atom_site for atom_site in residue_site.atom_sites if atom_site.is_hydrogen()
-    )
-
-
-def _heavy_atom_site_signature(
-    residue_site: ResidueSite,
-) -> tuple[str, bool, tuple[tuple[str, str], ...]]:
-    """Return heavy atom names and elements in residue order."""
-
-    return (
-        residue_site.component_id,
-        residue_site.is_hetero,
-        tuple(
-            (atom_site.name, atom_site.element)
-            for atom_site in residue_site.atom_sites
-            if not atom_site.is_hydrogen()
-        ),
-    )
-
-
-def _heavy_atom_formal_charge_by_name(
-    *,
-    structure: ProteinStructure,
-    residue_site: ResidueSite,
-) -> tuple[tuple[str, int | None], ...]:
-    """Return formal charges for one residue's heavy atoms."""
-
-    residue_index = structure.constitution.residue_index(residue_site.residue_id)
-    heavy_atom_names = {
-        atom_site.name
-        for atom_site in residue_site.atom_sites
-        if not atom_site.is_hydrogen()
-    }
-    return tuple(
-        (atom_name, formal_charge)
-        for atom_name, formal_charge in (
-            structure.topology.residue_formal_charge_by_atom_name(
-                constitution=structure.constitution,
-                residue_index=residue_index,
-            )
-        )
-        if atom_name in heavy_atom_names
     )
 
 

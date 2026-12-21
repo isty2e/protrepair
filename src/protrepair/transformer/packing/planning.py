@@ -61,9 +61,6 @@ def committed_packing_target_residue_ids(
     target_residue_ids: list[ResidueId] = []
     for chain in structure.constitution.chains:
         for residue in chain.residues:
-            if residue.is_hetero:
-                continue
-
             template = component_library.get(residue.component_id)
             if template is None or not template.can_repair_heavy_atoms():
                 continue
@@ -76,15 +73,7 @@ def committed_packing_target_residue_ids(
                 present_atom_names,
                 expected_heavy_atom_names=template.expected_polymer_heavy_atom_names(),
             )
-            if not missing_heavy_atom_names:
-                continue
-
-            if any(
-                atom_name in PACKING_REQUIRED_BACKBONE_ATOM_NAMES
-                for atom_name in missing_heavy_atom_names
-            ):
-                continue
-
-            target_residue_ids.append(residue.residue_id)
+            if missing_heavy_atom_names:
+                target_residue_ids.append(residue.residue_id)
 
     return tuple(target_residue_ids)

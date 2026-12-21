@@ -13,6 +13,8 @@ from tests.support.canonical_builders import (
     chain_payload,
     residue_payload,
 )
+from tests.support.correction_state_fixtures import build_serine_window_structure
+from tests.support.parser_observations import mixed_parser_probe
 from tests.support.refinement_benchmarks import load_case_structure
 from tests.support.refinement_cases import REFINEMENT_BENCHMARK_CASES
 from typing_extensions import assert_type
@@ -30,9 +32,6 @@ from protrepair.diagnostics.clashes import (
     ClashDetectionContext,
     ClashPoseSeries,
     prepare_clash_detection_basis,
-)
-from protrepair.diagnostics.parser_readability import (
-    RDKitNoConectSanitizeReadabilityMetrics,
 )
 from protrepair.geometry import Vec3
 from protrepair.io import FileFormat, read_structure
@@ -196,19 +195,9 @@ def test_parser_compatibility_facts_preserve_rdkit_profile_observation(
         source_name="parser-compatibility-facts",
     )
 
-    def _measure_parser_metrics(
-        *_args: object,
-        **_kwargs: object,
-    ) -> RDKitNoConectSanitizeReadabilityMetrics:
-        return RDKitNoConectSanitizeReadabilityMetrics(
-            sanitize_readable=False,
-            extra_proximity_bond_count=3,
-            extra_heavy_proximity_bond_count=2,
-        )
-
     monkeypatch.setattr(
-        "protrepair.state.structure_parser.measure_rdkit_no_conect_sanitize_readability_metrics",
-        _measure_parser_metrics,
+        "protrepair.state.structure_parser.probe_rdkit_no_conect_parser_readability",
+        lambda *args, **kwargs: mixed_parser_probe(),
     )
 
     facts = StructureParserCompatibilityFacts.from_structure(structure)
@@ -286,7 +275,7 @@ def test_intrinsic_geometry_facts_reuse_all_atom_clashes_for_heavy_projection(
 
     library = build_default_component_library()
     hydrogenated = add_hydrogens(
-        _build_serine_window_structure(),
+        build_serine_window_structure(),
         component_library=library,
     ).structure
     observed_policies: list[ClashPolicy | None] = []
@@ -390,7 +379,7 @@ def test_interaction_facts_use_one_canonical_burden_with_observation_detail() ->
         == heavy_facts.ligand_aware_clash_count
     )
 
-    protein_only = _build_serine_window_structure()
+    protein_only = build_serine_window_structure()
     hydrogenated = add_hydrogens(
         protein_only,
         component_library=library,
@@ -483,7 +472,7 @@ def test_mixed_contacts_match_separate_searches_for_hydrogen_isotopes(
 
 
 def _serine_contact(*, distant: bool = False, element: str = "C") -> ProteinStructure:
-    structure = add_hydrogens(_build_serine_window_structure()).structure
+    structure = add_hydrogens(build_serine_window_structure()).structure
     ser = structure.residue_geometry(
         structure.constitution.residue_index(ResidueId("A", 17))
     )
@@ -905,37 +894,6 @@ def _focused_chain_structure(
     )
 
 
-def _build_serine_window_structure() -> ProteinStructure:
-    """Return one real heavy-only chain window centered on Ser17."""
-
-    structure = read_structure(
-        Path("tests/fixtures/corpus/pdb1afc.ent"),
-        policy=StructureIngressOptions().structure_normalization_policy(),
-    )
-    residue_id = ResidueId("A", 17)
-    chain_site = structure.chain_site("A")
-    center_index = next(
-        index
-        for index, residue_site in enumerate(chain_site.residues)
-        if residue_site.residue_id == residue_id
-    )
-    window_residue_sites = chain_site.residues[
-        max(0, center_index - 1) : center_index + 2
-    ]
-    window_payloads = tuple(
-        _canonical_residue_payload_from_structure(
-            structure,
-            residue_site.residue_id,
-        )
-        for residue_site in window_residue_sites
-    )
-    return build_structure(
-        chains=(chain_payload("A", window_payloads),),
-        source_format=structure.provenance.ingress.source_format,
-        source_name="pdb1afc-ser-window",
-    )
-
-
 def build_ligand_residue(
     chain_id: str,
     seq_num: int,
@@ -1010,28 +968,6 @@ def _residue_payload_from_structure(
             residue_index=residue_index,
         ),
         formal_charge_by_atom_name=structure.topology.residue_formal_charge_by_atom_name(
-            constitution=structure.constitution,
-            residue_index=residue_index,
-        ),
-    )
-
-
-def _canonical_residue_payload_from_structure(
-    structure: ProteinStructure,
-    residue_id: ResidueId,
-) -> CanonicalResiduePayload:
-    """Return one canonical residue payload projected from structure facets."""
-
-    residue_index = structure.constitution.residue_index(residue_id)
-    residue_site = structure.constitution.residue_or_ligand(residue_id)
-    assert residue_site is not None
-    return (
-        residue_site,
-        structure.geometry.residue_geometry(
-            constitution=structure.constitution,
-            residue_index=residue_index,
-        ),
-        structure.topology.residue_formal_charge_by_atom_name(
             constitution=structure.constitution,
             residue_index=residue_index,
         ),

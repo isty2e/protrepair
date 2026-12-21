@@ -1,13 +1,10 @@
 """Hydrogen-placement geometry helpers for completion transformers."""
 
-from collections.abc import Mapping
 from math import pi
 
 from protrepair.geometry import (
     AxisRotation,
     GeometryPlacementError,
-    InternalCoordinateFrame,
-    PlanarCenter,
     TetrahedralCenter,
     Vec3,
 )
@@ -27,20 +24,6 @@ from protrepair.transformer.completion.hydrogen.scoring import (
     rotatable_hydrogen_steric_cutoff_angstrom,
     rotatable_hydrogen_vdw_radius_angstrom,
 )
-
-
-def backbone_hydrogen(
-    next_alpha_carbon: CoordinateLike,
-    next_nitrogen: CoordinateLike,
-    carbonyl_carbon: CoordinateLike,
-) -> Vec3:
-    """Return the propagated backbone hydrogen placed on the next residue."""
-
-    return PlanarCenter(
-        next_alpha_carbon,
-        next_nitrogen,
-        carbonyl_carbon,
-    ).projected(bond_length=1.01)
 
 
 def hydroxyl_hydrogen(
@@ -107,55 +90,6 @@ def tyrosine_hydroxyl(
     return hydroxyl_hydrogen(oh, cz, ce2, rotation_degrees=-220.2, bond_length=0.96)
 
 
-def n_terminal_hydrogens(
-    residue_name: str,
-    atom_coordinates: Mapping[str, CoordinateLike],
-) -> tuple[Vec3, ...]:
-    """Return the ordered N-terminal hydrogens for the first residue in a chain."""
-
-    if residue_name == "PRO":
-        return TetrahedralCenter(
-            atom_coordinates["CA"],
-            atom_coordinates["CD"],
-            atom_coordinates["N"],
-        ).pair(
-            bond_length=1.01,
-        )
-
-    reference = (
-        atom_coordinates["C"] if residue_name == "GLY" else atom_coordinates["CB"]
-    )
-    return (
-        InternalCoordinateFrame(
-            reference,
-            atom_coordinates["CA"],
-            atom_coordinates["N"],
-        ).place(
-            bond_length=1.01,
-            bond_angle_degrees=109.5,
-            dihedral_degrees=179.6,
-        ),
-        InternalCoordinateFrame(
-            reference,
-            atom_coordinates["CA"],
-            atom_coordinates["N"],
-        ).place(
-            bond_length=1.01,
-            bond_angle_degrees=109.6,
-            dihedral_degrees=-60.4,
-        ),
-        InternalCoordinateFrame(
-            reference,
-            atom_coordinates["CA"],
-            atom_coordinates["N"],
-        ).place(
-            bond_length=1.01,
-            bond_angle_degrees=109.6,
-            dihedral_degrees=60.2,
-        ),
-    )
-
-
 def scale_bond(
     origin: PlacementVector,
     candidate: PlacementVector,
@@ -179,12 +113,10 @@ __all__ = [
     "RotatableHydrogenEnvironment",
     "RotatableHydrogenLocalSite",
     "RotatableHydrogenSearch",
-    "backbone_hydrogen",
     "cysteine_thiol",
     "hydrogen_potential_energy",
     "hydroxyl_hydrogen",
     "max_rotatable_hydrogen_steric_cutoff_angstrom",
-    "n_terminal_hydrogens",
     "rotatable_hydrogen_steric_cutoff_angstrom",
     "rotatable_hydrogen_vdw_radius_angstrom",
     "scale_bond",

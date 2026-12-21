@@ -6,8 +6,8 @@ from pathlib import Path
 
 import pytest
 from tests.support.request_builders import (
+    heavy_atom_completion_goals,
     transform_requests,
-    whole_structure_requested_goals,
 )
 
 from protrepair.api import process_structure
@@ -430,7 +430,7 @@ def test_reference_packing_checks_original_fixed_scaffolds_before_completion(
             backend_name="faspr", scope=scope, mutable_residue_ids=mutable_ids
         )
     )
-    goals = whole_structure_requested_goals(HydrogenCoverageState.COMPLETE)
+    goals = heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE)
     source = Path("tests/fixtures/pdb/1aho.pdb")
 
     if not include_incomplete:

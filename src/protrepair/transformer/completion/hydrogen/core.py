@@ -547,9 +547,8 @@ def _fixed_hydrogens(
                 else:
                     generated = generate_hydrogen_patch(
                         site=HydrogenResidueSite(
-                            ResidueIndex(offset),
-                            template,
-                            environment,
+                            residue_index=ResidueIndex(offset),
+                            environment=environment,
                         ),
                         patch=patch,
                         semantics=semantics,

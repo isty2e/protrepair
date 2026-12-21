@@ -9,7 +9,7 @@ from tests.support.canonical_builders import (
     build_bonded_structure,
     residue_payload,
 )
-from tests.support.request_builders import whole_structure_requested_goals
+from tests.support.request_builders import heavy_atom_completion_goals
 from tests.support.retained_reference_fixtures import LIGAND, reference_structure
 
 from protrepair.api import process_structure
@@ -151,7 +151,7 @@ def test_public_goal_explains_unprepared_known_chemistry(
     result = process_structure(
         source,
         ingress=StructureIngressOptions(ligand_policy=LigandPolicy.KEEP),
-        requested_goals=whole_structure_requested_goals(HydrogenCoverageState.COMPLETE),
+        requested_goals=heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE),
     )
     assert result.structure == source
     assert result.requested_goals_fully_satisfied() is with_h
@@ -193,7 +193,7 @@ def test_public_file_h_preparation_never_infers_unprepared_reference(
     result = process_structure(
         source,
         ingress=StructureIngressOptions(ligand_policy=LigandPolicy.KEEP),
-        requested_goals=whole_structure_requested_goals(HydrogenCoverageState.COMPLETE),
+        requested_goals=heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE),
     )
     assert result.structure == source
     assert sum(a.is_hydrogen() for a in source.constitution.ligands[0].atom_sites) == 10
@@ -275,7 +275,7 @@ def test_explicit_chemistry_is_used_by_generation_and_public_goal() -> None:
             ligand_policy=LigandPolicy.KEEP,
             retained_non_polymer_chemistry_overrides=(override,),
         ),
-        requested_goals=whole_structure_requested_goals(HydrogenCoverageState.COMPLETE),
+        requested_goals=heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE),
     )
     assert result.requested_goals_fully_satisfied()
     assert not any(
@@ -299,7 +299,7 @@ def test_guard_warning_is_current_state_not_execution_count(history_count: int) 
     )
     report = evaluate_requested_goal_report(
         source,
-        requested_goals=whole_structure_requested_goals(HydrogenCoverageState.COMPLETE),
+        requested_goals=heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE),
         component_library=library,
     )
     projected = project_hydrogen_issues(

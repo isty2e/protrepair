@@ -48,9 +48,7 @@ LIG = ResidueId("L", 1)
 ION = ResidueId("L", 2)
 ALA = ResidueId("A", 1)
 KEEP = StructureIngressOptions(ligand_policy=LigandPolicy.KEEP)
-H_GOAL = whole_structure_requested_goals(
-    HydrogenCoverageState.COMPLETE, include_default_heavy_completion=False
-)
+H_GOAL = whole_structure_requested_goals(HydrogenCoverageState.COMPLETE)
 STRICT = WorkflowTransformRequests(allow_retained_non_polymer_rdkit_fallback=False)
 BLOCKED = ValidationIssueKind.RETAINED_NON_POLYMER_FALLBACK_BLOCKED
 UNRESOLVED = ValidationIssueKind.UNRESOLVED_RETAINED_HYDROGEN

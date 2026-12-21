@@ -9,7 +9,7 @@ from tests.support.canonical_builders import (
     chain_payload,
     residue_payload,
 )
-from tests.support.request_builders import whole_structure_requested_goals
+from tests.support.request_builders import heavy_atom_completion_goals
 
 from protrepair.api import process_structure
 from protrepair.chemistry import build_default_component_library
@@ -128,7 +128,7 @@ def test_public_missing_body_h_returns_unmet_reason_once(component_id: str) -> N
     source = _reference_polymer(component_id, with_h=False, linked=False)
     result = process_structure(
         source,
-        requested_goals=whole_structure_requested_goals(HydrogenCoverageState.COMPLETE),
+        requested_goals=heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE),
     )
     assert not result.requested_goals_fully_satisfied()
     assert result.requested_goal_report is not None
@@ -157,7 +157,7 @@ def test_public_complete_source_is_preserved(component_id: str) -> None:
     source = _reference_polymer(component_id, with_h=True, linked=False)
     result = process_structure(
         source,
-        requested_goals=whole_structure_requested_goals(HydrogenCoverageState.COMPLETE),
+        requested_goals=heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE),
     )
     assert result.requested_goals_fully_satisfied()
     assert result.structure == source

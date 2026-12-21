@@ -2633,7 +2633,6 @@ def _apply_retained_non_polymer_hydrogen_directive(
     if isinstance(placement_directive, StaticHydrogenPlacementDirective):
         site = HydrogenResidueSite(
             residue_index=ResidueIndex(0),
-            template=template,
             environment=environment,
         )
         patch = OrderedAtomPatch.from_residue_payload(

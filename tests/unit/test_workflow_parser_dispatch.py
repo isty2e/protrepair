@@ -12,7 +12,6 @@ from protrepair.io import read_structure
 from protrepair.scope import AtomSetScope, ResidueSetScope, WholeStructureScope
 from protrepair.state import (
     HydrogenCoverageState,
-    StructureProjectionStateFacts,
     derive_structure_coverage_and_chemistry_readiness_facts,
 )
 from protrepair.structure.labels import AtomRef
@@ -56,9 +55,6 @@ from protrepair.workflow.engine.parser_witness_repair import (
     DirectParserWitnessRepairResult,
 )
 from protrepair.workflow.planning.planner import WorkflowPlanningOutcome
-from protrepair.workflow.planning.transformation.runtime import (
-    StructurePlanningSignature,
-)
 
 
 @pytest.mark.parametrize(
@@ -213,9 +209,6 @@ def test_attached_repair_follows_current_proposal_family_and_history(
         backend_version="2026.03.2",
     )
     executions = (receipt,) if native_returned else ()
-    signature = StructurePlanningSignature.from_facts(
-        StructureProjectionStateFacts.from_structure(source)
-    )
     planner_memories = []
     actions = []
     loops = []
@@ -232,7 +225,6 @@ def test_attached_repair_follows_current_proposal_family_and_history(
         else:
             candidates = ()
         return WorkflowPlanningOutcome(
-            structure_planning_signature=signature,
             proposals=workflow_proposals(candidates),
         )
 

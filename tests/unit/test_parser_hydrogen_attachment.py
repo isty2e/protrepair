@@ -1,9 +1,12 @@
+from dataclasses import replace
+
 import pytest
 from tests.support.canonical_builders import (
     atom_payload,
     build_structure,
     residue_payload,
 )
+from tests.support.parser_observations import mixed_parser_probe
 
 from protrepair.chemistry import build_default_restraint_library
 from protrepair.diagnostics.kinds import IssueSeverity
@@ -16,10 +19,6 @@ from protrepair.diagnostics.parser_readability import (
 )
 from protrepair.geometry import Vec3
 from protrepair.io import FileFormat
-from protrepair.state.structure_axes import (
-    ParserCompatibilityProfile,
-    ParserCompatibilityState,
-)
 from protrepair.state.structure_parser import StructureParserCompatibilityFacts
 from protrepair.structure import ProteinStructure, StructureTopology
 from protrepair.structure.labels import AtomRef, ResidueId
@@ -383,9 +382,6 @@ def test_hydrogen_free_probe_is_unobserved_not_attachment_success() -> None:
 def test_unobserved_parser_facts_do_not_plan_attachment_repair() -> None:
     source = _structure()
     facts = StructureParserCompatibilityFacts(
-        carrier=source,
-        profile=ParserCompatibilityProfile.RDKIT_NO_CONECT_SANITIZE,
-        compatibility_state=ParserCompatibilityState.NOT_OBSERVED,
-        extra_proximity_bond_count=1,
+        source, replace(mixed_parser_probe(), sanitize_readable=None)
     )
     assert not facts.has_parser_visible_proximity_burden()

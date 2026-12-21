@@ -91,7 +91,6 @@ def generate_hydrogen_patch(
         sidechain_atom_names, sidechain_coordinates = standard_sidechain_hydrogens(
             patch=patch,
             semantics=semantics,
-            include_backbone_hydrogen=site.includes_backbone_hydrogen(),
             selected_hydrogen_names=selected_hydrogen_names,
         )
 
@@ -110,7 +109,6 @@ def standard_sidechain_hydrogens(
     *,
     patch: OrderedAtomPatch,
     semantics: HydrogenSemantics,
-    include_backbone_hydrogen: bool,
     selected_hydrogen_names: frozenset[str] | None = None,
 ) -> tuple[list[str], CoordinateBlock]:
     """Evaluate selected operations in a static H placement program.
@@ -121,8 +119,6 @@ def standard_sidechain_hydrogens(
         Heavy coordinates used as anchors.
     semantics : HydrogenSemantics
         Component placement program.
-    include_backbone_hydrogen : bool
-        Select the program variant containing backbone H.
     selected_hydrogen_names : frozenset[str] or None
         Evaluate operations producing at least one selected name. None selects all;
         a selected multi-output operation still returns all its outputs.
@@ -142,7 +138,8 @@ def standard_sidechain_hydrogens(
         Selected anchor geometry is invalid.
     """
 
-    plan = semantics.static_plan(include_backbone_hydrogen=include_backbone_hydrogen)
+    # Polymer backbone H belongs to microstate preparation.
+    plan = semantics.static_plan(include_backbone_hydrogen=False)
     if plan is None:
         raise ValueError("static hydrogen semantics require a plan")
 
@@ -191,7 +188,7 @@ def cysteine_sidechain_hydrogens(
         donor=atom_coordinates["SG"],
         hydrogen=hydrogen,
     )
-    optimized = site.optimize_rotatable(search)
+    optimized = search.optimized_coordinate(site.rotatable_environment)
     return ["HA", "HB1", "HB2", "HG"], [
         TetrahedralCenter(
             atom_coordinates["CB"],
@@ -226,7 +223,7 @@ def serine_sidechain_hydrogens(
         donor=atom_coordinates["OG"],
         hydrogen=initial_hydrogen,
     )
-    optimized = site.optimize_rotatable(search)
+    optimized = search.optimized_coordinate(site.rotatable_environment)
     hb1, hb2 = TetrahedralCenter(
         atom_coordinates["CA"],
         atom_coordinates["OG"],
@@ -263,7 +260,7 @@ def threonine_sidechain_hydrogens(
         donor=atom_coordinates["OG1"],
         hydrogen=initial_hydrogen,
     )
-    optimized = site.optimize_rotatable(search)
+    optimized = search.optimized_coordinate(site.rotatable_environment)
     return ["HG1", "HA", "HB", "1HG2", "2HG2", "3HG2"], [
         optimized,
         TetrahedralCenter(
@@ -325,7 +322,7 @@ def tyrosine_sidechain_hydrogens(
         donor=atom_coordinates["OH"],
         hydrogen=initial_hydrogen,
     )
-    optimized = site.optimize_rotatable(search)
+    optimized = search.optimized_coordinate(site.rotatable_environment)
     hb1, hb2 = TetrahedralCenter(
         atom_coordinates["CA"],
         atom_coordinates["CG"],

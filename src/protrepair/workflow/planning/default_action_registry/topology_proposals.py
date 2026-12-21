@@ -19,12 +19,6 @@ from protrepair.workflow.planning.action.proposals import WorkflowActionProposal
 from protrepair.workflow.planning.completion.transformer_candidates import (
     polymer_cap_hydrogen_target_residue_ids,
 )
-from protrepair.workflow.planning.default_action_registry.capabilities import (
-    DISULFIDE_HYDROGEN_NORMALIZATION_CAPABILITY,
-    DISULFIDE_TOPOLOGY_RESOLUTION_CAPABILITY,
-    POLYMER_HYDROGEN_TOPOLOGY_RESOLUTION_CAPABILITY,
-    RETAINED_NON_POLYMER_TOPOLOGY_RESOLUTION_CAPABILITY,
-)
 
 
 def retained_non_polymer_topology_resolution_proposals(
@@ -61,27 +55,8 @@ def retained_non_polymer_topology_resolution_proposals(
             transformer=RetainedNonPolymerTopologyResolutionTransformer(
                 scope=ResidueSetScope(residue_ids=selected)
             ),
-            capability=RETAINED_NON_POLYMER_TOPOLOGY_RESOLUTION_CAPABILITY,
         ),
     )
-
-
-def polymer_hydrogen_topology_resolution_is_admissible(
-    domain: WorkflowActionDomain,
-) -> bool:
-    """Return whether H readiness is requested directly or for local repair.
-
-    Parameters
-    ----------
-    domain : WorkflowActionDomain
-        Current goals and explicit repair prerequisites.
-
-    Returns
-    -------
-    bool
-        Whether preserved H topology resolution may contribute to the request.
-    """
-    return domain.hydrogen_preparation_is_requested()
 
 
 def polymer_hydrogen_topology_resolution_proposals(
@@ -101,6 +76,8 @@ def polymer_hydrogen_topology_resolution_proposals(
         unrealized coupled sites remain owned by hydrogen completion, which also
         resolves present fixed-H bonds.
     """
+    if not domain.hydrogen_preparation_is_requested():
+        return ()
     whole_structure = (
         domain.requested_goals.requests_whole_structure_hydrogen_population()
     )
@@ -144,17 +121,8 @@ def polymer_hydrogen_topology_resolution_proposals(
             transformer=PolymerHydrogenTopologyResolutionTransformer(
                 scope=ResidueSetScope(residue_ids=tuple(selected))
             ),
-            capability=POLYMER_HYDROGEN_TOPOLOGY_RESOLUTION_CAPABILITY,
         ),
     )
-
-
-def disulfide_hydrogen_normalization_is_admissible(
-    domain: WorkflowActionDomain,
-) -> bool:
-    """Return whether forbidden disulfide hydrogens can be removed."""
-
-    return domain.disulfide_hydrogen_facts.has_contradictions()
 
 
 def disulfide_hydrogen_normalization_proposals(
@@ -162,7 +130,7 @@ def disulfide_hydrogen_normalization_proposals(
 ) -> tuple[WorkflowActionProposal, ...]:
     """Return one atomic proposal for all forbidden disulfide hydrogens."""
 
-    if not disulfide_hydrogen_normalization_is_admissible(domain):
+    if not domain.disulfide_hydrogen_facts.has_contradictions():
         return ()
 
     return (
@@ -172,17 +140,8 @@ def disulfide_hydrogen_normalization_proposals(
                     domain.disulfide_hydrogen_facts.forbidden_hydrogen_atom_refs()
                 )
             ),
-            capability=DISULFIDE_HYDROGEN_NORMALIZATION_CAPABILITY,
         ),
     )
-
-
-def disulfide_topology_resolution_is_admissible(
-    domain: WorkflowActionDomain,
-) -> bool:
-    """Return whether canonical topology can resolve likely disulfides."""
-
-    return domain.disulfide_topology_facts.has_promotable_candidates()
 
 
 def disulfide_topology_resolution_proposals(
@@ -190,7 +149,7 @@ def disulfide_topology_resolution_proposals(
 ) -> tuple[WorkflowActionProposal, ...]:
     """Return one atomic proposal for all independent likely disulfides."""
 
-    if not disulfide_topology_resolution_is_admissible(domain):
+    if not domain.disulfide_topology_facts.has_promotable_candidates():
         return ()
 
     return (
@@ -199,16 +158,13 @@ def disulfide_topology_resolution_proposals(
                 candidates=domain.disulfide_topology_facts.promotable_candidates,
                 source_atom_ref_pairs=domain.disulfide_topology_facts.source_atom_ref_pairs,
             ),
-            capability=DISULFIDE_TOPOLOGY_RESOLUTION_CAPABILITY,
         ),
     )
 
 
 __all__ = [
-    "disulfide_hydrogen_normalization_is_admissible",
     "disulfide_hydrogen_normalization_proposals",
-    "disulfide_topology_resolution_is_admissible",
     "disulfide_topology_resolution_proposals",
-    "polymer_hydrogen_topology_resolution_is_admissible",
     "polymer_hydrogen_topology_resolution_proposals",
+    "retained_non_polymer_topology_resolution_proposals",
 ]

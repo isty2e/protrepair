@@ -11,7 +11,7 @@ from tests.support.canonical_builders import (
     chain_payload,
     residue_payload,
 )
-from tests.support.request_builders import whole_structure_requested_goals
+from tests.support.request_builders import heavy_atom_completion_goals
 from tests.support.retained_reference_fixtures import reference_structure
 
 from protrepair.api import process_structure
@@ -224,7 +224,7 @@ def test_public_h_goal_prepares_retained_amino_acid(protein, component):
     result = process_structure(
         source,
         ingress=StructureIngressOptions(ligand_policy=LigandPolicy.KEEP),
-        requested_goals=whole_structure_requested_goals(HydrogenCoverageState.COMPLETE),
+        requested_goals=heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE),
     )
     assert result.requested_goals_fully_satisfied()
     assert not any(
@@ -464,7 +464,7 @@ def test_retained_amino_acid_file_inputs_complete_without_role_rewrite(
     result = process_structure(
         reread,
         ingress=StructureIngressOptions(ligand_policy=LigandPolicy.KEEP),
-        requested_goals=whole_structure_requested_goals(HydrogenCoverageState.COMPLETE),
+        requested_goals=heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE),
     )
     assert result.requested_goals_fully_satisfied(), [
         issue.message for issue in result.issues
@@ -497,7 +497,7 @@ def test_free_tyr_from_deposited_coordinates_is_prepared():
     result = process_structure(
         source,
         ingress=StructureIngressOptions(ligand_policy=LigandPolicy.KEEP),
-        requested_goals=whole_structure_requested_goals(HydrogenCoverageState.COMPLETE),
+        requested_goals=heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE),
     )
     assert result.requested_goals_fully_satisfied()
     to_rdkit_molecule(result.structure)
@@ -937,7 +937,7 @@ def test_public_h_goal_keeps_valid_existing_amino_acid_state(
     result = process_structure(
         source,
         ingress=StructureIngressOptions(ligand_policy=LigandPolicy.KEEP),
-        requested_goals=whole_structure_requested_goals(HydrogenCoverageState.COMPLETE),
+        requested_goals=heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE),
     )
     assert result.structure.constitution.atom_slots == source.constitution.atom_slots
     assert result.structure.geometry == source.geometry

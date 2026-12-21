@@ -4,6 +4,7 @@ import gemmi
 import numpy as np
 import pytest
 
+from protrepair import process_structure
 from protrepair.chemistry import RadiusKind, prepare_radius_lookup
 from protrepair.diagnostics.clashes import ClashPolicy
 from protrepair.diagnostics.kinds import ValidationIssueKind
@@ -35,6 +36,7 @@ from protrepair.transformer.completion.terminal.augmentation import (
 )
 from protrepair.transformer.packing.domain import PackingResult
 from protrepair.transformer.packing.spec import PackingSpec
+from protrepair.workflow.contracts import StructureIngressOptions
 from protrepair.workflow.engine.packing import reference as packing_reference
 
 KEEP, DROP, REJECT = RetentionAction.KEEP, RetentionAction.DROP, RetentionAction.REJECT
@@ -149,6 +151,37 @@ def test_stationary_guard_compares_named_pairs_and_both_baselines():
     dry = source.without_waters()
     assert stationary_water_refusal(dry, moved(dry, protein, "CA", -3.5)) is None
     assert stationary_water_refusal(source, dry) is not None
+
+
+@pytest.mark.parametrize(
+    ("column", "value", "reason"),
+    [("auth_asym_id", "WAT", "chain ID"), ("auth_seq_id", "1223056", "residue number")],
+)
+def test_retained_water_outside_pdb_limits_keeps_the_result(column, value, reason):
+    pdb = """ATOM      1  CA  ALA A   1       0.000   0.000   0.000  1.00 12.00           C
+ATOM      2  HA  ALA A   1       1.000   0.000   0.000  1.00 12.00           H
+HETATM    3  O   HOH W   1       5.000   0.000   0.000  0.75 18.00           O
+END
+"""
+    ordinary = read_structure_string(pdb, FileFormat.PDB, policy=POLICY)
+    doc = gemmi.cif.read_string(write_structure_string(ordinary, FileFormat.MMCIF))
+    doc.sole_block().find_values("_atom_site." + column)[2] = value
+    source = read_structure_string(doc.as_string(), FileFormat.MMCIF, policy=POLICY)
+    ingress = StructureIngressOptions(non_polymer_retention=KEEP_ALL)
+    result = process_structure(source, ingress=ingress)
+    assert result.structure.constitution.waters == source.constitution.waters
+    (problem,) = [
+        issue
+        for issue in result.issues
+        if issue.kind is ValidationIssueKind.PARSER_READABILITY
+    ]
+    assert reason in problem.message
+    assert source.constitution.waters[0].residue_id.display_token() in problem.message
+
+    no_h = process_structure(source.without_hydrogens(), ingress=ingress)
+    assert not any(
+        issue.kind is ValidationIssueKind.PARSER_READABILITY for issue in no_h.issues
+    )
 
 
 def test_entity_only_water_requires_mmcif_for_lossless_export():

@@ -7,6 +7,8 @@ from protrepair.transformer.discrete.models import BranchedSidechainSeedProvenan
 from protrepair.transformer.discrete.parser_witness_pre_untangle import (
     ParserWitnessPreUntangleTransformer,
     build_parser_witness_pre_untangle_candidate,
+)
+from protrepair.transformer.discrete.parser_witness_pre_untangle_scoring import (
     parser_witness_pre_untangle_score,
 )
 from protrepair.transformer.discrete.pre_refinement import (

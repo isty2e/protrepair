@@ -11,7 +11,6 @@ from protrepair.diagnostics.events import ValidationIssue
 from protrepair.diagnostics.kinds import IssueSeverity, ValidationIssueKind
 from protrepair.io import read_structure
 from protrepair.scope import AtomSetScope
-from protrepair.state import StructureProjectionStateFacts
 from protrepair.structure.labels import AtomRef, ResidueId
 from protrepair.transformer.completion.hydrogen.protonation import (
     DisabledHistidineProtonationRequest,
@@ -42,9 +41,6 @@ from protrepair.workflow.engine import runtime as workflow_runtime
 from protrepair.workflow.engine.finalization import finalize_workflow_result
 from protrepair.workflow.planning.planner import (
     WorkflowPlanningOutcome,
-)
-from protrepair.workflow.planning.transformation.runtime import (
-    StructurePlanningSignature,
 )
 
 
@@ -125,9 +121,6 @@ def test_workflow_records_actual_returns_in_next_planning_pass(source, monkeypat
     def plan(structure, *, planner_memory, **kwargs):
         planning_history.append(planner_memory.relaxation_executions)
         return WorkflowPlanningOutcome(
-            structure_planning_signature=StructurePlanningSignature.from_facts(
-                StructureProjectionStateFacts.from_structure(structure)
-            ),
             proposals=workflow_proposals(
                 (transformer,) if len(planning_history) == 1 else ()
             ),

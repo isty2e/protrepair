@@ -5,7 +5,7 @@ from pathlib import Path
 
 import gemmi
 import pytest
-from tests.support.request_builders import whole_structure_requested_goals
+from tests.support.request_builders import heavy_atom_completion_goals
 
 from protrepair.api import process_structure
 from protrepair.chemistry.component.library import ComponentLibrary
@@ -434,7 +434,7 @@ def test_retained_ligand_override_does_not_turn_generated_h_into_source_h() -> N
 def test_canonical_reprocessing_does_not_capture_generated_atoms_as_original() -> None:
     source = read_structure_string(_source_pdb(), FileFormat.PDB)
     observation = source.provenance.ingress.observation
-    goals = whole_structure_requested_goals(HydrogenCoverageState.COMPLETE)
+    goals = heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE)
     first = process_structure(source, requested_goals=goals).structure
     second = process_structure(first, requested_goals=goals).structure
     assert observation is not None
@@ -574,7 +574,7 @@ def test_manual_structure_without_observations_is_not_resnapshotted() -> None:
     )
     result = process_structure(
         manual,
-        requested_goals=whole_structure_requested_goals(HydrogenCoverageState.COMPLETE),
+        requested_goals=heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE),
     )
     assert result.structure.provenance.ingress.observation is None
     assert result.structure.topology.formal_charge(AtomIndex(0)) == 1

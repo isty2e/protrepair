@@ -6,7 +6,6 @@ from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from protrepair.scope import Scope, ScopeKind
 from protrepair.workflow.planning.capability import (
-    WorkflowActionCapability,
     WorkflowActionLocality,
 )
 
@@ -78,8 +77,6 @@ class WorkflowActionProposal:
     ----------
     transformer : WorkflowExecutableAction
         Action bound to the current canonical state.
-    capability : WorkflowActionCapability
-        Declared physical effects and supported planning facts.
     explicitly_requested : bool
         Whether the caller requires this action rather than automatic selection.
     selection_mode : WorkflowProposalSelectionMode
@@ -93,7 +90,6 @@ class WorkflowActionProposal:
     """
 
     transformer: WorkflowExecutableAction
-    capability: WorkflowActionCapability
     explicitly_requested: bool = False
     selection_mode: WorkflowProposalSelectionMode = (
         WorkflowProposalSelectionMode.REQUIRED
@@ -117,13 +113,12 @@ class WorkflowActionProposal:
         )
 
     def target_locality(self) -> WorkflowActionLocality | None:
-        """Project a supported residue-set or whole-structure target locality.
+        """Project the action's concrete scope to a ranking locality.
 
         Returns
         -------
         WorkflowActionLocality or None
-            Concrete target locality, or None for unscoped, unmapped or
-            capability-unsupported targets. This does not describe native motion.
+            Concrete target locality, or None for unscoped or unmapped targets.
         """
 
         if not isinstance(self.transformer, _ScopedWorkflowAction):
@@ -133,11 +128,7 @@ class WorkflowActionProposal:
         if not isinstance(scope, Scope):
             return None
 
-        locality = {
+        return {
             ScopeKind.RESIDUE_SET: WorkflowActionLocality.RESIDUE_SET,
             ScopeKind.WHOLE_STRUCTURE: WorkflowActionLocality.WHOLE_STRUCTURE,
         }.get(scope.kind)
-        if locality is None or not self.capability.supports_locality(locality):
-            return None
-
-        return locality

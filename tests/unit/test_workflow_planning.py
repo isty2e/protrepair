@@ -1,5 +1,6 @@
 """Unit tests for generic workflow planning outcomes."""
 
+from dataclasses import replace
 from functools import lru_cache
 from pathlib import Path
 
@@ -14,6 +15,11 @@ from tests.support.canonical_builders import (
     build_bonded_structure as build_structure,
 )
 from tests.support.correction_state_fixtures import load_refinement_fixture
+from tests.support.parser_observations import (
+    mixed_parser_probe,
+    parser_probe_from_clusters,
+    parser_witness_clusters,
+)
 from tests.support.refinement_benchmarks import (
     load_case_structure,
     resolve_fixture_path,
@@ -25,6 +31,7 @@ from tests.support.refinement_cases import (
 from tests.support.refinement_corpus import ALL_CORPUS_METADATA
 from tests.support.request_builders import (
     c_terminal_oxt_requested_goals,
+    heavy_atom_completion_goals,
     whole_structure_requested_goals,
 )
 from tests.support.retained_non_polymer_components import (
@@ -32,9 +39,7 @@ from tests.support.retained_non_polymer_components import (
 )
 from tests.support.whole_structure_sources import WHOLE_STRUCTURE_CORPUS_SOURCES
 
-import protrepair.workflow.planning.planner as workflow_planning
 from protrepair.chemistry import (
-    ComponentLibrary,
     build_default_component_library,
 )
 from protrepair.diagnostics.parser_readability import RDKitProximityBondCluster
@@ -53,10 +58,8 @@ from protrepair.state import (
     ClashPresenceState,
     HydrogenCoverageState,
     OxtPresenceState,
-    ParserCompatibilityProfile,
     ParserCompatibilityState,
     SidechainHeavyAtomCompletenessState,
-    StructureParserCompatibilityFacts,
     derive_structure_coverage_and_chemistry_readiness_facts,
 )
 from protrepair.structure.aggregate import ProteinStructure
@@ -218,7 +221,7 @@ def test_plan_workflow_actions_emits_hydrogen_after_heavy_adoption() -> None:
     outcome = plan_workflow_actions(
         structure,
         requested_goals=RequestedGoalSet(
-            whole_structure_requested_goals(HydrogenCoverageState.COMPLETE)
+            heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE)
         ),
         transform_requests=WorkflowTransformRequests(),
         planner_memory=WorkflowPlannerMemory(
@@ -274,6 +277,7 @@ def test_plan_workflow_actions_keeps_parser_witness_ahead_of_global_geometry(
     def fake_parser_witness_repair_candidates(
         current_structure: ProteinStructure,
         *,
+        clusters: tuple[RDKitProximityBondCluster, ...],
         component_library,
         budget: ParserWitnessRepairBudget | None = None,
     ) -> tuple[ParserWitnessRepairCandidate, ...]:
@@ -298,8 +302,6 @@ def test_plan_workflow_actions_keeps_parser_witness_ahead_of_global_geometry(
     _patch_parser_compatibility_facts(
         monkeypatch,
         ParserCompatibilityState.INCOMPATIBLE,
-        extra_proximity_bond_count=1,
-        extra_heavy_proximity_bond_count=1,
     )
 
     outcome = plan_workflow_actions(
@@ -337,39 +339,18 @@ def test_plan_workflow_actions_skips_parser_witness_when_parser_compatible(
         protonate_histidines=False,
     ).structure
 
-    def fail_parser_witness_repair_candidates(
-        current_structure: ProteinStructure,
-        *,
-        component_library: ComponentLibrary,
-        budget: ParserWitnessRepairBudget | None = None,
-    ) -> tuple[ParserWitnessRepairCandidate, ...]:
-        del current_structure
-        del component_library
-        del budget
-        raise AssertionError("parser witnesses should require parser burden")
+    _patch_parser_compatibility_facts(monkeypatch, ParserCompatibilityState.COMPATIBLE)
 
-    def fail_parser_failing_residue_ids(
-        current_structure: ProteinStructure,
-        *,
-        component_library: ComponentLibrary,
-    ) -> tuple[ResidueId, ...]:
-        del current_structure
-        del component_library
-        raise AssertionError("parser fallback should require parser burden")
+    def unexpected_repair(*args, **kwargs):
+        pytest.fail("no parser burden warrants witness or geometry repair")
 
-    _patch_parser_compatibility_facts(
-        monkeypatch,
-        ParserCompatibilityState.COMPATIBLE,
-    )
     monkeypatch.setattr(
         workflow_local_refinement_policy,
         "iter_parser_witness_repair_candidates",
-        fail_parser_witness_repair_candidates,
+        unexpected_repair,
     )
     monkeypatch.setattr(
-        workflow_local_refinement_policy,
-        "rdkit_no_conect_parser_failing_residue_ids",
-        fail_parser_failing_residue_ids,
+        workflow_local_refinement_policy, "detect_heavy_geometry", unexpected_repair
     )
 
     outcome = plan_workflow_actions(
@@ -409,7 +390,7 @@ def test_plan_workflow_actions_emits_retained_non_polymer_hydrogen_completion() 
     outcome = plan_workflow_actions(
         structure,
         requested_goals=RequestedGoalSet(
-            whole_structure_requested_goals(HydrogenCoverageState.COMPLETE)
+            heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE)
         ),
         transform_requests=WorkflowTransformRequests(),
         component_library=build_retained_non_polymer_component_library(),
@@ -452,7 +433,7 @@ def test_plan_workflow_actions_emits_glycan_h_for_partial_template_surface() -> 
     outcome = plan_workflow_actions(
         structure,
         requested_goals=RequestedGoalSet(
-            whole_structure_requested_goals(HydrogenCoverageState.COMPLETE)
+            heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE)
         ),
         transform_requests=WorkflowTransformRequests(),
         component_library=component_library,
@@ -574,7 +555,7 @@ def test_plan_workflow_actions_emits_override_retained_non_polymer_h_completion(
     outcome = plan_workflow_actions(
         structure,
         requested_goals=RequestedGoalSet(
-            whole_structure_requested_goals(HydrogenCoverageState.COMPLETE)
+            heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE)
         ),
         transform_requests=WorkflowTransformRequests(),
         component_library=build_retained_non_polymer_component_library(),
@@ -617,7 +598,7 @@ def test_plan_workflow_actions_emits_rdkit_retained_non_polymer_h_completion() -
     outcome = plan_workflow_actions(
         structure,
         requested_goals=RequestedGoalSet(
-            whole_structure_requested_goals(HydrogenCoverageState.COMPLETE)
+            heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE)
         ),
         transform_requests=WorkflowTransformRequests(),
         component_library=build_retained_non_polymer_component_library(),
@@ -1265,7 +1246,7 @@ def test_plan_workflow_actions_prioritizes_chemistry_before_interactions() -> No
     outcome = plan_workflow_actions(
         structure,
         requested_goals=RequestedGoalSet(
-            whole_structure_requested_goals(HydrogenCoverageState.COMPLETE)
+            heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE)
         ),
         transform_requests=WorkflowTransformRequests(
             repair_refinement=RepairRefinementSpec(
@@ -1483,32 +1464,17 @@ def _element_for_atom_name(atom_name: str) -> str:
 def _patch_parser_compatibility_facts(
     monkeypatch: pytest.MonkeyPatch,
     compatibility_state: ParserCompatibilityState,
-    *,
-    extra_proximity_bond_count: int = 0,
-    extra_heavy_proximity_bond_count: int = 0,
 ) -> None:
     """Patch planner-visible parser compatibility facts for toy structures."""
 
-    def fake_parser_compatibility_facts_from_structure(
-        cls: type[StructureParserCompatibilityFacts],
-        current_structure: ProteinStructure,
-        *,
-        component_library: ComponentLibrary | None = None,
-    ) -> StructureParserCompatibilityFacts:
-        del cls
-        del component_library
-        return StructureParserCompatibilityFacts(
-            carrier=current_structure,
-            profile=ParserCompatibilityProfile.RDKIT_NO_CONECT_SANITIZE,
-            compatibility_state=compatibility_state,
-            extra_proximity_bond_count=extra_proximity_bond_count,
-            extra_heavy_proximity_bond_count=extra_heavy_proximity_bond_count,
-        )
-
+    clusters = (
+        parser_witness_clusters(ResidueId("A", 1), 1)
+        if compatibility_state is ParserCompatibilityState.INCOMPATIBLE
+        else ()
+    )
     monkeypatch.setattr(
-        workflow_planning.StructureParserCompatibilityFacts,
-        "from_structure",
-        classmethod(fake_parser_compatibility_facts_from_structure),
+        "protrepair.state.structure_parser.probe_rdkit_no_conect_parser_readability",
+        lambda *args, **kwargs: parser_probe_from_clusters(clusters),
     )
 
 
@@ -1520,7 +1486,7 @@ def test_plan_workflow_actions_auto_emits_joint_refinement(
     monkeypatch.setattr(
         workflow_local_refinement_policy,
         "iter_parser_witness_repair_candidates",
-        lambda structure, *, component_library: (),
+        lambda structure, *, component_library, clusters: (),
     )
 
     outcome = plan_workflow_actions(
@@ -1544,20 +1510,22 @@ def test_plan_workflow_actions_auto_emits_joint_refinement(
     )
 
 
-def test_plan_workflow_actions_does_not_auto_sweep_joint_refinement_without_parser(
+def test_plan_workflow_actions_does_not_sweep_joint_refinement_for_an_h_attachment(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Automatic joint repair should not sweep generic geometry alone."""
+    """An extra H attachment does not identify a residue with a sanitize failure."""
 
+    probe = replace(
+        mixed_parser_probe(), sanitize_readable=True, residue_problem_witnesses=()
+    )
     monkeypatch.setattr(
-        workflow_local_refinement_policy,
-        "iter_parser_witness_repair_candidates",
-        lambda structure, *, component_library: (),
+        "protrepair.state.structure_parser.probe_rdkit_no_conect_parser_readability",
+        lambda *args, **kwargs: probe,
     )
     monkeypatch.setattr(
         workflow_local_refinement_policy,
-        "rdkit_no_conect_parser_failing_residue_ids",
-        lambda structure, *, component_library: (),
+        "iter_parser_witness_repair_candidates",
+        lambda structure, *, component_library, clusters: (),
     )
 
     def fail_joint_scope_proposals(*args, **kwargs):
@@ -1575,6 +1543,8 @@ def test_plan_workflow_actions_does_not_auto_sweep_joint_refinement_without_pars
         transform_requests=WorkflowTransformRequests(),
     )
 
+    assert outcome.state_deficit is not None
+    assert outcome.state_deficit.parser_compatibility is not None
     assert not any(
         isinstance(transformer, LocalRefinementTransformer)
         for transformer in outcome.transformers

@@ -1,10 +1,12 @@
 """Opt-in parser-witness repair performance probes for whole-structure cases."""
 
 from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from enum import Enum
 from time import perf_counter
 from typing import ParamSpec, TypeVar
+from unittest.mock import patch
 
 from protrepair.chemistry import (
     ComponentLibrary,
@@ -35,6 +37,9 @@ from protrepair.transformer.continuous.settings import (
 )
 from protrepair.transformer.discrete import (
     parser_witness_pre_untangle as parser_pre_untangle,
+)
+from protrepair.transformer.discrete import (
+    parser_witness_pre_untangle_materialization as materialization,
 )
 from protrepair.transformer.local import (
     LocalScopeSpec,
@@ -510,85 +515,38 @@ def build_refinement_execution_batch_profiled(
 ) -> RefinementExecutionBatch:
     """Build candidates while exposing parser pre-untangle substage timings."""
 
-    original_cluster_probe = (
-        parser_pre_untangle.rdkit_no_conect_extra_proximity_bond_clusters
+    search = parser_pre_untangle._ParserWitnessPreUntangleSearchSession
+    stages = (
+        (
+            "cluster_probe",
+            parser_pre_untangle,
+            "rdkit_no_conect_extra_proximity_bond_clusters",
+        ),
+        ("build_candidate", search, "build_ranked_candidate"),
+        ("rank_candidates", search, "ranked_candidates_for_angle_group"),
+        ("payload", materialization, "build_rotated_sidechain_payload"),
+        ("materialize", materialization, "materialize_rotated_sidechain_candidate"),
+        (
+            "parser_count",
+            parser_pre_untangle,
+            "parser_extra_heavy_proximity_bond_count_for_structure",
+        ),
+        (
+            "full_rank",
+            parser_pre_untangle,
+            "parser_witness_pre_untangle_candidate_rank",
+        ),
     )
-    original_build_candidate = (
-        parser_pre_untangle._build_ranked_parser_witness_pre_untangle_candidate
-    )
-    original_rank_candidates = (
-        parser_pre_untangle._ranked_parser_witness_pre_untangle_candidates
-    )
-    original_payload_builder = parser_pre_untangle._build_rotated_sidechain_payload
-    original_materializer = parser_pre_untangle._materialize_rotated_sidechain_candidate
-    original_parser_count = parser_pre_untangle._parser_extra_heavy_proximity_bond_count
-    original_full_rank = parser_pre_untangle._parser_witness_pre_untangle_candidate_rank
+    with ExitStack() as probes:
+        for stage, owner, name in stages:
+            timed = _profiled_callable(
+                f"candidate_construction.parser_pre_untangle.{stage}",
+                getattr(owner, name),
+                timings,
+            )
+            probes.enter_context(patch.object(owner, name, timed))
 
-    parser_pre_untangle.rdkit_no_conect_extra_proximity_bond_clusters = (
-        _profiled_callable(
-            "candidate_construction.parser_pre_untangle.cluster_probe",
-            original_cluster_probe,
-            timings,
-        )
-    )
-    parser_pre_untangle._build_ranked_parser_witness_pre_untangle_candidate = (
-        _profiled_callable(
-            "candidate_construction.parser_pre_untangle.build_candidate",
-            original_build_candidate,
-            timings,
-        )
-    )
-    parser_pre_untangle._ranked_parser_witness_pre_untangle_candidates = (
-        _profiled_callable(
-            "candidate_construction.parser_pre_untangle.rank_candidates",
-            original_rank_candidates,
-            timings,
-        )
-    )
-    parser_pre_untangle._build_rotated_sidechain_payload = _profiled_callable(
-        "candidate_construction.parser_pre_untangle.payload",
-        original_payload_builder,
-        timings,
-    )
-    parser_pre_untangle._materialize_rotated_sidechain_candidate = _profiled_callable(
-        "candidate_construction.parser_pre_untangle.materialize",
-        original_materializer,
-        timings,
-    )
-    parser_pre_untangle._parser_extra_heavy_proximity_bond_count = _profiled_callable(
-        "candidate_construction.parser_pre_untangle.parser_count",
-        original_parser_count,
-        timings,
-    )
-    parser_pre_untangle._parser_witness_pre_untangle_candidate_rank = (
-        _profiled_callable(
-            "candidate_construction.parser_pre_untangle.full_rank",
-            original_full_rank,
-            timings,
-        )
-    )
-    try:
         return build_refinement_execution_batch(request)
-    finally:
-        parser_pre_untangle.rdkit_no_conect_extra_proximity_bond_clusters = (
-            original_cluster_probe
-        )
-        parser_pre_untangle._build_ranked_parser_witness_pre_untangle_candidate = (
-            original_build_candidate
-        )
-        parser_pre_untangle._ranked_parser_witness_pre_untangle_candidates = (
-            original_rank_candidates
-        )
-        parser_pre_untangle._build_rotated_sidechain_payload = original_payload_builder
-        parser_pre_untangle._materialize_rotated_sidechain_candidate = (
-            original_materializer
-        )
-        parser_pre_untangle._parser_extra_heavy_proximity_bond_count = (
-            original_parser_count
-        )
-        parser_pre_untangle._parser_witness_pre_untangle_candidate_rank = (
-            original_full_rank
-        )
 
 
 def _execute_and_assess_all_candidates(

@@ -21,9 +21,7 @@ from tests.support.request_builders import whole_structure_requested_goals
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures"
 DEPOSIT_2Z62 = FIXTURES / "corpus/pdb2z62.ent"
-COMPLETE_HYDROGENS = whole_structure_requested_goals(
-    HydrogenCoverageState.COMPLETE, include_default_heavy_completion=False
-)
+COMPLETE_HYDROGENS = whole_structure_requested_goals(HydrogenCoverageState.COMPLETE)
 UNRESOLVED_HYDROGEN = frozenset(
     (
         ValidationIssueKind.UNRESOLVED_POLYMER_HYDROGEN,

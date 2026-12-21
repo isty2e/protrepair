@@ -2,20 +2,28 @@
 
 from pathlib import Path
 
+import gemmi
 import pytest
+from tests.support.parser_observations import parser_probe_from_clusters
 
 from protrepair.chemistry import build_default_component_library
 from protrepair.diagnostics.parser_readability import (
+    RDKitNoConectParserReadabilityProbe,
     RDKitProximityBondCluster,
     RDKitProximityBondWitness,
 )
-from protrepair.io import read_structure
+from protrepair.geometry import Vec3
+from protrepair.io import (
+    FileFormat,
+    NonPolymerRetentionPolicy,
+    RetentionAction,
+    read_structure,
+    read_structure_string,
+)
+from protrepair.io.ingress_policy import StructureNormalizationPolicy
 from protrepair.scope import AtomSetScope
 from protrepair.state import (
     HydrogenCoverageState,
-    ParserCompatibilityProfile,
-    ParserCompatibilityState,
-    StructureParserCompatibilityFacts,
     derive_structure_coverage_and_chemistry_readiness_facts,
 )
 from protrepair.structure.aggregate import ProteinStructure
@@ -98,22 +106,8 @@ def prepared_structure():
 def clusters(monkeypatch):
     clusters = (_cluster(10, 11), _cluster(20, 21))
     monkeypatch.setattr(
-        packing_proposals,
-        "rdkit_no_conect_extra_proximity_bond_clusters",
-        lambda *args, **kwargs: clusters,
-    )
-
-    def facts(cls, structure, **kwargs):
-        return StructureParserCompatibilityFacts(
-            structure,
-            ParserCompatibilityProfile.RDKIT_NO_CONECT_SANITIZE,
-            ParserCompatibilityState.INCOMPATIBLE,
-            2,
-            2,
-        )
-
-    monkeypatch.setattr(
-        StructureParserCompatibilityFacts, "from_structure", classmethod(facts)
+        "protrepair.state.structure_parser.probe_rdkit_no_conect_parser_readability",
+        lambda *args, **kwargs: parser_probe_from_clusters(clusters),
     )
     return clusters
 
@@ -132,6 +126,46 @@ def _plan(structure, memory, *, requests=None):
         planner_memory=memory,
         action_registry=registry,
     ).transformers
+
+
+def test_retained_water_outside_pdb_limits_does_not_hide_a_packing_target():
+    fragment = (
+        line
+        for line in Path("tests/fixtures/pdb/span-reconstruction/1ubq.pdb")
+        .read_text()
+        .splitlines()
+        if line.startswith("ATOM  ") and 3 <= int(line[22:26]) <= 13
+    )
+    water = (
+        "HETATM  999  O   HOH W   1      90.000  90.000  90.000  1.00 11.00           O"
+    )
+    draft = gemmi.read_pdb_string("\n".join((*fragment, "TER", water, "END", "")))
+    draft[0]["W"].name = "WAT"
+    policy = StructureNormalizationPolicy(
+        non_polymer_retention=NonPolymerRetentionPolicy(
+            RetentionAction.KEEP, RetentionAction.DROP
+        )
+    )
+    source = read_structure_string(
+        draft.make_mmcif_document().as_string(), FileFormat.MMCIF, policy=policy
+    )
+    prepared = add_hydrogens(source).structure
+    assert prepared.constitution.waters[0].residue_id == ResidueId("WAT", 1)
+
+    # Put CD1 within proximity-bond range of the other side chain.
+    left, right = ResidueId("A", 3), ResidueId("A", 8)
+    geometry = prepared.residue_geometry(prepared.constitution.residue_index(right))
+    moved = geometry.atom_geometry("CD1").with_position(Vec3(24.844, 29.05, 8.645))
+    wet = prepared.with_updated_residue_geometries(
+        ((right, geometry.with_atom_geometry("CD1", moved)),)
+    )
+    memory = WorkflowPlannerMemory(
+        relaxation_executions=(_native_return(AtomRef(left, "CB")),)
+    )
+    (packing,) = _plan(wet.without_waters(), memory)
+    assert isinstance(packing, CommittedPackingTransformer)
+    assert packing.packing_spec.mutable_residue_ids == (left, right)
+    assert _plan(wet, memory) == (packing,)
 
 
 def test_rejected_native_return_unlocks_matching_cluster_without_adoption(
@@ -359,8 +393,8 @@ def test_unsupported_polymer_anywhere_blocks_automatic_faspr(
         raise AssertionError("unsupported FASPR input must be excluded before probing")
 
     monkeypatch.setattr(
-        packing_proposals,
-        "rdkit_no_conect_extra_proximity_bond_clusters",
+        RDKitNoConectParserReadabilityProbe,
+        "extra_proximity_bond_clusters",
         forbidden_probe,
     )
     memory = WorkflowPlannerMemory(
@@ -374,8 +408,8 @@ def test_duplicate_clusters_do_not_duplicate_packing_candidates(
     prepared_structure, clusters, monkeypatch
 ):
     monkeypatch.setattr(
-        packing_proposals,
-        "rdkit_no_conect_extra_proximity_bond_clusters",
+        RDKitNoConectParserReadabilityProbe,
+        "extra_proximity_bond_clusters",
         lambda *args, **kwargs: (clusters[0], clusters[0]),
     )
     memory = WorkflowPlannerMemory(
@@ -392,8 +426,8 @@ def test_no_native_returns_skip_expensive_cluster_resolution(
         raise AssertionError("no native return can qualify a packing fallback")
 
     monkeypatch.setattr(
-        packing_proposals,
-        "rdkit_no_conect_extra_proximity_bond_clusters",
+        RDKitNoConectParserReadabilityProbe,
+        "extra_proximity_bond_clusters",
         forbidden_probe,
     )
 
@@ -404,8 +438,8 @@ def test_empty_cluster_does_not_invent_native_coverage(
     prepared_structure, clusters, monkeypatch
 ):
     monkeypatch.setattr(
-        packing_proposals,
-        "rdkit_no_conect_extra_proximity_bond_clusters",
+        RDKitNoConectParserReadabilityProbe,
+        "extra_proximity_bond_clusters",
         lambda *args, **kwargs: (
             RDKitProximityBondCluster(clusters[0].residue_ids, ()),
         ),
@@ -463,8 +497,8 @@ def test_overlapping_disulfide_expansions_are_one_attemptable_packing_scope(
     )
     cysteines = frozenset(ResidueId("A", n) for n in (16, 22, 26))
     monkeypatch.setattr(
-        packing_proposals,
-        "rdkit_no_conect_extra_proximity_bond_clusters",
+        RDKitNoConectParserReadabilityProbe,
+        "extra_proximity_bond_clusters",
         lambda *args, **kwargs: overlapping,
     )
     monkeypatch.setattr(
@@ -499,8 +533,8 @@ def test_all_protected_automatic_clusters_are_not_proposed(
 ):
     protected = (_cluster(26, 48),)
     monkeypatch.setattr(
-        packing_proposals,
-        "rdkit_no_conect_extra_proximity_bond_clusters",
+        RDKitNoConectParserReadabilityProbe,
+        "extra_proximity_bond_clusters",
         lambda *args, **kwargs: protected,
     )
     memory = WorkflowPlannerMemory(
@@ -515,8 +549,8 @@ def test_mixed_automatic_scope_retains_protected_partners_and_suppresses_repetit
 ):
     mixed = (_cluster(2, 26),)
     monkeypatch.setattr(
-        packing_proposals,
-        "rdkit_no_conect_extra_proximity_bond_clusters",
+        RDKitNoConectParserReadabilityProbe,
+        "extra_proximity_bond_clusters",
         lambda *args, **kwargs: mixed,
     )
     monkeypatch.setattr(

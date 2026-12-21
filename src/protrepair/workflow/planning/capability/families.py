@@ -17,27 +17,6 @@ class WorkflowCapabilityDeficitFamily(str, Enum):
     INTERACTION = "interaction"
 
 
-class WorkflowCapabilityFactFamily(str, Enum):
-    """One canonical fact family read by a workflow action."""
-
-    COVERAGE = "coverage"
-    TOPOLOGY_EVIDENCE = "topology_evidence"
-    CHEMISTRY_CONTRADICTION = "chemistry_contradiction"
-    CHEMISTRY_READINESS = "chemistry_readiness"
-    BOUNDARY = "boundary"
-    INTRINSIC_GEOMETRY = "intrinsic_geometry"
-    PARSER_COMPATIBILITY = "parser_compatibility"
-    INTERACTION = "interaction"
-
-
-class WorkflowActionActivationMode(str, Enum):
-    """How one workflow action family may be activated by the planner."""
-
-    AUTOMATIC_OR_GOAL_DRIVEN = "automatic_or_goal_driven"
-    GOAL_DRIVEN = "goal_driven"
-    EXPLICIT_ONLY = "explicit_only"
-
-
 class WorkflowActionEffectClass(str, Enum):
     """What kind of structural effect one action family applies."""
 

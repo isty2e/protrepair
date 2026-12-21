@@ -7,7 +7,7 @@ from unittest.mock import Mock
 import pytest
 from tests.support.refinement_benchmarks import load_case_structure
 from tests.support.refinement_cases import REFINEMENT_BENCHMARK_CASES
-from tests.support.request_builders import whole_structure_requested_goals
+from tests.support.request_builders import heavy_atom_completion_goals
 from tests.support.workflow_proposals import workflow_proposals
 
 from protrepair.api import process_structure
@@ -23,7 +23,6 @@ from protrepair.io import read_structure_string, write_structure_string
 from protrepair.scope import AtomSetScope, ResidueSetScope
 from protrepair.state import (
     HydrogenCoverageState,
-    StructureProjectionStateFacts,
 )
 from protrepair.structure import ProteinStructure
 from protrepair.structure.provenance import FileFormat
@@ -82,9 +81,6 @@ from protrepair.workflow.planning.planner import (
     WorkflowPlannerMemory,
     WorkflowPlanningOutcome,
 )
-from protrepair.workflow.planning.transformation.runtime import (
-    StructurePlanningSignature,
-)
 
 
 def test_zero_action_exhaustion_returns_unmodified_incomplete_structure(
@@ -97,7 +93,7 @@ def test_zero_action_exhaustion_returns_unmodified_incomplete_structure(
     )
     result = process_structure(
         source,
-        requested_goals=whole_structure_requested_goals(HydrogenCoverageState.COMPLETE),
+        requested_goals=heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE),
         planning_context=WorkflowPlanningContext(max_speculative_nodes=1),
     )
 
@@ -169,9 +165,6 @@ def test_exhaustion_selects_retained_branch_not_last_action_output(
         planned_labels.append(label)
         terminal = label in terminal_labels
         return WorkflowPlanningOutcome(
-            structure_planning_signature=StructurePlanningSignature.from_facts(
-                StructureProjectionStateFacts.from_structure(current_structure)
-            ),
             proposals=workflow_proposals(() if terminal else (first, second)),
         )
 
@@ -332,9 +325,6 @@ def test_exhaustion_preserves_final_parser_diagnostics(
     def plan(current_structure: ProteinStructure, **kwargs) -> WorkflowPlanningOutcome:
         del kwargs
         return WorkflowPlanningOutcome(
-            structure_planning_signature=StructurePlanningSignature.from_facts(
-                StructureProjectionStateFacts.from_structure(current_structure)
-            ),
             proposals=workflow_proposals((action,)),
         )
 
@@ -343,7 +333,7 @@ def test_exhaustion_preserves_final_parser_diagnostics(
     )
     result = process_structure(
         source,
-        requested_goals=whole_structure_requested_goals(HydrogenCoverageState.COMPLETE),
+        requested_goals=heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE),
         planning_context=WorkflowPlanningContext(max_speculative_nodes=1),
     )
     assert result.branch_report is not None and result.branch_report.search_exhausted()
@@ -411,7 +401,7 @@ def test_incomplete_frontier_can_beat_hydrogenated_terminal_with_more_clashes(re
     context = WorkflowPlanningContext()
     evaluator = WorkflowBranchEvaluator(
         requested_goals=RequestedGoalSet(
-            whole_structure_requested_goals(HydrogenCoverageState.COMPLETE)
+            heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE)
         ),
         component_library=library,
         planning_context=context,
@@ -487,9 +477,7 @@ def test_backend_failure_is_not_reclassified_as_search_exhaustion(
     with pytest.raises(RuntimeError, match="native backend failed"):
         process_structure(
             source,
-            requested_goals=whole_structure_requested_goals(
-                HydrogenCoverageState.COMPLETE
-            ),
+            requested_goals=heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE),
             planning_context=WorkflowPlanningContext(max_speculative_nodes=2),
         )
     execute.assert_called_once()
@@ -526,9 +514,6 @@ def test_exhaustion_keeps_regression_retained_parent_and_native_receipt(
         del kwargs
         memories.append(planner_memory)
         return WorkflowPlanningOutcome(
-            structure_planning_signature=StructurePlanningSignature.from_facts(
-                StructureProjectionStateFacts.from_structure(current_structure)
-            ),
             proposals=workflow_proposals(
                 (transformer,),
                 selection_mode=WorkflowProposalSelectionMode.QUALITY_ALTERNATIVE,

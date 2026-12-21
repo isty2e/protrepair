@@ -5,17 +5,6 @@ from protrepair.workflow.actions.external_span_reconstruction import (
 )
 from protrepair.workflow.planning.action.domain import WorkflowActionDomain
 from protrepair.workflow.planning.action.proposals import WorkflowActionProposal
-from protrepair.workflow.planning.default_action_registry.capabilities import (
-    EXTERNAL_SPAN_RECONSTRUCTION_CAPABILITY,
-)
-
-
-def external_span_reconstruction_is_admissible(
-    domain: WorkflowActionDomain,
-) -> bool:
-    """Return whether donor span reconstruction is admissible."""
-
-    return domain.span_reconstruction.allows_reconstruction()
 
 
 def external_span_reconstruction_proposals(
@@ -23,19 +12,24 @@ def external_span_reconstruction_proposals(
 ) -> tuple[WorkflowActionProposal, ...]:
     """Return explicit donor-span proposals for the active domain."""
 
+    if not domain.planning_context.allows_span_reconstruction():
+        return ()
+
     return tuple(
         WorkflowActionProposal(
             transformer=ExternalSpanReconstructionTransformer(
                 reconstruction=reconstruction
             ),
-            capability=EXTERNAL_SPAN_RECONSTRUCTION_CAPABILITY,
             explicitly_requested=True,
         )
-        for reconstruction in domain.span_reconstruction.pending_reconstructions()
+        for reconstruction in domain.transform_requests.external_span_reconstructions
+        if any(
+            domain.structure.constitution.residue_or_ligand(residue_id) is None
+            for residue_id in reconstruction.scope.absent_residue_ids
+        )
     )
 
 
 __all__ = [
-    "external_span_reconstruction_is_admissible",
     "external_span_reconstruction_proposals",
 ]

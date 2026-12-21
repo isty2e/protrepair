@@ -9,8 +9,8 @@ from tests.support.canonical_builders import (
     residue_payload,
 )
 from tests.support.request_builders import (
+    heavy_atom_completion_goals,
     ingress_options,
-    whole_structure_requested_goals,
 )
 
 from protrepair.api import process_structure
@@ -171,7 +171,7 @@ def test_public_complete_h_goal_does_not_create_atomic_hydrides(element):
     result = process_structure(
         source,
         ingress=ingress_options(ligand_policy=LigandPolicy.KEEP),
-        requested_goals=whole_structure_requested_goals(HydrogenCoverageState.COMPLETE),
+        requested_goals=heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE),
     )
     assert not result.has_errors()
     assert result.structure.constitution == source.constitution
@@ -405,7 +405,7 @@ def test_atomic_source_public_roundtrip_keeps_charge_scalars_and_inventory(
     result = process_structure(
         ingested,
         ingress=ingress_options(ligand_policy=LigandPolicy.KEEP),
-        requested_goals=whole_structure_requested_goals(HydrogenCoverageState.COMPLETE),
+        requested_goals=heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE),
     )
     reread = read_structure_string(
         write_structure_string(result.structure, file_format=file_format),
@@ -435,9 +435,7 @@ def test_unknown_element_public_workflow_keeps_owned_radius_refusal():
         process_structure(
             source,
             ingress=ingress_options(ligand_policy=LigandPolicy.KEEP),
-            requested_goals=whole_structure_requested_goals(
-                HydrogenCoverageState.COMPLETE
-            ),
+            requested_goals=heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE),
         )
 
 

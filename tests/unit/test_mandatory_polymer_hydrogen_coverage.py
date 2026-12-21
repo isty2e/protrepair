@@ -11,10 +11,9 @@ from tests.support.canonical_builders import (
     chain_payload,
     residue_payload,
 )
-from tests.support.request_builders import whole_structure_requested_goals
+from tests.support.request_builders import heavy_atom_completion_goals
 
 from protrepair.api import process_structure
-from protrepair.chemistry import build_default_component_library
 from protrepair.geometry import Vec3
 from protrepair.scope import AtomSetScope, ResidueSetScope, WholeStructureScope
 from protrepair.state import (
@@ -39,14 +38,13 @@ from protrepair.structure.topology import (
 )
 from protrepair.workflow.contracts import LigandPolicy, StructureIngressOptions
 from protrepair.workflow.contracts.request import (
-    RequestedGoalSet,
     requested_process_goal,
 )
 from protrepair.workflow.planning.assessment.goal_support import (
     observed_requested_goal_value,
 )
 from protrepair.workflow.planning.completion.transformer_candidates import (
-    plan_hydrogen_completion_transformers,
+    hydrogen_completion_targets,
 )
 
 RES1 = ResidueId("A", 1)
@@ -608,7 +606,7 @@ def test_mixed_workflow_permits_independent_h_without_futile_repeat() -> None:
         source_atoms=(*RES2_BACKBONE, dx),
         include_neighbor_h=False,
     )
-    goals = whole_structure_requested_goals(HydrogenCoverageState.COMPLETE)
+    goals = heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE)
 
     run1 = process_structure(
         mixed,
@@ -634,12 +632,13 @@ def test_mixed_workflow_permits_independent_h_without_futile_repeat() -> None:
         ala3.atom_site_names()
     )
 
-    planned = plan_hydrogen_completion_transformers(
-        run1.structure,
-        requested_goals=RequestedGoalSet(goals),
-        component_library=build_default_component_library(),
+    obs = StructureChemistryObservation(run1.structure)
+    targets = hydrogen_completion_targets(
+        obs.whole_structure_facts()[1],
+        preparation=obs.hydrogen_expectation_model.polymer_preparation,
+        whole_structure=True,
     )
-    assert not planned.transformers
+    assert not targets
 
     run2 = process_structure(
         run1.structure,
@@ -688,7 +687,7 @@ def test_linked_lys_shared_unmapped_pool_across_disjoint_sites() -> None:
         is HydrogenCoverageState.PARTIAL
     )
 
-    goals = whole_structure_requested_goals(HydrogenCoverageState.COMPLETE)
+    goals = heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE)
     run_two = process_structure(
         two_dx,
         ingress=StructureIngressOptions(ligand_policy=LigandPolicy.DROP),
@@ -702,12 +701,13 @@ def test_linked_lys_shared_unmapped_pool_across_disjoint_sites() -> None:
         if outcome.requested_goal.value is HydrogenCoverageState.COMPLETE
     )
     assert h_outcome.observed_state is HydrogenCoverageState.PARTIAL
-    planned = plan_hydrogen_completion_transformers(
-        run_two.structure,
-        requested_goals=RequestedGoalSet(goals),
-        component_library=build_default_component_library(),
+    obs = StructureChemistryObservation(run_two.structure)
+    targets = hydrogen_completion_targets(
+        obs.whole_structure_facts()[1],
+        preparation=obs.hydrogen_expectation_model.polymer_preparation,
+        whole_structure=True,
     )
-    assert not planned.transformers
+    assert not targets
 
     three_dx = _build_tripeptide("LYS", (*LYS2_HEAVY, *LYS2_FIXED_H, dx1, dx2, dx3))
     assert (

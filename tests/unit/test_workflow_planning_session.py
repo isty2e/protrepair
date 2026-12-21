@@ -12,7 +12,6 @@ from protrepair.chemistry.retained_non_polymer.evidence import (
 )
 from protrepair.io import read_structure
 from protrepair.scope import AtomSetScope, ResidueSetScope
-from protrepair.state import StructureProjectionStateFacts
 from protrepair.state.chemistry_observation import StructureChemistryObservation
 from protrepair.structure.labels import ResidueId
 from protrepair.transformer.continuous.execution import ContinuousRelaxationExecution
@@ -35,9 +34,6 @@ from protrepair.workflow.planning.planner import (
     WorkflowPlanningOutcome,
     plan_workflow_actions,
 )
-from protrepair.workflow.planning.transformation.runtime import (
-    StructurePlanningSignature,
-)
 
 
 @pytest.fixture
@@ -48,9 +44,6 @@ def planning_case(monkeypatch):
         planner_memory=WorkflowPlannerMemory(),
     )
     outcome = WorkflowPlanningOutcome(
-        structure_planning_signature=StructurePlanningSignature.from_facts(
-            StructureProjectionStateFacts.from_structure(structure)
-        ),
         proposals=(),
     )
     plan = Mock(return_value=outcome)

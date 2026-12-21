@@ -11,30 +11,6 @@ from protrepair.workflow.planning.action.proposals import (
     WorkflowActionProposal,
     WorkflowProposalSelectionMode,
 )
-from protrepair.workflow.planning.default_action_registry.capabilities import (
-    PEPTIDE_CAPPING_CAPABILITY,
-    TERMINAL_AUGMENTATION_CAPABILITY,
-)
-
-
-def terminal_augmentation_is_admissible(domain: WorkflowActionDomain) -> bool:
-    """Return whether terminal augmentation is admissible in the active domain."""
-
-    return (
-        TerminalAugmentationTransformer.planned_candidate(
-            domain.structure,
-            boundary_facts=domain.boundary_facts,
-            requested_goals=domain.requested_goals,
-            component_library=domain.component_library,
-            required_residue_ids=domain.explicit_repair.prerequisite_residue_ids(),
-            observed_preparation=(
-                domain.observed_preparation
-                if domain.hydrogen_preparation_is_requested()
-                else None
-            ),
-        )
-        is not None
-    )
 
 
 def terminal_augmentation_proposals(
@@ -60,7 +36,6 @@ def terminal_augmentation_proposals(
     return (
         WorkflowActionProposal(
             transformer=terminal_transformer,
-            capability=TERMINAL_AUGMENTATION_CAPABILITY,
         ),
     )
 
@@ -83,7 +58,6 @@ def peptide_cap_proposals(
                     transformer=PeptideCappingTransformer(
                         port, address, parent, binding
                     ),
-                    capability=PEPTIDE_CAPPING_CAPABILITY,
                     selection_mode=WorkflowProposalSelectionMode.QUALITY_ALTERNATIVE,
                 )
             )
@@ -92,6 +66,5 @@ def peptide_cap_proposals(
 
 __all__ = [
     "peptide_cap_proposals",
-    "terminal_augmentation_is_admissible",
     "terminal_augmentation_proposals",
 ]
