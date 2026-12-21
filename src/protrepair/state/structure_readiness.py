@@ -258,6 +258,7 @@ def aggregate_topology_availability_state(
 __all__ = [
     "StructureChemistryReadinessFacts",
     "StructureCoverageFacts",
+    "aggregate_topology_availability_state",
     "derive_projection_coverage_and_chemistry_readiness_facts",
     "derive_structure_coverage_and_chemistry_readiness_facts",
 ]

@@ -30,20 +30,16 @@ from protrepair.scope import (
     ResidueBoundaryScope,
     ResidueBoundarySide,
     ResidueSetScope,
-    WholeStructureScope,
 )
 from protrepair.scope.observed_atom_scope_lowering import OBSERVED_ATOM_SCOPE_LOWERING
 from protrepair.sources.chemistry import RetainedNonPolymerChemistryOverride
 from protrepair.state import (
     AtomScopeObservation,
-    AtomScopeStateFacts,
     BackboneHeavyAtomCompletenessState,
     BoundaryAuthenticityState,
     CarrierScopedState,
     ComponentSupportState,
-    ContinuousBondRealizabilityFacts,
     ContinuousBondRealizabilityState,
-    ContinuousRegionReadinessFacts,
     HydrogenApplicabilityState,
     HydrogenCoverageState,
     OxtPresenceState,
@@ -54,13 +50,11 @@ from protrepair.state import (
     ResidueTopologyAvailabilityFact,
     RetainedNonPolymerChemistryEvidenceSource,
     RetainedNonPolymerChemistryReadinessFact,
-    SelectedAtomScopeFacts,
     SidechainHeavyAtomCompletenessState,
     StereochemistryState,
     StructureChemistryReadinessFacts,
     StructureCoverageFacts,
     StructureProjectionStateFacts,
-    TerminalBoundaryObservation,
     TopologyAvailabilityAspect,
     TopologyAvailabilityFacts,
     TopologyAvailabilityObservation,
@@ -71,8 +65,6 @@ from protrepair.state import (
 )
 from protrepair.state.domain import (
     ClashState,
-    HydrogenAttachmentResolutionFacts,
-    HydrogenAttachmentResolutionObservation,
     HydrogenAttachmentResolutionState,
 )
 from protrepair.state.structure_readiness import aggregate_topology_availability_state
@@ -83,7 +75,6 @@ from protrepair.structure.polymer_blueprint import (
     PolymerChainBlueprint,
     PolymerResidueSlot,
 )
-from protrepair.structure.slots import AtomIndex
 from protrepair.structure.snapshot import (
     ProteinStructureSnapshot,
 )
@@ -96,31 +87,15 @@ from protrepair.structure.topology import (
 from protrepair.transformer.atom_input import AtomInput, AtomInputBasis
 from protrepair.transformer.completion.hydrogen.core import materialize_hydrogens_core
 from protrepair.transformer.continuous.readiness import (
+    DEFAULT_CONTINUOUS_RELAXATION_READINESS_POLICY as READINESS,
+)
+from protrepair.transformer.continuous.readiness import (
     atom_scope_facts_continuous_relaxation_error,
-    atom_scope_facts_supports_continuous_relaxation,
     derive_atom_scope_continuous_relaxation_facts,
     derive_atom_scope_continuous_relaxation_observation,
     require_atom_scope_continuous_relaxation_execution,
-    structure_facts_continuous_relaxation_error,
-    structure_facts_supports_continuous_relaxation,
-    topology_availability_facts_supports_continuous_relaxation,
 )
 from protrepair.workflow.contracts import StructureIngressOptions
-from protrepair.workflow.planning.transformation.runtime import (
-    LocalTransformationFamily,
-    SelectedScopePlanningSignature,
-    SelectedScopeSignature,
-    StructurePlanningSignature,
-    TransformationFamilyAttemptSignature,
-    TransformationHistory,
-    TransformationPlanningMemory,
-    TransformationPlanningSignature,
-    TransformationProgressKind,
-    TransformationProgressMemory,
-    TransformationStepBudget,
-    TransformationTerminationMemory,
-    TransformationTerminationReason,
-)
 
 try:
     from rdkit import Chem
@@ -135,7 +110,7 @@ def test_protein_structure_state_marks_unsupported_components_indeterminate() ->
 
     structure = build_structure(
         chains=(
-            build_chain(
+            chain_payload(
                 "A",
                 (build_residue("UNK", "A", 1, ("N", "CA", "C", "O")),),
             ),
@@ -161,8 +136,7 @@ def test_protein_structure_state_marks_unsupported_components_indeterminate() ->
     )
     facts = StructureProjectionStateFacts.from_structure(structure)
 
-    assert not structure_facts_supports_continuous_relaxation(facts)
-    assert structure_facts_continuous_relaxation_error(facts) is not None
+    assert READINESS.assess_structure_facts(facts).blocker_message is not None
 
 
 def test_structure_observation_rebuilds_from_projection_state_facts() -> None:
@@ -170,7 +144,7 @@ def test_structure_observation_rebuilds_from_projection_state_facts() -> None:
 
     structure = build_structure(
         chains=(
-            build_chain(
+            chain_payload(
                 "A",
                 (build_residue("ALA", "A", 1, ("N", "CA", "C", "O", "CB")),),
             ),
@@ -192,7 +166,7 @@ def test_atom_scope_observation_rebuilds_from_explicit_state_facts() -> None:
 
     structure = build_structure(
         chains=(
-            build_chain(
+            chain_payload(
                 "A",
                 (build_residue("ALA", "A", 1, ("N", "CA", "C", "O", "CB")),),
             ),
@@ -221,7 +195,7 @@ def test_coarse_hydrogen_coverage_derives_from_singleton_residue_facts() -> None
 
     structure = build_structure(
         chains=(
-            build_chain(
+            chain_payload(
                 "A",
                 (
                     build_residue(
@@ -380,7 +354,6 @@ def test_template_less_polymer_topology_is_unsupported_not_absent() -> None:
         )
         is TopologyAvailabilityState.UNSUPPORTED
     )
-    assert not topology_availability_facts_supports_continuous_relaxation(facts)
 
 
 def test_template_backed_missing_atoms_keep_topology_absent() -> None:
@@ -567,7 +540,7 @@ def test_structure_chemistry_readiness_requires_polymer_context_hydrogen_bonds(
     residue_id = ResidueId("A", 1)
     structure = build_structure(
         chains=(
-            build_chain(
+            chain_payload(
                 "A",
                 (
                     build_residue(
@@ -649,11 +622,15 @@ def test_split_structure_fact_derivation_reuses_orthogonal_fact_owners() -> None
         chemistry_readiness_facts.residue_facts[0],
         ResidueChemistryReadinessFacts,
     )
+    facts = StructureProjectionStateFacts.from_structure(structure)
     assert (
-        StructureProjectionStateFacts.from_structure(
-            structure
-        ).hydrogen_coverage_fact.value
+        facts.hydrogen_coverage_fact.value
         is chemistry_readiness_facts.hydrogen_coverage_state
+    )
+    assert facts.hydrogen_coverage_fact.value is HydrogenCoverageState.NONE
+    assert (
+        facts.sidechain_heavy_atom_completeness_fact.value
+        is SidechainHeavyAtomCompletenessState.COMPLETE
     )
 
 
@@ -1092,7 +1069,7 @@ def test_coarse_stereochemistry_derives_from_singleton_residue_facts() -> None:
 
     structure = build_structure(
         chains=(
-            build_chain(
+            chain_payload(
                 "A",
                 (
                     build_residue(
@@ -1125,7 +1102,7 @@ def test_protein_structure_state_marks_backbone_incompleteness() -> None:
 
     structure = build_structure(
         chains=(
-            build_chain(
+            chain_payload(
                 "A",
                 (build_residue("ALA", "A", 1, ("N", "CA")),),
             ),
@@ -1148,8 +1125,7 @@ def test_protein_structure_state_marks_backbone_incompleteness() -> None:
     )
     facts = StructureProjectionStateFacts.from_structure(structure)
 
-    assert not structure_facts_supports_continuous_relaxation(facts)
-    assert structure_facts_continuous_relaxation_error(facts) is not None
+    assert READINESS.assess_structure_facts(facts).blocker_message is not None
 
 
 def test_protein_structure_state_tracks_residue_level_hydrogen_realization() -> None:
@@ -1157,7 +1133,7 @@ def test_protein_structure_state_tracks_residue_level_hydrogen_realization() -> 
 
     no_hydrogen_structure = build_structure(
         chains=(
-            build_chain(
+            chain_payload(
                 "A",
                 (build_residue("GLY", "A", 1, ("N", "CA", "C", "O")),),
             ),
@@ -1171,7 +1147,7 @@ def test_protein_structure_state_tracks_residue_level_hydrogen_realization() -> 
     )
     partial_structure = build_structure(
         chains=(
-            build_chain(
+            chain_payload(
                 "A",
                 (
                     build_residue(
@@ -1202,7 +1178,7 @@ def test_protein_structure_state_tracks_residue_level_hydrogen_realization() -> 
     partial_state = ProteinStructureObservation.from_structure(partial_structure)
     populated_structure = build_structure(
         chains=(
-            build_chain(
+            chain_payload(
                 "A",
                 (
                     build_residue(
@@ -1240,16 +1216,10 @@ def test_protein_structure_state_tracks_residue_level_hydrogen_realization() -> 
     assert no_hydrogen_state.hydrogen_coverage_state is HydrogenCoverageState.NONE
     assert partial_state.hydrogen_coverage_state is HydrogenCoverageState.PARTIAL
     assert populated_state.hydrogen_coverage_state is HydrogenCoverageState.COMPLETE
-    assert not structure_facts_supports_continuous_relaxation(
-        StructureProjectionStateFacts.from_structure(no_hydrogen_structure)
-    )
-    assert not structure_facts_supports_continuous_relaxation(
-        StructureProjectionStateFacts.from_structure(partial_structure)
-    )
-    # H coverage is complete, but the free-terminal chemical graph is not.
-    assert not structure_facts_supports_continuous_relaxation(
-        StructureProjectionStateFacts.from_structure(populated_structure)
-    )
+    # Even the H-complete example lacks a realized free-terminal graph.
+    for source in (no_hydrogen_structure, partial_structure, populated_structure):
+        facts = StructureProjectionStateFacts.from_structure(source)
+        assert not READINESS.assess_structure_facts(facts).is_ready()
 
 
 def test_protein_structure_state_detects_stereochemistry_violation() -> None:
@@ -1262,7 +1232,7 @@ def test_protein_structure_state_detects_stereochemistry_violation() -> None:
     )
     inverted_structure = build_structure(
         chains=(
-            build_chain(
+            chain_payload(
                 "A",
                 (
                     invert_threonine_residue(
@@ -1323,7 +1293,7 @@ def test_projection_stereochemistry_ignores_remote_violation() -> None:
     )
     mixed_structure = build_structure(
         chains=(
-            build_chain(
+            chain_payload(
                 "A",
                 (
                     (
@@ -1373,7 +1343,7 @@ def test_protein_structure_state_marks_authentic_terminal_boundaries() -> None:
 
     structure = build_structure(
         chains=(
-            build_chain(
+            chain_payload(
                 "A",
                 (
                     build_residue("GLY", "A", 1, ("N", "CA", "C", "O")),
@@ -1426,7 +1396,7 @@ def test_protein_structure_state_marks_projected_fragment_boundaries() -> None:
 
     structure = build_structure(
         chains=(
-            build_chain(
+            chain_payload(
                 "A",
                 (
                     build_residue("GLY", "A", 1, ("N", "CA", "C", "O")),
@@ -1476,7 +1446,7 @@ def test_protein_structure_state_marks_mixed_terminal_boundary_authenticity() ->
 
     structure = build_structure(
         chains=(
-            build_chain(
+            chain_payload(
                 "A",
                 (
                     build_residue("GLY", "A", 1, ("N", "CA", "C", "O")),
@@ -1528,11 +1498,11 @@ def test_atom_domain_state_detects_clash_presence() -> None:
 
     clashing_structure = build_structure(
         chains=(
-            build_chain(
+            chain_payload(
                 "A",
                 (build_residue("ALA", "A", 1, ("N", "CA", "C", "O")),),
             ),
-            build_chain(
+            chain_payload(
                 "B",
                 (build_residue("ALA", "B", 1, ("N", "CA", "C", "O")),),
             ),
@@ -1572,7 +1542,7 @@ def test_atom_domain_state_projects_terminal_boundary_truth() -> None:
 
     structure = build_structure(
         chains=(
-            build_chain(
+            chain_payload(
                 "A",
                 (
                     build_residue("GLY", "A", 1, ("N", "CA", "C", "O")),
@@ -1638,7 +1608,7 @@ def test_atom_domain_state_projects_local_structure_state_axes() -> None:
 
     structure = build_structure(
         chains=(
-            build_chain(
+            chain_payload(
                 "A",
                 (
                     build_residue("ALA", "A", 1, ("N", "CA", "C", "O")),
@@ -1675,7 +1645,7 @@ def test_atom_domain_state_projects_local_structure_state_axes() -> None:
         domain_state.component_support_state
         is ComponentSupportState.UNSUPPORTED_COMPONENTS_PRESENT
     )
-    assert not atom_scope_facts_supports_continuous_relaxation(domain_facts)
+    assert not READINESS.assess_atom_scope_facts(domain_facts).is_ready()
     assert domain_state.clash_state is ClashState.NONE
     assert domain_state.topology_availability.is_uniform(
         aspect=TopologyAvailabilityAspect.HEAVY_ATOM_CONNECTIVITY,
@@ -1693,7 +1663,7 @@ def test_atom_domain_state_marks_topology_unresolved_without_hydrogens() -> None
     residue_id = ResidueId("A", 1)
     structure = build_structure(
         chains=(
-            build_chain(
+            chain_payload(
                 "A",
                 (build_residue("GLY", "A", 1, ("N", "CA", "C", "O")),),
             ),
@@ -1739,7 +1709,7 @@ def test_atom_domain_state_marks_topology_unresolved_without_hydrogens() -> None
         aspect=TopologyAvailabilityAspect.HYDROGEN_ATTACHMENTS,
         state=TopologyAvailabilityState.ABSENT,
     )
-    assert not atom_scope_facts_supports_continuous_relaxation(domain_facts)
+    assert not READINESS.assess_atom_scope_facts(domain_facts).is_ready()
 
 
 def test_atom_domain_state_marks_missing_heavy_bond_topology_absent() -> None:
@@ -1748,7 +1718,7 @@ def test_atom_domain_state_marks_missing_heavy_bond_topology_absent() -> None:
     residue_id = ResidueId("A", 1)
     structure = build_structure(
         chains=(
-            build_chain(
+            chain_payload(
                 "A",
                 (build_residue("ALA", "A", 1, ("N", "CA", "C", "O", "CB")),),
             ),
@@ -1791,7 +1761,7 @@ def test_atom_domain_state_marks_missing_hydrogen_anchor_topology_absent() -> No
     residue_id = ResidueId("A", 1)
     structure = build_structure(
         chains=(
-            build_chain(
+            chain_payload(
                 "A",
                 (
                     build_residue(
@@ -1845,7 +1815,7 @@ def test_atom_domain_state_marks_hydrogen_topology_available_without_clashes() -
     residue_id = ResidueId("A", 1)
     structure = build_structure(
         chains=(
-            build_chain(
+            chain_payload(
                 "A",
                 (
                     build_residue(
@@ -1937,7 +1907,6 @@ def test_atom_domain_state_marks_hydrogen_topology_available_without_clashes() -
         state=TopologyAvailabilityState.PRESENT,
     )
     # Available H attachment evidence alone does not certify coupled chemistry.
-    assert not atom_scope_facts_supports_continuous_relaxation(domain_facts)
     blocker = atom_scope_facts_continuous_relaxation_error(domain_facts)
     assert blocker is not None
     assert "realized polymer microstates" in blocker
@@ -1949,7 +1918,7 @@ def test_atom_domain_state_surfaces_realized_hydrogen_attachments() -> None:
     residue_id = ResidueId("A", 1)
     structure = build_structure(
         chains=(
-            build_chain(
+            chain_payload(
                 "A",
                 (
                     build_residue(
@@ -2036,7 +2005,7 @@ def test_atom_domain_state_does_not_infer_coordinates_for_realized_h_variants() 
     residue_id = ResidueId("A", 1)
     structure = build_structure(
         chains=(
-            build_chain(
+            chain_payload(
                 "A",
                 (
                     build_residue(
@@ -2132,7 +2101,6 @@ def test_atom_domain_state_does_not_infer_coordinates_for_realized_h_variants() 
     )
     assert not domain_state.hydrogen_attachment_resolution.any_coordinate_inferred()
     # Available H attachment evidence alone does not certify coupled chemistry.
-    assert not atom_scope_facts_supports_continuous_relaxation(domain_facts)
     blocker = atom_scope_facts_continuous_relaxation_error(domain_facts)
     assert blocker is not None
     assert "realized polymer microstates" in blocker
@@ -2148,7 +2116,7 @@ def test_atom_domain_state_preserves_hydrogen_topology_on_clashes() -> None:
 
     structure = build_structure(
         chains=(
-            build_chain(
+            chain_payload(
                 "A",
                 (
                     build_residue(
@@ -2173,7 +2141,7 @@ def test_atom_domain_state_preserves_hydrogen_topology_on_clashes() -> None:
                     ),
                 ),
             ),
-            build_chain(
+            chain_payload(
                 "B",
                 (
                     build_residue(
@@ -2290,7 +2258,6 @@ def test_atom_domain_state_preserves_hydrogen_topology_on_clashes() -> None:
         state=TopologyAvailabilityState.PRESENT,
     )
     # Available H attachment evidence alone does not certify coupled chemistry.
-    assert not atom_scope_facts_supports_continuous_relaxation(domain_facts)
     blocker = atom_scope_facts_continuous_relaxation_error(domain_facts)
     assert blocker is not None
     assert "realized polymer microstates" in blocker
@@ -2358,7 +2325,7 @@ def test_relaxation_blocks_included_retained_non_polymer_without_hydrogens() -> 
         component_library=build_local_retained_non_polymer_component_library(),
     )
 
-    assert atom_scope_facts_supports_continuous_relaxation(domain_facts) is False
+    assert READINESS.assess_atom_scope_facts(domain_facts).is_ready() is False
     readiness = domain_facts.continuous_region_chemistry_readiness_facts
     assert readiness.retained_non_polymer_facts[0].needs_hydrogenation()
 
@@ -2437,7 +2404,7 @@ def test_atom_scope_relaxation_allows_hydrogenated_retained_non_polymer_context(
         component_library=build_local_retained_non_polymer_component_library(),
     )
 
-    assert atom_scope_facts_supports_continuous_relaxation(domain_facts)
+    assert READINESS.assess_atom_scope_facts(domain_facts).is_ready()
     assert (
         domain_facts.continuous_region_chemistry_readiness_facts.retained_non_polymer_facts[
             0
@@ -2507,7 +2474,7 @@ def test_atom_scope_relaxation_allows_single_center_template_less_metal_context(
         component_library=build_default_component_library(),
     )
 
-    assert atom_scope_facts_supports_continuous_relaxation(domain_facts)
+    assert READINESS.assess_atom_scope_facts(domain_facts).is_ready()
     assert (
         domain_facts.continuous_bond_realizability_facts.state
         is ContinuousBondRealizabilityState.REALIZABLE
@@ -2555,7 +2522,7 @@ def test_relaxation_keeps_single_center_template_less_context_passive_only() -> 
     retained_fact = readiness.retained_non_polymer_facts[0]
 
     assert retained_fact.hydrogen_coverage_state is HydrogenCoverageState.COMPLETE
-    assert atom_scope_facts_supports_continuous_relaxation(passive_facts)
+    assert READINESS.assess_atom_scope_facts(passive_facts).is_ready()
     assert (
         passive_facts.continuous_bond_realizability_facts.state
         is ContinuousBondRealizabilityState.REALIZABLE
@@ -2643,7 +2610,7 @@ def test_atom_scope_relaxation_allows_connected_template_less_passive_context() 
     assert retained_fact.heavy_atom_topology_availability_state is (
         TopologyAvailabilityState.PRESENT
     )
-    assert atom_scope_facts_supports_continuous_relaxation(domain_facts)
+    assert READINESS.assess_atom_scope_facts(domain_facts).is_ready()
     assert (
         domain_facts.continuous_bond_realizability_facts.state
         is ContinuousBondRealizabilityState.REALIZABLE
@@ -2716,12 +2683,14 @@ def test_topology_availability_observation_preserves_mixed_within_residue_facts(
 
     residue_id = ResidueId(chain_id="A", seq_num=1)
     carrier = build_structure(
-        chains=(build_chain("A", (build_residue("GLY", "A", 1, ("N", "CA")),)),),
+        chains=(chain_payload("A", (build_residue("GLY", "A", 1, ("N", "CA")),)),),
         ligands=(),
         source_format=FileFormat.PDB,
         source_name="topology-availability-facts",
     )
-    observation = TopologyAvailabilityObservation(
+    facts = TopologyAvailabilityFacts(
+        carrier=carrier,
+        scope=ResidueSetScope(residue_ids=(residue_id,)),
         residue_facts=(
             ResidueTopologyAvailabilityFact(
                 residue_id=residue_id,
@@ -2733,13 +2702,9 @@ def test_topology_availability_observation_preserves_mixed_within_residue_facts(
                 aspect=TopologyAvailabilityAspect.HYDROGEN_ATTACHMENTS,
                 state=TopologyAvailabilityState.ABSENT,
             ),
-        )
+        ),
     )
-    facts = TopologyAvailabilityFacts(
-        carrier=carrier,
-        scope=ResidueSetScope(residue_ids=(residue_id,)),
-        residue_facts=observation.residue_facts,
-    )
+    observation = TopologyAvailabilityObservation.from_facts(facts)
 
     assert observation.is_uniform(
         aspect=TopologyAvailabilityAspect.HEAVY_ATOM_CONNECTIVITY,
@@ -2749,7 +2714,6 @@ def test_topology_availability_observation_preserves_mixed_within_residue_facts(
         aspect=TopologyAvailabilityAspect.HYDROGEN_ATTACHMENTS,
         state=TopologyAvailabilityState.ABSENT,
     )
-    assert not topology_availability_facts_supports_continuous_relaxation(facts)
     assert (
         observation.state_for(
             residue_id,
@@ -2764,461 +2728,6 @@ def test_topology_availability_observation_preserves_mixed_within_residue_facts(
         )
         is TopologyAvailabilityState.ABSENT
     )
-
-
-def test_transformation_step_budget_owns_step_budget_progression() -> None:
-    """Run budgets should advance and detect exhaustion locally."""
-
-    budget = TransformationStepBudget(max_steps=2)
-
-    assert not budget.is_exhausted()
-    assert not budget.advanced().is_exhausted()
-    assert budget.advanced().advanced().is_exhausted()
-
-
-def manual_runtime_state_facts(
-    atom_input: AtomInput,
-    *,
-    atom_count: int,
-    hydrogen_atom_count: int,
-    component_support_state: ComponentSupportState,
-    backbone_heavy_atom_completeness_state: BackboneHeavyAtomCompletenessState,
-    sidechain_heavy_atom_completeness_state: SidechainHeavyAtomCompletenessState,
-    hydrogen_applicability_state: HydrogenApplicabilityState,
-    hydrogen_coverage_state: HydrogenCoverageState,
-    stereochemistry_state: StereochemistryState,
-    clash_state: ClashState,
-    heavy_atom_topology_state: TopologyAvailabilityState,
-    hydrogen_topology_state: TopologyAvailabilityState,
-    hydrogen_attachment_resolution_state: HydrogenAttachmentResolutionState
-    | None = None,
-    continuous_bond_realizability_state: ContinuousBondRealizabilityState | None = None,
-    continuous_bond_realizability_blocker: str | None = None,
-) -> tuple[StructureProjectionStateFacts, AtomScopeStateFacts]:
-    """Return manual primitive state facts for one selected local domain."""
-
-    carrier = build_structure(
-        chains=(
-            build_chain(
-                "A",
-                (build_residue("GLY", "A", 1, ("N", "CA")),),
-            ),
-        ),
-        ligands=(),
-        source_format=FileFormat.PDB,
-        source_name="manual-runtime-state",
-    )
-    selected_scope = atom_input.as_scope()
-    if isinstance(selected_scope, ResidueSetScope):
-        referenced_residue_ids = selected_scope.residue_ids
-    else:
-        referenced_residue_ids = tuple(
-            dict.fromkeys(atom_ref.residue_id for atom_ref in selected_scope.atom_refs)
-        )
-    structure_facts = StructureProjectionStateFacts(
-        chain_count=1,
-        residue_count=len(referenced_residue_ids),
-        ligand_count=0,
-        atom_count=atom_count,
-        hydrogen_atom_count=hydrogen_atom_count,
-        component_support_fact=CarrierScopedState(
-            carrier=carrier,
-            scope=WholeStructureScope(),
-            value=component_support_state,
-        ),
-        backbone_heavy_atom_completeness_fact=CarrierScopedState(
-            carrier=carrier,
-            scope=WholeStructureScope(),
-            value=backbone_heavy_atom_completeness_state,
-        ),
-        sidechain_heavy_atom_completeness_fact=CarrierScopedState(
-            carrier=carrier,
-            scope=WholeStructureScope(),
-            value=sidechain_heavy_atom_completeness_state,
-        ),
-        hydrogen_applicability_fact=CarrierScopedState(
-            carrier=carrier,
-            scope=WholeStructureScope(),
-            value=hydrogen_applicability_state,
-        ),
-        hydrogen_coverage_fact=CarrierScopedState(
-            carrier=carrier,
-            scope=WholeStructureScope(),
-            value=hydrogen_coverage_state,
-        ),
-        stereochemistry_fact=CarrierScopedState(
-            carrier=carrier,
-            scope=WholeStructureScope(),
-            value=stereochemistry_state,
-        ),
-    )
-    resolved_hydrogen_attachment_state = hydrogen_attachment_resolution_state
-    if resolved_hydrogen_attachment_state is None:
-        if hydrogen_topology_state is TopologyAvailabilityState.PRESENT:
-            resolved_hydrogen_attachment_state = (
-                HydrogenAttachmentResolutionState.TEMPLATE_RESOLVED
-            )
-        elif hydrogen_topology_state is TopologyAvailabilityState.NOT_APPLICABLE:
-            resolved_hydrogen_attachment_state = (
-                HydrogenAttachmentResolutionState.NOT_APPLICABLE
-            )
-        else:
-            resolved_hydrogen_attachment_state = (
-                HydrogenAttachmentResolutionState.ABSENT
-            )
-
-    resolved_continuous_bond_realizability_state = continuous_bond_realizability_state
-    if resolved_continuous_bond_realizability_state is None:
-        if heavy_atom_topology_state is TopologyAvailabilityState.PRESENT and (
-            hydrogen_topology_state
-            in {
-                TopologyAvailabilityState.PRESENT,
-                TopologyAvailabilityState.NOT_APPLICABLE,
-            }
-        ):
-            resolved_continuous_bond_realizability_state = (
-                ContinuousBondRealizabilityState.REALIZABLE
-            )
-        else:
-            resolved_continuous_bond_realizability_state = (
-                ContinuousBondRealizabilityState.UNREALIZABLE
-            )
-
-    resolved_continuous_bond_realizability_blocker = (
-        continuous_bond_realizability_blocker
-    )
-    if (
-        resolved_continuous_bond_realizability_state
-        is ContinuousBondRealizabilityState.REALIZABLE
-    ):
-        resolved_continuous_bond_realizability_blocker = None
-    elif resolved_continuous_bond_realizability_blocker is None:
-        resolved_continuous_bond_realizability_blocker = (
-            "continuous relaxation requires a realizable selected-scope bond "
-            "graph before any force field can be bound"
-        )
-
-    return structure_facts, AtomScopeStateFacts(
-        selected_scope_facts=SelectedAtomScopeFacts(
-            atom_count=atom_count,
-            residue_count=len(referenced_residue_ids),
-            hydrogen_atom_count=hydrogen_atom_count,
-            structure_facts=structure_facts,
-            clash_fact=CarrierScopedState(
-                carrier=carrier,
-                scope=atom_input.as_scope(),
-                value=clash_state,
-            ),
-            topology_availability_facts=TopologyAvailabilityFacts(
-                carrier=carrier,
-                scope=ResidueSetScope(residue_ids=referenced_residue_ids),
-                residue_facts=tuple(
-                    residue_fact
-                    for residue_id in referenced_residue_ids
-                    for residue_fact in (
-                        ResidueTopologyAvailabilityFact(
-                            residue_id=residue_id,
-                            aspect=TopologyAvailabilityAspect.HEAVY_ATOM_CONNECTIVITY,
-                            state=heavy_atom_topology_state,
-                        ),
-                        ResidueTopologyAvailabilityFact(
-                            residue_id=residue_id,
-                            aspect=TopologyAvailabilityAspect.HYDROGEN_ATTACHMENTS,
-                            state=hydrogen_topology_state,
-                        ),
-                    )
-                ),
-            ),
-            hydrogen_attachment_resolution_facts=HydrogenAttachmentResolutionFacts(
-                carrier=carrier,
-                scope=ResidueSetScope(residue_ids=referenced_residue_ids),
-                residue_facts=HydrogenAttachmentResolutionObservation.uniform(
-                    referenced_residue_ids,
-                    state=resolved_hydrogen_attachment_state,
-                ).residue_facts,
-            ),
-            continuous_bond_realizability_facts=ContinuousBondRealizabilityFacts(
-                carrier=carrier,
-                scope=atom_input.as_scope(),
-                state=resolved_continuous_bond_realizability_state,
-                blocker=resolved_continuous_bond_realizability_blocker,
-            ),
-        ),
-        continuous_region_readiness_facts=ContinuousRegionReadinessFacts(
-            coverage_facts=StructureCoverageFacts(
-                carrier=carrier,
-                residue_facts=(),
-                blueprint_coverages=(),
-                coverage_gaps=(),
-                backbone_heavy_atom_completeness_state=(
-                    structure_facts.backbone_heavy_atom_completeness_fact.value
-                ),
-                sidechain_heavy_atom_completeness_state=(
-                    structure_facts.sidechain_heavy_atom_completeness_fact.value
-                ),
-            ),
-            chemistry_readiness_facts=StructureChemistryReadinessFacts(
-                carrier=carrier,
-                residue_facts=(),
-                retained_non_polymer_facts=(),
-                component_support_state=structure_facts.component_support_fact.value,
-                heavy_atom_topology_availability_state=heavy_atom_topology_state,
-                hydrogen_topology_availability_state=hydrogen_topology_state,
-                hydrogen_applicability_state=(
-                    structure_facts.hydrogen_applicability_fact.value
-                ),
-                hydrogen_coverage_state=hydrogen_coverage_state,
-            ),
-        ),
-    )
-
-
-def test_transformation_history_deduplicates_attempts_and_visits() -> None:
-    """Run history should own canonical action/planning-signature memory."""
-
-    atom_input = AtomInput(
-        atom_indices=(
-            AtomIndex(0),
-            AtomIndex(1),
-            AtomIndex(2),
-            AtomIndex(3),
-        ),
-        basis=AtomInputBasis.RESIDUEWISE,
-        selected_scope=ResidueSetScope(residue_ids=(ResidueId("A", 1),)),
-    )
-    structure_facts, atom_scope_facts = manual_runtime_state_facts(
-        atom_input,
-        atom_count=4,
-        hydrogen_atom_count=0,
-        component_support_state=ComponentSupportState.ALL_SUPPORTED,
-        backbone_heavy_atom_completeness_state=(
-            BackboneHeavyAtomCompletenessState.COMPLETE
-        ),
-        sidechain_heavy_atom_completeness_state=(
-            SidechainHeavyAtomCompletenessState.COMPLETE
-        ),
-        hydrogen_applicability_state=HydrogenApplicabilityState.APPLICABLE,
-        hydrogen_coverage_state=HydrogenCoverageState.NONE,
-        stereochemistry_state=StereochemistryState.CONSISTENT,
-        clash_state=ClashState.NONE,
-        heavy_atom_topology_state=TopologyAvailabilityState.PRESENT,
-        hydrogen_topology_state=TopologyAvailabilityState.ABSENT,
-    )
-    family_signature = TransformationFamilyAttemptSignature.from_state_facts(
-        family=LocalTransformationFamily.DISCRETE_PRE_REFINEMENT_CORRECTION,
-        structure_facts=structure_facts,
-        selected_scope=atom_input.as_scope(),
-        selected_scope_facts=atom_scope_facts.selected_scope_facts,
-    )
-    planning_signature = TransformationPlanningSignature.from_state_facts(
-        structure_facts=structure_facts,
-        selected_scope=atom_input.as_scope(),
-        selected_scope_facts=atom_scope_facts.selected_scope_facts,
-    )
-    history = TransformationHistory()
-    history = history.with_attempted_family(family_signature)
-    history = history.with_attempted_family(family_signature)
-    history = history.with_observed_signature(planning_signature)
-    history = history.with_observed_signature(planning_signature)
-
-    assert history.attempted_family_signatures == (family_signature,)
-    assert history.observed_planning_signatures == (planning_signature,)
-    assert history.observation_count(planning_signature) == 2
-    assert history.has_attempted_family(family_signature)
-    assert history.has_observed_signature(planning_signature)
-
-
-def test_transformation_progress_memory_tracks_streak_and_best_quality() -> None:
-    """Progress memory should own no-progress streaks and best quality."""
-
-    progress = TransformationProgressMemory()
-    progress = progress.with_progress(
-        TransformationProgressKind.NO_PROGRESS,
-        quality_score=3.0,
-    )
-    progress = progress.with_progress(
-        TransformationProgressKind.NO_PROGRESS,
-        quality_score=4.0,
-    )
-    progress = progress.with_progress(
-        TransformationProgressKind.GEOMETRY_IMPROVEMENT,
-        quality_score=2.5,
-    )
-
-    assert progress.no_progress_count == 0
-    assert (
-        progress.last_progress_kind is TransformationProgressKind.GEOMETRY_IMPROVEMENT
-    )
-    assert progress.best_quality_so_far == 2.5
-
-
-def test_transformation_planning_memory_is_behaviorful_aggregate() -> None:
-    """Planning memory should compose budget, history, and progress memory."""
-
-    atom_input = AtomInput(
-        atom_indices=(
-            AtomIndex(0),
-            AtomIndex(1),
-            AtomIndex(2),
-            AtomIndex(3),
-        ),
-        basis=AtomInputBasis.RESIDUEWISE,
-        selected_scope=ResidueSetScope(residue_ids=(ResidueId("A", 1),)),
-    )
-    structure_facts, atom_scope_facts = manual_runtime_state_facts(
-        atom_input,
-        atom_count=4,
-        hydrogen_atom_count=0,
-        component_support_state=ComponentSupportState.ALL_SUPPORTED,
-        backbone_heavy_atom_completeness_state=(
-            BackboneHeavyAtomCompletenessState.COMPLETE
-        ),
-        sidechain_heavy_atom_completeness_state=(
-            SidechainHeavyAtomCompletenessState.COMPLETE
-        ),
-        hydrogen_applicability_state=HydrogenApplicabilityState.APPLICABLE,
-        hydrogen_coverage_state=HydrogenCoverageState.NONE,
-        stereochemistry_state=StereochemistryState.CONSISTENT,
-        clash_state=ClashState.NONE,
-        heavy_atom_topology_state=TopologyAvailabilityState.PRESENT,
-        hydrogen_topology_state=TopologyAvailabilityState.ABSENT,
-    )
-    family_signature = TransformationFamilyAttemptSignature.from_state_facts(
-        family=LocalTransformationFamily.DISCRETE_PRE_REFINEMENT_CORRECTION,
-        structure_facts=structure_facts,
-        selected_scope=atom_input.as_scope(),
-        selected_scope_facts=atom_scope_facts.selected_scope_facts,
-    )
-    planning_signature = TransformationPlanningSignature.from_state_facts(
-        structure_facts=structure_facts,
-        selected_scope=atom_input.as_scope(),
-        selected_scope_facts=atom_scope_facts.selected_scope_facts,
-    )
-    planning_memory = TransformationPlanningMemory.initial(max_steps=3)
-    planning_memory = planning_memory.with_attempted_family(family_signature)
-    planning_memory = planning_memory.with_observed_signature(planning_signature)
-    planning_memory = planning_memory.advanced()
-    planning_memory = planning_memory.with_progress(
-        TransformationProgressKind.COMPLETENESS,
-        quality_score=1.5,
-    )
-    planning_memory = planning_memory.terminated(
-        TransformationTerminationReason.ACCEPTED
-    )
-
-    assert planning_memory.budget.step_count == 1
-    assert planning_memory.history.attempted_family_signatures == (family_signature,)
-    assert planning_memory.history.observed_planning_signatures == (planning_signature,)
-    assert planning_memory.history.observation_count(planning_signature) == 1
-    assert planning_memory.progress.best_quality_so_far == 1.5
-    assert planning_memory.progress.no_progress_count == 0
-    assert (
-        planning_memory.termination.reason is TransformationTerminationReason.ACCEPTED
-    )
-    assert planning_memory.termination.is_terminal()
-
-
-def test_transformation_signatures_derive_from_canonical_state() -> None:
-    """Planner signatures should derive from canonical structure and domain state."""
-
-    atom_input = AtomInput(
-        atom_indices=(
-            AtomIndex(0),
-            AtomIndex(1),
-            AtomIndex(2),
-            AtomIndex(3),
-            AtomIndex(4),
-            AtomIndex(5),
-            AtomIndex(6),
-            AtomIndex(7),
-        ),
-        basis=AtomInputBasis.ATOMWISE,
-        selected_scope=AtomSetScope(
-            atom_refs=tuple(
-                build_atom_ref("A", 1, atom_name)
-                for atom_name in ("N", "CA", "C", "O", "HA", "HB1", "HB2", "HB3")
-            )
-        ),
-    )
-    structure_facts, atom_scope_facts = manual_runtime_state_facts(
-        atom_input,
-        atom_count=5,
-        hydrogen_atom_count=1,
-        component_support_state=ComponentSupportState.ALL_SUPPORTED,
-        backbone_heavy_atom_completeness_state=(
-            BackboneHeavyAtomCompletenessState.COMPLETE
-        ),
-        sidechain_heavy_atom_completeness_state=(
-            SidechainHeavyAtomCompletenessState.COMPLETE
-        ),
-        hydrogen_applicability_state=HydrogenApplicabilityState.APPLICABLE,
-        hydrogen_coverage_state=HydrogenCoverageState.COMPLETE,
-        stereochemistry_state=StereochemistryState.CONSISTENT,
-        clash_state=ClashState.NONE,
-        heavy_atom_topology_state=TopologyAvailabilityState.PRESENT,
-        hydrogen_topology_state=TopologyAvailabilityState.PRESENT,
-    )
-
-    structure_planning_signature = StructurePlanningSignature.from_facts(
-        structure_facts
-    )
-    domain_signature = SelectedScopeSignature.from_scope(atom_input.as_scope())
-    domain_planning_signature = SelectedScopePlanningSignature.from_scope_facts(
-        atom_input.as_scope(),
-        atom_scope_facts.selected_scope_facts,
-    )
-    planning_signature = TransformationPlanningSignature.from_state_facts(
-        structure_facts=structure_facts,
-        selected_scope=atom_input.as_scope(),
-        selected_scope_facts=atom_scope_facts.selected_scope_facts,
-    )
-    family_signature = TransformationFamilyAttemptSignature.from_state_facts(
-        family=LocalTransformationFamily.CONTINUOUS_LOCAL_RELAXATION,
-        structure_facts=structure_facts,
-        selected_scope=atom_input.as_scope(),
-        selected_scope_facts=atom_scope_facts.selected_scope_facts,
-    )
-
-    assert (
-        structure_planning_signature.hydrogen_coverage_state
-        is HydrogenCoverageState.COMPLETE
-    )
-    assert (
-        structure_planning_signature.terminal_boundary_observation
-        == TerminalBoundaryObservation.empty()
-    )
-    assert domain_signature.scope == atom_input.as_scope()
-    assert domain_planning_signature.selected_scope == domain_signature
-    assert domain_planning_signature.clash_state is ClashState.NONE
-    assert (
-        domain_planning_signature.terminal_boundary_observation
-        == TerminalBoundaryObservation.empty()
-    )
-    assert domain_planning_signature.topology_availability.is_uniform(
-        aspect=TopologyAvailabilityAspect.HEAVY_ATOM_CONNECTIVITY,
-        state=TopologyAvailabilityState.PRESENT,
-    )
-    assert domain_planning_signature.topology_availability.is_uniform(
-        aspect=TopologyAvailabilityAspect.HYDROGEN_ATTACHMENTS,
-        state=TopologyAvailabilityState.PRESENT,
-    )
-    assert planning_signature.structure == structure_planning_signature
-    assert planning_signature.selected_scope == domain_planning_signature
-    assert (
-        family_signature.family is LocalTransformationFamily.CONTINUOUS_LOCAL_RELAXATION
-    )
-    assert family_signature.planning_signature == planning_signature
-
-
-def test_transformation_termination_memory_is_closed_terminal_memory() -> None:
-    """Termination memory should become terminal only when a reason is set."""
-
-    termination = TransformationTerminationMemory()
-
-    assert not termination.is_terminal()
-    assert termination.terminated(
-        TransformationTerminationReason.NO_LEGAL_TRANSFORMATIONS
-    ).is_terminal()
 
 
 def topology_bond_spec(
@@ -3294,21 +2803,6 @@ def _topology_bond_from_spec(
     )
 
 
-def uniform_topology_availability(
-    residue_ids: tuple[ResidueId, ...],
-    *,
-    heavy_atom_state: TopologyAvailabilityState,
-    hydrogen_state: TopologyAvailabilityState,
-) -> TopologyAvailabilityObservation:
-    """Return one uniform topology-availability observation for manual fixtures."""
-
-    return TopologyAvailabilityObservation.uniform(
-        residue_ids,
-        heavy_atom_state=heavy_atom_state,
-        hydrogen_state=hydrogen_state,
-    )
-
-
 def focused_structure_for_residue(*, seq_num: int) -> ProteinStructure:
     """Return a one-residue canonical structure from the representative fixture."""
 
@@ -3327,7 +2821,7 @@ def focused_structure_for_residue(*, seq_num: int) -> ProteinStructure:
     )
     return build_structure(
         chains=(
-            build_chain(
+            chain_payload(
                 "A",
                 (
                     (
@@ -3365,15 +2859,6 @@ def invert_threonine_residue(
         ),
         formal_charge_by_atom_name,
     )
-
-
-def build_chain(
-    chain_id: str,
-    residues: tuple[CanonicalResiduePayload, ...],
-):
-    """Build a canonical chain for state tests."""
-
-    return chain_payload(chain_id, residues)
 
 
 def build_residue(

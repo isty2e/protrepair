@@ -214,17 +214,6 @@ class ContinuousRelaxationReadinessPolicy:
             TopologyAvailabilityState.PRESENT,
         }
 
-    def topology_facts_support_execution(
-        self,
-        facts: TopologyAvailabilityFacts,
-    ) -> bool:
-        """Return whether selected topology facts are execution-admissible."""
-
-        return all(
-            self.topology_availability_supports_execution(residue_fact.state)
-            for residue_fact in facts.residue_facts
-        )
-
     def bond_realizability_supports_execution(
         self,
         facts: ContinuousBondRealizabilityFacts,
@@ -595,62 +584,6 @@ def _derive_execution_region_readiness_facts(
     )
 
 
-def topology_availability_state_supports_continuous_relaxation(
-    state: TopologyAvailabilityState,
-) -> bool:
-    """Return whether one topology-availability state admits relaxation use."""
-
-    policy = DEFAULT_CONTINUOUS_RELAXATION_READINESS_POLICY
-    return policy.topology_availability_supports_execution(state)
-
-
-def topology_availability_facts_supports_continuous_relaxation(
-    facts: TopologyAvailabilityFacts,
-) -> bool:
-    """Return whether every selected topology fact admits relaxation use."""
-
-    return (
-        DEFAULT_CONTINUOUS_RELAXATION_READINESS_POLICY.topology_facts_support_execution(
-            facts
-        )
-    )
-
-
-def continuous_bond_realizability_state_supports_continuous_relaxation(
-    state: ContinuousBondRealizabilityState,
-) -> bool:
-    """Return whether one bond-realizability state admits relaxation use."""
-
-    return state is ContinuousBondRealizabilityState.REALIZABLE
-
-
-def continuous_bond_realizability_facts_support_continuous_relaxation(
-    facts: ContinuousBondRealizabilityFacts,
-) -> bool:
-    """Return whether the selected-scope bond graph admits continuous planning."""
-
-    policy = DEFAULT_CONTINUOUS_RELAXATION_READINESS_POLICY
-    return policy.bond_realizability_supports_execution(facts)
-
-
-def structure_facts_continuous_relaxation_error(
-    facts: StructureProjectionStateFacts,
-) -> str | None:
-    """Return the current whole-structure relaxation blocker, if any."""
-
-    return DEFAULT_CONTINUOUS_RELAXATION_READINESS_POLICY.assess_structure_facts(
-        facts
-    ).blocker_message
-
-
-def structure_facts_supports_continuous_relaxation(
-    facts: StructureProjectionStateFacts,
-) -> bool:
-    """Return whether one whole-structure fact bundle admits relaxation."""
-
-    return structure_facts_continuous_relaxation_error(facts) is None
-
-
 def atom_scope_facts_continuous_relaxation_error(
     facts: AtomScopeStateFacts,
 ) -> str | None:
@@ -659,14 +592,6 @@ def atom_scope_facts_continuous_relaxation_error(
     return DEFAULT_CONTINUOUS_RELAXATION_READINESS_POLICY.assess_atom_scope_facts(
         facts
     ).blocker_message
-
-
-def atom_scope_facts_supports_continuous_relaxation(
-    facts: AtomScopeStateFacts,
-) -> bool:
-    """Return whether one selected-scope fact bundle admits relaxation."""
-
-    return atom_scope_facts_continuous_relaxation_error(facts) is None
 
 
 def require_atom_scope_continuous_relaxation_execution(

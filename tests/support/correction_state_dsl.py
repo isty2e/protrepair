@@ -2,7 +2,6 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from enum import Enum
 
 from protrepair.chemistry import ComponentLibrary
 from protrepair.state.domain import (
@@ -18,26 +17,6 @@ from protrepair.state.domain import (
 from protrepair.structure.aggregate import ProteinStructure
 from protrepair.structure.labels import ResidueId
 from protrepair.transformer.local import LocalScopeSpec
-from protrepair.workflow.planning.transformation.legality import (
-    LocalTransformationStratum,
-)
-from protrepair.workflow.planning.transformation.runtime import (
-    LocalTransformationFamily,
-    TransformationTerminationReason,
-)
-
-
-class CorrectionCoverageTag(str, Enum):
-    """Canonical route-precondition coverage tags for correction-state fixtures."""
-
-    UNSUPPORTED_STOP = "unsupported_stop"
-    HEAVY_INCOMPLETENESS = "heavy_incompleteness"
-    HYDROGEN_ONLY_WORKFLOW = "hydrogen_only_workflow"
-    HETEROGENEOUS_WORKFLOW = "heterogeneous_workflow"
-    RELAXATION_READY = "relaxation_ready"
-    TOPOLOGY_PREPARATION = "topology_preparation"
-    CHEMISTRY_PREPARATION = "chemistry_preparation"
-    CANDIDATE_CONSTRUCTION = "candidate_construction"
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,17 +29,8 @@ class TopologyExpectation:
 
 
 @dataclass(frozen=True, slots=True)
-class WorkflowExpectation:
-    """Expected whole-workflow completion classification for one case."""
-
-    requests_hydrogen_population: bool
-    execution_stage_values: tuple[str, ...]
-    partition_kind_values: tuple[str, ...]
-
-
-@dataclass(frozen=True, slots=True)
 class LocalExpectation:
-    """Expected local-state and legality classification for one case."""
+    """Expected observations and optional discrete candidates on a local scope."""
 
     scope_spec: LocalScopeSpec
     component_support_state: ComponentSupportState | None = None
@@ -75,13 +45,8 @@ class LocalExpectation:
     clash_state: ClashState | None = None
     continuous_relaxation_ready: bool | None = None
     topology_expectations: tuple[TopologyExpectation, ...] = ()
-    discrete_preparation_applicable: bool = False
-    discrete_seeding_applicable: bool = False
-    validate_discrete_preparation_detector: bool = False
-    validate_discrete_seeding_detector: bool = False
-    legal_families: tuple[LocalTransformationFamily, ...] = ()
-    legal_strata: tuple[LocalTransformationStratum, ...] = ()
-    termination_reason: TransformationTerminationReason | None = None
+    discrete_preparation_applicable: bool | None = None
+    discrete_seeding_applicable: bool | None = None
 
 
 CorrectionStructureFactory = Callable[[ComponentLibrary], ProteinStructure]
@@ -93,10 +58,8 @@ class CorrectionStateCase:
 
     case_id: str
     description: str
-    coverage_tags: tuple[CorrectionCoverageTag, ...]
     structure_factory: CorrectionStructureFactory
-    workflow: WorkflowExpectation | None = None
-    local: LocalExpectation | None = None
+    local: LocalExpectation
 
     def build_structure(
         self,

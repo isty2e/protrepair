@@ -30,7 +30,7 @@ from protrepair.transformer.completion.hydrogen import add_hydrogens
 from protrepair.transformer.completion.retained_non_polymer_hydrogen.repair import (
     add_retained_non_polymer_hydrogens,
 )
-from protrepair.workflow.contracts import LigandPolicy
+from protrepair.workflow.contracts import LigandPolicy, StructureIngressOptions
 from tests.support.canonical_builders import build_bonded_structure
 from tests.support.request_builders import ingress_options
 
@@ -287,6 +287,28 @@ def infer_element(atom_name: str) -> str:
     if normalized_atom_name.startswith("BR"):
         return "BR"
     return normalized_atom_name[0]
+
+
+def build_serine_window_structure() -> ProteinStructure:
+    """Return the three-residue Ser17 window without inferring polymer bonds."""
+
+    source = read_structure(
+        Path("tests/fixtures/corpus/pdb1afc.ent"),
+        policy=StructureIngressOptions().structure_normalization_policy(),
+    )
+    chain = source.chain_site("A")
+    center = chain.residues.index(chain.residue(ResidueId("A", 17)))
+    window = []
+    for site in chain.residues[center - 1 : center + 2]:
+        index = source.constitution.residue_index(site.residue_id)
+        window.append(
+            (
+                site,
+                source.residue_geometry(index),
+                source.residue_formal_charge_by_atom_name(index),
+            )
+        )
+    return build_structure("pdb1afc-ser-window", (build_chain("A", tuple(window)),))
 
 
 def refinement_fixture_path(filename: str) -> Path:
