@@ -218,6 +218,28 @@ search. The other two retain its cutoff policy and hits, even when the
 search finds no pairs. Only parser-witness scoring shares a spatial index
 between the two searches. Each new pose needs a new index or a fresh scan.
 
+For local refinement, the [observation query](../../src/protrepair/transformer/refinement/observations.py)
+uses the proposal's selected residues for geometry and stereochemistry.
+It checks contacts touching those residues against the full pocket and
+runs the no-CONECT parser on the entire structure except water. A distant
+parser failure can therefore coexist with zero local clashes.
+
+The [transformer](../../src/protrepair/transformer/refinement/local_pipeline/assessment.py)
+applies the same query to the fallback and trial. Within a batch it can
+reuse local metrics for the same fallback, selection and active chemistry
+bindings. It measures each trial and any subsequent change to hydrogen
+coordinates afresh.
+
+The first trial to reach the whole-product check also establishes the
+fallback's geometry, reference coverage, stereochemistry and contact
+sites. Later trials can reuse these observations while the fallback and
+bindings stay the same. Each move determines which contacts to check on
+**both** poses. A different move can expose a different set of pairs,
+so the transformer never reuses another trial's list of overlaps.
+The [acceptance policy](../../src/protrepair/transformer/refinement/acceptance.py)
+derives metrics from these reports and compares them without running
+diagnostics again.
+
 - **Term checks:** bind expected terms to the current branch once. Derive
   outliers and goal coverage from the same measurements and gaps. A fallback
   diagnostic can warn without qualifying a term for the goal.
@@ -245,9 +267,9 @@ focus on Ser207. Translate both sugars together along OG-C1 by 3 and 4
 angstrom from the original pose. For a third control, remove the OG-C1
 edge from the topology of the first translation. All three have identical
 [refinement metrics and steric assessments](../../src/protrepair/transformer/refinement/acceptance.py).
-`measure_refinement_with_contacts` returns the full `FocusedContacts`
-alongside the metrics. Its junctions give OG-C1 lengths of 4.453 and
-5.453 angstrom in the first two poses. The third has no such bond to compare.
+The junctions in `RefinementObservations.contacts` give OG-C1 lengths
+of 4.453 and 5.453 angstrom in the first two poses. The third has no
+such bond to compare.
 
 **How much did a known outlier worsen?** In the
 [1UBQ fragment](../../tests/workflow/test_partial_backbone_placement.py)
@@ -282,3 +304,71 @@ If a caller must regrade after the structures are gone, retain the required
 measurements, term identities, scope and coverage at that boundary. Introduce
 a shared record only when callers need the same evidence under the same
 conditions for reuse.
+
+## Which refinement moves can compete?
+
+Local repair applies the [same policy](structure-validation.md#who-decides)
+to full steps, shorter steps and discrete turns. A difference in the
+evidence can matter, such as a [bound H frame](atom-completion-transitions.md#what-must-survive-preparation)
+or a measured energy change. Changing only the reporting events must
+leave the verdict unchanged.
+
+The [local policy](../../src/protrepair/transformer/refinement/acceptance.py)
+compares observations before selection. For example, a new CD-OE2
+length outlier on a rebuilt side chain faces the same test as on an
+intact one. Waiting for a repair event to trigger a check after selection
+would lose alternatives already set aside.
+
+Use the [snapshot](workflow-observations.md#which-change-did-the-caller-receive)
+that answers each question:
+
+| Question | Baseline |
+| --- | --- |
+| Did preparation preserve the supplied atoms and satisfy its own checks? | Input to preparation |
+| Can this trial replace the prepared structure? | Checked preparation. Stationary water also needs the run input. |
+| Is a shorter step downhill in the same force field? | Actual starting coordinates of that solve, which may include a discrete turn or preconditioning |
+
+For each candidate:
+
+1. Check the motion limits on the actual edits, including any discrete
+   turn and permitted dependent H update. A pose awaiting an H update
+   can be a starting point, but cannot displace a checked alternative.
+   Evaluate each updated pose against the preparation. Do not inherit
+   a rank or energy measurement from the previous coordinates.
+2. Reevaluate each bound frame. Give admission policy the observations
+   and gaps for the actual result. Only preference policy ranks admitted
+   moves against each other and the checked preparation.
+3. Give search policy the outcome, alternatives and remaining budget.
+   It can request a [shorter step](../../src/protrepair/transformer/refinement/local_pipeline/candidates.py)
+   from a rejected endpoint, try another start or stop. Check each new
+   trial separately. Only the endpoint carries the solver's convergence
+   status.
+
+Retain the checked preparation if no move qualifies. Report native
+executions and statuses separately from the chosen move. An attempt
+that failed alongside an executable alternative gets its own
+`REFINEMENT_ATTEMPT_FAILED` diagnostic. Its severity is informational:
+the attempt failed, but that does not invalidate a different result.
+
+**Default trade.** Reject any new or deeper all-atom clash, including
+H-H pairs. With that constraint met, removing a clashing pair or
+reducing its overlap counts as progress. Parser or near-covalent
+improvement alone does not. A clash improvement permits a new or
+worsened restraint-backed length outlier below the severe threshold
+(0.20 A absolute deviation). Joint preparation uses the strict comparator:
+adding atoms changes the inventory, so it cannot use contact relief to
+justify a new or worsened bond outlier.
+The final geometry report retains the finding if it persists.
+
+Neither rule permits a new or worsened angle outlier, a worse
+ungraded bond finding, a new alpha or side-chain stereo violation,
+a broken bound H frame, or a stationary water regression. Compare
+like terms under the same references across the product. Losing
+required evidence cannot clear a finding. An unchanged unrelated
+gap is not a new defect.
+
+Joint preparation checks the assembled product for non-water
+no-CONECT readability. Local moves use the [parser comparison](../concepts.md):
+they must not introduce a failure, but can make progress when a
+remote failure persists. Only endpoints that pass the native geometry
+guards supply displacements for the shorter-step search.

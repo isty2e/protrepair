@@ -65,6 +65,7 @@ class HydrogenCompletionTransformer(ResidueSetWorkflowStructureTransformer):
             histidine_protonation=context.histidine_protonation,
             local_refinement=None,
             preparation=context.hydrogen_preparation_for(projected_domain.state),
+            prefer_mmff_hydrogen_orientations=context.prefer_mmff_hydrogen_orientations,
         )
         return ProjectedCodomainState(
             scope=self.scope,

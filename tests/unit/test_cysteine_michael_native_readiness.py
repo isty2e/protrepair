@@ -101,7 +101,7 @@ def test_unprepared_adduct_selects_full_h_prerequisite_not_topology_only():
     assert LIGAND in targets.retained_non_polymer_hydrogen_residue_ids
     assert LIGAND not in targets.retained_non_polymer_topology_residue_ids
 
-    staged, _ = repair_stage._apply_local_refinement_prerequisites(
+    staged, _, _ = repair_stage._apply_local_refinement_prerequisites(
         TransformationResult(source, (), ()),
         local_refinement=directive,
         component_library=library,
@@ -141,7 +141,7 @@ def test_complete_product_context_deficit_selects_graph_only_preparation(
         ),
         binding=ManualContinuousRelaxationBinding(ContinuousRelaxationForceField.MMFF),
     )
-    prepared, _ = repair_stage._apply_local_refinement_prerequisites(
+    prepared, _, _ = repair_stage._apply_local_refinement_prerequisites(
         TransformationResult(source, (), ()),
         local_refinement=initial_directive,
         component_library=library,
@@ -269,7 +269,7 @@ def test_complete_product_context_deficit_selects_graph_only_preparation(
     )
     assert not after.retained_non_polymer_facts[0].requires_topology_resolution()
 
-    staged, _ = repair_stage._apply_local_refinement_prerequisites(
+    staged, _, _ = repair_stage._apply_local_refinement_prerequisites(
         TransformationResult(source, (), ()),
         local_refinement=directive,
         component_library=library,
@@ -307,7 +307,7 @@ def michael_local_context() -> tuple[ProteinStructure, tuple[AtomRef, ...]]:
         atoms,
         binding=ManualContinuousRelaxationBinding(ContinuousRelaxationForceField.MMFF),
     )
-    staged, _ = repair_stage._apply_local_refinement_prerequisites(
+    staged, _, _ = repair_stage._apply_local_refinement_prerequisites(
         TransformationResult(prepared, (), ()),
         local_refinement=directive,
         component_library=build_default_component_library(),
@@ -457,7 +457,7 @@ def test_local_roundtrip_preparation_resolves_product_before_polymer_hydrogens(
         atoms,
         binding=ManualContinuousRelaxationBinding(ContinuousRelaxationForceField.MMFF),
     )
-    staged, observation = repair_stage._apply_local_refinement_prerequisites(
+    staged, observation, _ = repair_stage._apply_local_refinement_prerequisites(
         TransformationResult(recovered, (), ()),
         local_refinement=directive,
         component_library=build_default_component_library(),
@@ -484,12 +484,14 @@ def test_local_roundtrip_preparation_resolves_product_before_polymer_hydrogens(
         ContinuousRelaxationForceField.MMFF,
     ):
         _assert_native_fields(staged.structure, atoms, family)
-    repeated, repeated_observation = repair_stage._apply_local_refinement_prerequisites(
-        staged,
-        local_refinement=directive,
-        component_library=build_default_component_library(),
-        allow_retained_non_polymer_rdkit_fallback=True,
-        retained_non_polymer_chemistry_evidence=(),
+    repeated, repeated_observation, _ = (
+        repair_stage._apply_local_refinement_prerequisites(
+            staged,
+            local_refinement=directive,
+            component_library=build_default_component_library(),
+            allow_retained_non_polymer_rdkit_fallback=True,
+            retained_non_polymer_chemistry_evidence=(),
+        )
     )
     assert repeated is staged
     assert repeated_observation.context_structure is staged.structure
@@ -531,7 +533,7 @@ def test_local_preparation_preserves_incompatible_source_connections(
         atoms,
         binding=ManualContinuousRelaxationBinding(ContinuousRelaxationForceField.MMFF),
     )
-    staged, _ = repair_stage._apply_local_refinement_prerequisites(
+    staged, _, _ = repair_stage._apply_local_refinement_prerequisites(
         TransformationResult(recovered, (), ()),
         local_refinement=directive,
         component_library=build_default_component_library(),
@@ -600,7 +602,7 @@ def test_whole_qs7_product_roundtrip_keeps_contextual_chemistry(
                 ContinuousRelaxationForceField.MMFF
             ),
         )
-        staged, _ = repair_stage._apply_local_refinement_prerequisites(
+        staged, _, _ = repair_stage._apply_local_refinement_prerequisites(
             TransformationResult(recovered, (), ()),
             local_refinement=directive,
             component_library=library,

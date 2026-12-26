@@ -6,6 +6,7 @@ from typing import TypeAlias
 
 from protrepair.chemistry import IdealizedComponent, ResidueTemplate
 from protrepair.scope import ResidueSetScope
+from protrepair.structure.aggregate import ProteinStructure
 from protrepair.structure.constitution import AtomSite, ResidueSite
 from protrepair.structure.geometry import AtomGeometry, ResidueGeometry
 from protrepair.structure.labels import ResidueId
@@ -30,6 +31,31 @@ class CompletionResiduePayload:
     residue_site: ResidueSite
     residue_geometry: ResidueGeometry
     formal_charge_by_atom_name: tuple[tuple[str, int | None], ...] = ()
+
+    @classmethod
+    def from_structure(
+        cls, structure: ProteinStructure, rid: ResidueId
+    ) -> "CompletionResiduePayload":
+        """Read a residue's identity, coordinates and charges from the same pose.
+
+        Parameters
+        ----------
+        structure : ProteinStructure
+            Source or trial structure.
+        rid : ResidueId
+            Existing residue occurrence.
+
+        Returns
+        -------
+        CompletionResiduePayload
+            Facets of the selected occurrence.
+        """
+        i = structure.constitution.residue_index(rid)
+        return cls(
+            structure.constitution.residue_site_at(i),
+            structure.residue_geometry(i),
+            structure.residue_formal_charge_by_atom_name(i),
+        )
 
     @property
     def component_id(self) -> str:
@@ -490,11 +516,6 @@ def resolve_completion_residue_payload(
         return None
 
     residue_site = snapshot.structure.constitution.residue_site_at(residue_index)
-    residue_geometry = snapshot.structure.residue_geometry(residue_index)
-    return CompletionResiduePayload(
-        residue_site=residue_site,
-        residue_geometry=residue_geometry,
-        formal_charge_by_atom_name=(
-            snapshot.structure.residue_formal_charge_by_atom_name(residue_index)
-        ),
+    return CompletionResiduePayload.from_structure(
+        snapshot.structure, residue_site.residue_id
     )

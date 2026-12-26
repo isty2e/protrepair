@@ -46,6 +46,7 @@ from protrepair.transformer.completion.diagnostics import (
 )
 from protrepair.transformer.completion.fragment_matching import match_residue_fragment
 from protrepair.transformer.completion.heavy.orphan_fragments import (
+    applicable_fragment_policy,
     prepare_residue_for_fragment_repair,
 )
 from protrepair.transformer.completion.heavy.placement import select_heavy_placement
@@ -57,6 +58,7 @@ from protrepair.transformer.completion.heavy.reconstruction import (
     build_component_reconstruction_plan,
 )
 from protrepair.transformer.completion.normalization import (
+    normalize_completion_atom_names,
     normalize_residue_inputs,
     normalized_reference_residue_by_id,
 )
@@ -96,21 +98,62 @@ def repair_heavy_atoms_core(
     orphan_fragment_policy: OrphanFragmentPolicy = OrphanFragmentPolicy.REBUILD,
     local_refinement: RepairLocalRefinementDirective | None = None,
 ) -> TransformationResult:
-    """Return the repaired heavy-atom structure before optional local refinement."""
+    """Return heavy placements compatible with the current fixed hydrogen poses."""
 
-    library = (
-        build_default_component_library()
-        if component_library is None
-        else component_library
+    return stage_heavy_atoms(
+        structure,
+        component_library=component_library or build_default_component_library(),
+        reference_structure=reference_structure,
+        augment_c_terminal_oxt=augment_c_terminal_oxt,
+        target_residue_ids=target_residue_ids,
+        orphan_fragment_policy=orphan_fragment_policy,
+        local_refinement=local_refinement,
+        fixed_hydrogens=True,
     )
+
+
+def stage_heavy_atoms(
+    structure: ProteinStructure,
+    *,
+    component_library: ComponentLibrary,
+    reference_structure: ProteinStructure | None,
+    augment_c_terminal_oxt: bool,
+    target_residue_ids: frozenset[ResidueId] | None,
+    orphan_fragment_policy: OrphanFragmentPolicy,
+    local_refinement: RepairLocalRefinementDirective | None,
+    fixed_hydrogens: bool,
+) -> TransformationResult:
+    """Build a trial for standalone heavy repair or coupled hydrogen preparation.
+
+    Parameters
+    ----------
+    structure : ProteinStructure
+        Current carrier including H/D/T and external connections.
+    component_library : ComponentLibrary
+        Active chemical definitions.
+    reference_structure : ProteinStructure or None
+        Optional donor of heavy coordinates.
+    augment_c_terminal_oxt : bool
+        Include eligible terminal oxygen placements.
+    target_residue_ids : frozenset of ResidueId or None
+        Selected polymer residues, or all residues.
+    orphan_fragment_policy : OrphanFragmentPolicy
+        Requested handling of disconnected heavy fragments.
+    local_refinement : RepairLocalRefinementDirective or None
+        Authority for refinement-gated components.
+    fixed_hydrogens : bool
+        Only joint H preparation may defer checks until H placement.
+
+    Returns
+    -------
+    TransformationResult
+        Staged heavy geometry. Deferred checks must pass before refinement or publication.
+    """
+    library = component_library
     target_residue_ids = eligible_geometry_targets(structure, target_residue_ids)
     if target_residue_ids == frozenset():
         return TransformationResult(structure=structure, repairs=(), issues=())
-    stripped_structure = (
-        structure.without_hydrogens()
-        if target_residue_ids is None
-        else structure.without_hydrogens_in_residues(target_residue_ids)
-    )
+    source = normalize_completion_atom_names(structure, library, target_residue_ids)
     stripped_reference_structure = (
         None
         if reference_structure is None
@@ -124,28 +167,29 @@ def repair_heavy_atoms_core(
     repairs: list[RepairEvent] = []
     issues: list[ValidationIssue] = []
 
-    for chain_offset, chain_site in enumerate(stripped_structure.constitution.chains):
+    for chain_offset, chain_site in enumerate(source.constitution.chains):
         chain_result = _repair_heavy_atom_chain(
             chain_id=chain_site.chain_id,
             chain_residue_indices=(
-                stripped_structure.constitution.residue_indices_for_chain_index(
+                source.constitution.residue_indices_for_chain_index(
                     ChainIndex(chain_offset)
                 )
             ),
-            source_structure=stripped_structure,
+            source_structure=source,
             reference_structure=stripped_reference_structure,
             component_library=library,
             augment_c_terminal_oxt=augment_c_terminal_oxt,
             target_residue_ids=target_residue_ids,
             orphan_fragment_policy=orphan_fragment_policy,
             local_refinement=local_refinement,
+            fixed_hydrogens=fixed_hydrogens,
         )
         repaired_chain_results.append(chain_result)
         repairs.extend(chain_result.repairs)
         issues.extend(chain_result.issues)
 
     repaired_structure = _structure_from_repaired_chain_results(
-        source_structure=stripped_structure,
+        source_structure=source,
         chain_results=tuple(repaired_chain_results),
         component_library=library,
     )
@@ -184,9 +228,9 @@ def _chain_snapshot(
     chain_geometry = StructureGeometry(
         constitution=chain_structure_constitution,
         atom_geometries=tuple(
-            atom_geometry
+            residue.atom_geometry(atom.name)
             for residue in chain_residues
-            for atom_geometry in residue.residue_geometry.atoms_by_name.values()
+            for atom in residue.atom_sites
         ),
     )
     chain_topology = StructureTopology(
@@ -341,6 +385,7 @@ def _repair_heavy_atom_chain(
     target_residue_ids: frozenset[ResidueId] | None,
     orphan_fragment_policy: OrphanFragmentPolicy,
     local_refinement: RepairLocalRefinementDirective | None,
+    fixed_hydrogens: bool,
 ) -> _ChainHeavyRepairStageResult:
     """Execute the chain-local heavy-completion stage for one chain."""
 
@@ -427,10 +472,13 @@ def _repair_heavy_atom_chain(
             template,
             exclude_atom_names=frozenset({"OXT"}),
         )
+        policy = applicable_fragment_policy(
+            source_structure, fragment_match, orphan_fragment_policy
+        )
         prepared_residue = prepare_residue_for_fragment_repair(
             current_residue,
             fragment_match=fragment_match,
-            orphan_fragment_policy=orphan_fragment_policy,
+            orphan_fragment_policy=policy,
         )
         missing_atom_names = missing_atoms_for_completion(
             prepared_residue.residue_site,
@@ -463,9 +511,14 @@ def _repair_heavy_atom_chain(
         )
         # Pruning and reference grafts belong to the trial, not the next residue's input.
         pruned = prepared_residue != current_residue
+        hydrogens = tuple(
+            a.name for a in prepared_residue.atom_sites if a.is_hydrogen()
+        )
+        if hydrogens:
+            prepared_residue = prepared_residue.without_atom_sites(hydrogens)
         trial = (
             site.replace_residue(working_snapshot, prepared_residue)
-            if pruned
+            if pruned or hydrogens
             else working_snapshot
         )
         proposals = _heavy_atom_proposals(
@@ -473,7 +526,7 @@ def _repair_heavy_atom_chain(
             trial,
             prepared_residue=prepared_residue,
             component_library=component_library,
-            orphan_fragment_policy=orphan_fragment_policy,
+            orphan_fragment_policy=policy,
             local_refinement=local_refinement,
         )
         outcome = select_heavy_placement(
@@ -484,8 +537,9 @@ def _repair_heavy_atom_chain(
             fragment_match=fragment_match,
             target_atom_names=missing_atom_names,
             pruned=pruned,
-            orphan_fragment_policy=orphan_fragment_policy,
+            orphan_fragment_policy=policy,
             component_library=component_library,
+            fixed_hydrogens=fixed_hydrogens,
         )
         if outcome is None:
             issues.append(
@@ -545,16 +599,16 @@ def _repair_heavy_atom_chain(
             original_payload=repaired_residues[-1],
         )
         terminal_outcome = TerminalAtomPlacementTransformer(
-            terminal_site
+            terminal_site, component_library
         ).placement_outcome(
             ProteinTransformationContext.from_snapshot_atom_input(
                 working_snapshot,
                 terminal_site.atom_input(working_snapshot),
             )
         )
-        working_snapshot = terminal_outcome.snapshot
-        repaired_terminal_residue = terminal_site.payload(working_snapshot)
+        repaired_terminal_residue = terminal_site.payload(terminal_outcome.snapshot)
         assert repaired_terminal_residue is not None
+        working_snapshot = terminal_outcome.snapshot
         if terminal_outcome.has_skipped_atoms():
             assert terminal_outcome.failure_reason is not None
             issues.append(

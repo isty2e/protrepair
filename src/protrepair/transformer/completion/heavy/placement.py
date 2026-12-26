@@ -6,11 +6,13 @@ from dataclasses import dataclass, replace
 from math import fsum, isfinite
 
 from protrepair.chemistry import ComponentLibrary
+from protrepair.chemistry.polar_contacts import PolarContactChemistry
+from protrepair.chemistry.restraint.template import BondRestraintTarget
 from protrepair.diagnostics.clashes import (
     ClashPolicy,
     detect_clashes_involving_residues,
 )
-from protrepair.diagnostics.geometry import HeavyGeometryPolicy, detect_heavy_geometry
+from protrepair.diagnostics.geometry import HeavyGeometryPolicy, assess_heavy_geometry
 from protrepair.diagnostics.stereochemistry import (
     assess_residue_stereochemistry,
     assess_standard_alpha_carbon_chirality,
@@ -20,6 +22,9 @@ from protrepair.structure import AtomRef, ProteinStructure
 from protrepair.structure.snapshot import ProteinStructureSnapshot
 from protrepair.transformer.completion.atom.outcome import GeometryPlacementOutcome
 from protrepair.transformer.completion.fragment_matching import ResidueFragmentMatch
+from protrepair.transformer.completion.heavy.hydrogen_fit import (
+    hydrogen_guided_placements,
+)
 from protrepair.transformer.completion.heavy.orphan_fragments import (
     align_orphan_fragment,
     salvageable_orphan_fragments,
@@ -28,6 +33,9 @@ from protrepair.transformer.completion.policies import OrphanFragmentPolicy
 from protrepair.transformer.completion.shared.domain import (
     CompletionResiduePayload,
     ResidueCompletionSite,
+)
+from protrepair.transformer.completion.shared.peptide_attachment import (
+    RetainedHydrogenConstraints,
 )
 from protrepair.transformer.completion.targets import missing_atoms_for_completion
 from protrepair.transformer.refinement.acceptance import (
@@ -95,6 +103,35 @@ class _JoinFailure:
     reason: str
 
 
+def _check_length(
+    pair: tuple[str, str],
+    observed: float,
+    expected: float,
+    *,
+    fallback_outlier: bool = False,
+) -> _JoinFailure | None:
+    if not fallback_outlier and (
+        abs(observed - expected)
+        < SEVERE_RESTRAINT_BACKED_BOND_LENGTH_DEVIATION_ANGSTROM
+    ):
+        return None
+    return _JoinFailure(
+        pair, f"{'-'.join(pair)} would be {observed:.3f} A (expected {expected:.3f} A)"
+    )
+
+
+def _check_angle(
+    triplet: tuple[str, str, str], observed: float, policy: HeavyGeometryPolicy
+) -> _JoinFailure | None:
+    if (
+        policy.minimum_bond_angle_degrees
+        <= observed
+        <= policy.maximum_bond_angle_degrees
+    ):
+        return None
+    return _JoinFailure(triplet, f"{'-'.join(triplet)} would be {observed:.1f} degrees")
+
+
 def _assess_join(
     site: ResidueCompletionSite,
     proposal: GeometryPlacementOutcome,
@@ -112,41 +149,49 @@ def _assess_join(
     structure = proposal.snapshot.structure
     scope = (residue.residue_id,)
     policy = HeavyGeometryPolicy()
-    report = detect_heavy_geometry(
+    report, coverage = assess_heavy_geometry(
         structure, component_library=component_library, residue_ids=scope, policy=policy
     )
+    # Ungraded terms can rule out a broken join, but have no diagnostic excess to rank.
+    for entry in coverage:
+        for target, observed in entry.ungraded_measurements:
+            left, right = target.atom_name_1, target.atom_name_2
+            if isinstance(target, BondRestraintTarget):
+                failure = _check_length(
+                    (left, right), observed, target.target_distance_angstrom
+                )
+            else:
+                failure = _check_angle(
+                    (left, target.center_atom_name, right), observed, policy
+                )
+            if failure is not None and not trial_atoms.isdisjoint(failure.atom_names):
+                return failure
+
     length_excess = 0.0
     for bond in report.bond_length_outliers:
         pair = (bond.atom_name_1, bond.atom_name_2)
         if trial_atoms.isdisjoint(pair):
             continue
-        deviation = bond.deviation_angstrom()
-        if (
-            not bond.restraint_backed
-            or deviation >= SEVERE_RESTRAINT_BACKED_BOND_LENGTH_DEVIATION_ANGSTROM
-        ):
-            return _JoinFailure(
-                pair,
-                f"{bond.atom_name_1}-{bond.atom_name_2} would be "
-                f"{bond.observed_distance_angstrom:.3f} A "
-                f"(expected {bond.expected_distance_angstrom:.3f} A)",
-            )
-        length_excess = max(length_excess, deviation - bond.tolerance_angstrom)
+        failure = _check_length(
+            pair,
+            bond.observed_distance_angstrom,
+            bond.expected_distance_angstrom,
+            fallback_outlier=not bond.restraint_backed,
+        )
+        if failure is not None:
+            return failure
+        length_excess = max(
+            length_excess, bond.deviation_angstrom() - bond.tolerance_angstrom
+        )
 
     angle_excess = 0.0
     for angle in report.bond_angle_outliers:
         triplet = (angle.atom_name_1, angle.center_atom_name, angle.atom_name_2)
         if trial_atoms.isdisjoint(triplet):
             continue
-        if (
-            not policy.minimum_bond_angle_degrees
-            <= angle.observed_angle_degrees
-            <= policy.maximum_bond_angle_degrees
-        ):
-            return _JoinFailure(
-                triplet,
-                f"{'-'.join(triplet)} would be {angle.observed_angle_degrees:.1f} degrees",
-            )
+        failure = _check_angle(triplet, angle.observed_angle_degrees, policy)
+        if failure is not None:
+            return failure
         angle_excess = max(angle_excess, angle.deviation_degrees())
 
     violations = assess_residue_stereochemistry(
@@ -275,6 +320,75 @@ def _assess_proposal(
             return assessment
 
 
+def _assemble_placement(
+    original: CompletionResiduePayload,
+    trial: CompletionResiduePayload,
+    targets: tuple[str, ...],
+) -> CompletionResiduePayload:
+    """Publish trial coordinates onto the current residue, never the trial inventory."""
+    result = original
+    for name in targets:
+        if not trial.has_atom(name):
+            continue
+        if original.has_atom(name):
+            geometry = original.atom_geometry(name).with_position(trial.position(name))
+        else:
+            geometry = trial.atom_geometry(name)
+        result = result.with_atom_payload(
+            trial.atom_site(name),
+            atom_geometry=geometry,
+            formal_charge=original.formal_charge(name),
+        )
+    return result.reordered(trial.atom_names())
+
+
+def _fit_branch(
+    site: ResidueCompletionSite,
+    seed: _AssessedPlacement,
+    constraints: RetainedHydrogenConstraints,
+    source: ProteinStructure,
+    library: ComponentLibrary,
+) -> _AssessedPlacement | None:
+    if not constraints.trial_atoms.isdisjoint(site.original_payload.atom_names()):
+        return None
+    if not all(
+        frame.has_only_local_single_bonds(source, seed.residue)
+        for frame in constraints.frames
+    ):
+        return None
+    for alternative in hydrogen_guided_placements(
+        site.template, seed.residue, constraints
+    ):
+        if constraints.conflict(alternative) is not None:
+            continue
+        outcome = replace(
+            seed.outcome,
+            snapshot=site.replace_residue(seed.outcome.snapshot, alternative),
+        )
+        checked = _assess_join(
+            site,
+            outcome,
+            alternative,
+            library,
+            trial_atoms=constraints.trial_atoms,
+            unsalvaged_fragments=seed.quality.unsalvaged_fragments,
+        )
+        if isinstance(checked, _JoinFailure):
+            continue
+        try:
+            clashes = _source_clashes(source, alternative, library)
+        except UnknownElementRadiusError:
+            return None
+        if not any(
+            atom.residue_id == alternative.residue_id
+            and atom.atom_name in constraints.trial_atoms
+            for pair in clashes
+            for atom in pair
+        ):
+            return checked
+    return None
+
+
 def select_heavy_placement(
     site: ResidueCompletionSite,
     proposals: Iterable[GeometryPlacementOutcome],
@@ -286,6 +400,7 @@ def select_heavy_placement(
     pruned: bool,
     orphan_fragment_policy: OrphanFragmentPolicy,
     component_library: ComponentLibrary,
+    fixed_hydrogens: bool = True,
 ) -> GeometryPlacementOutcome | None:
     """Choose a usable assembly or restore the unpruned residue on refusal.
 
@@ -309,6 +424,8 @@ def select_heavy_placement(
         Authority to reattach an orphan after placement.
     component_library : ComponentLibrary
         Definitions used to interpret the assembled bonds and angles.
+    fixed_hydrogens : bool
+        Whether this is the final H pose. Joint H preparation checks its own output.
 
     Returns
     -------
@@ -320,13 +437,16 @@ def select_heavy_placement(
     )
     best: _AssessedPlacement | None = None
     refusal: str | None = None
+    has_h = any(a.is_hydrogen() for a in site.original_payload.atom_sites)
     for proposal in proposals:
         placed = site.payload(proposal.snapshot)
         assert placed is not None
         if pruned and (
             proposal.has_skipped_atoms()
-            or not frozenset(site.original_payload.atom_sites).issubset(
-                placed.atom_sites
+            or any(
+                not placed.has_atom(atom.name) or placed.atom_site(atom.name) != atom
+                for atom in site.original_payload.atom_sites
+                if not atom.is_hydrogen()
             )
         ):
             refusal = (
@@ -337,6 +457,13 @@ def select_heavy_placement(
 
         # Reattached atoms participate even when the fit reproduces their XYZ exactly.
         trial_atoms = frozenset(target_atom_names).intersection(placed.atom_names())
+        if pruned or has_h:
+            placed = _assemble_placement(
+                site.original_payload, placed, target_atom_names
+            )
+            proposal = replace(
+                proposal, snapshot=site.replace_residue(original, placed)
+            )
         assessment = _assess_proposal(
             site,
             proposal,
@@ -348,6 +475,27 @@ def select_heavy_placement(
         if isinstance(assessment, _JoinFailure):
             refusal = assessment.reason
             continue
+        if fixed_hydrogens and has_h and trial_atoms:
+            structure = assessment.outcome.snapshot.structure
+            chemistry = PolarContactChemistry(
+                structure.constitution, structure.topology, component_library
+            )
+            constraints = RetainedHydrogenConstraints.bind(
+                site.template,
+                site.original_payload,
+                assessment.residue,
+                chemistry,
+                trial_atoms,
+            )
+            conflict = constraints.conflict(assessment.residue)
+            if conflict is not None:
+                fitted = _fit_branch(
+                    site, assessment, constraints, source, component_library
+                )
+                if fitted is None:
+                    refusal = conflict
+                    continue
+                assessment = fitted
         if best is None or assessment.improves_on(best, source, component_library):
             if assessment.quality == _PlacementQuality():
                 return assessment.outcome

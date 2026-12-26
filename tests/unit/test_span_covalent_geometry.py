@@ -499,9 +499,11 @@ def test_small_bond_excess_survives_until_final_state_assessment(
     assert restraints is not None
     target = restraints.bond_target("CA", "CB")
     assert target is not None
-    upper = target.target_distance_angstrom + bond_length_tolerance_angstrom(
+    tolerance = bond_length_tolerance_angstrom(
         policy=HeavyGeometryPolicy(), target=target
     )
+    assert tolerance is not None
+    upper = target.target_distance_angstrom + tolerance
     ca = _position(reference, gap[0], "CA").to_array()
     cb = _position(reference, gap[0], "CB").to_array()
     direction = (cb - ca) / np.linalg.norm(cb - ca)

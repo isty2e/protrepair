@@ -7,9 +7,10 @@ from protrepair.chemistry import ComponentLibrary, RestraintLibrary
 from protrepair.chemistry.retained_non_polymer.evidence import (
     SelectedRetainedChemistry,
 )
-from protrepair.diagnostics.water_contacts import stationary_water_refusal
 from protrepair.state.chemistry_observation import StructureChemistryObservation
-from protrepair.transformer.artifacts.patch import StructureDelta
+from protrepair.transformer.completion.shared.peptide_attachment import (
+    PreparedHydrogenFrame,
+)
 from protrepair.transformer.context import ProteinTransformationContext
 from protrepair.transformer.continuous.settings import ContinuousRelaxationSettings
 from protrepair.transformer.refinement.local_pipeline.assessment import (
@@ -26,6 +27,7 @@ from protrepair.transformer.refinement.local_pipeline.construction import (
 from protrepair.transformer.refinement.local_pipeline.request import (
     LocalRefinementRequest,
 )
+from protrepair.transformer.refinement.outcome import failed_refinement_attempt
 from protrepair.transformer.refinement.result import LocalRefinementResult
 
 
@@ -56,6 +58,7 @@ def execute_local_transformation(
         ...,
     ] = (),
     chemistry_observation: StructureChemistryObservation | None = None,
+    hydrogen_frames: tuple[PreparedHydrogenFrame, ...] = (),
 ) -> LocalRefinementResult:
     """Run a selected-region local refinement.
 
@@ -75,6 +78,8 @@ def execute_local_transformation(
         Explicit retained-component evidence.
     chemistry_observation : StructureChemistryObservation or None
         Chemistry reuse bound to the exact source and chemistry inputs.
+    hydrogen_frames : tuple of PreparedHydrogenFrame
+        Retained H checks bound to the input preparation.
 
     Returns
     -------
@@ -101,6 +106,7 @@ def execute_local_transformation(
             retained_non_polymer_chemistry_evidence
         ),
         chemistry_observation=chemistry_observation,
+        hydrogen_frames=hydrogen_frames,
     )
     return result
 
@@ -117,6 +123,7 @@ def execute_local_transformation_profiled(
         ...,
     ] = (),
     chemistry_observation: StructureChemistryObservation | None = None,
+    hydrogen_frames: tuple[PreparedHydrogenFrame, ...] = (),
 ) -> tuple[LocalRefinementResult, LocalRefinementRuntimeProfile]:
     """Run local refinement and measure its stages.
 
@@ -136,6 +143,8 @@ def execute_local_transformation_profiled(
         Explicit retained-component evidence.
     chemistry_observation : StructureChemistryObservation or None
         Chemistry reuse bound to the exact source and chemistry inputs.
+    hydrogen_frames : tuple of PreparedHydrogenFrame
+        Retained H checks bound to the input preparation.
 
     Returns
     -------
@@ -163,6 +172,7 @@ def execute_local_transformation_profiled(
             retained_non_polymer_chemistry_evidence
         ),
         chemistry_observation=chemistry_observation,
+        hydrogen_frames=hydrogen_frames,
     )
     request_normalization_runtime_ms = (perf_counter() - start) * 1000.0
 
@@ -219,43 +229,31 @@ def execute_local_refinement_pipeline_profiled(
     selection_runtime_ms = (perf_counter() - start) * 1000.0
 
     start = perf_counter()
-    parent = request.context.source_snapshot.structure
-    remaining = assessed_batch
-    first_refusal = None
-    while True:
-        result = materialize_selected_refinement_candidate(
-            selected_candidate, request=request
+    result = materialize_selected_refinement_candidate(selected_candidate)
+    errors = (
+        *assessed_batch.execution_errors,
+        *(
+            error
+            for proposal in assessed_batch.evaluated_proposals
+            for error in proposal.evaluation.scoring_errors
+        ),
+    )
+    if errors:
+        result = replace(
+            result,
+            issues=(
+                *(failed_refinement_attempt(error) for error in errors),
+                *result.issues,
+            ),
         )
-        refusal = stationary_water_refusal(
-            parent,
-            result.refined_structure,
-            component_library=request.component_library,
-        )
-        if refusal is None:
-            if first_refusal is not None and result.refined_structure is parent:
-                result = replace(result, issues=(*result.issues, first_refusal))
-            break
-        if first_refusal is None:
-            first_refusal = refusal
-        rejected = selected_candidate.require_candidate()
-        alternatives = tuple(
-            p for p in remaining.evaluated_proposals if p is not rejected
-        )
-        if not alternatives:
-            result = replace(
-                result,
-                refined_structure=parent,
-                delta=StructureDelta(
-                    before_constitution=parent.constitution,
-                    after_constitution=parent.constitution,
-                ),
-                issues=(first_refusal,),
-            )
-            break
-        remaining = replace(remaining, evaluated_proposals=alternatives)
-        selected_candidate = select_refinement_candidate(remaining)
     result = LocalRefinementResult.from_selection(
-        result, relaxation_executions=assessed_batch.relaxation_executions
+        result,
+        relaxation_executions=assessed_batch.relaxation_executions,
+        shortened_step=(
+            selected_candidate.require_candidate().evaluation.shortened_step
+            if result.delta.moved_atoms
+            else None
+        ),
     )
     materialization_runtime_ms = (perf_counter() - start) * 1000.0
 

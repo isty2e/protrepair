@@ -16,7 +16,7 @@ from protrepair.chemistry import build_default_component_library
 from protrepair.geometry import Vec3
 from protrepair.io import FileFormat, read_structure, read_structure_string
 from protrepair.scope import ChainSetScope, ResidueSetScope, WholeStructureScope
-from protrepair.state import BondedGeometryState
+from protrepair.state import BondedGeometryState, bonded_geometry
 from protrepair.state.bonded_geometry import BondedGeometryObservation
 from protrepair.state.chemistry_observation import StructureChemistryObservation
 from protrepair.structure.labels import AtomRef, ResidueId
@@ -111,6 +111,44 @@ def test_zero_length_is_measurable_but_does_not_define_an_angle(
     assert outcome is not None and outcome.status is RequestedGoalStatus.UNMET
     assert outcome.observed_state is expected_state
     assert outcome.blocking_scopes == (scope,)
+
+
+def test_measured_ungraded_term_does_not_complete_an_otherwise_qualified_residue(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rid = ResidueId("A", 10)
+    gly = build_residue("GLY", "A", 10, ("N", "CA", "C", "O"))
+    source = build_structure("glycine", (build_chain("A", (gly,)),))
+    bonds = (("N", "CA"), ("CA", "C"), ("C", "O"))
+    source = with_topology_bonds(source, *residue_bond_specs(rid, bonds))
+
+    def observe():
+        observation = StructureChemistryObservation(
+            source, component_library=build_default_component_library()
+        )
+        return observation.bonded_geometry_for_scopes((ResidueSetScope((rid,)),))
+
+    complete = observe()
+    assert complete.observed_state() is BondedGeometryState.WITHIN_TOLERANCE
+
+    stock = bonded_geometry.build_standard_restraint_library()
+    glycine = stock.get("GLY")
+    assert glycine is not None
+    first, *others = glycine.bond_targets
+    mixed = stock.with_template(
+        replace(glycine, bond_targets=(replace(first, esd_angstrom=None), *others))
+    )
+    monkeypatch.setattr(
+        bonded_geometry, "build_standard_restraint_library", lambda: mixed
+    )
+    monkeypatch.setattr(
+        bonded_geometry, "build_default_restraint_library", lambda: mixed
+    )
+
+    partial = observe()
+    assert partial.assessed_term_count == complete.assessed_term_count - 1
+    assert partial.unassessed_residue_ids == (rid,)
+    assert partial.observed_state() is None
 
 
 def test_unresolved_histidine_is_not_complete_bonded_geometry() -> None:

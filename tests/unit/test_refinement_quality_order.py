@@ -3,19 +3,26 @@ from itertools import product
 
 import pytest
 
-from protrepair.diagnostics.geometry import BondLengthOutlier
+from protrepair.diagnostics.geometry import (
+    BondAngleOutlier,
+    BondLengthOutlier,
+    HeavyGeometryReport,
+)
 from protrepair.scope import ResidueSetScope
-from protrepair.structure import ResidueId
+from protrepair.structure import AtomRef, ResidueId
 from protrepair.transformer.refinement.acceptance import (
+    BondOutlierPolicy,
     FocusRefinementQualityMetrics,
     RefinementAcceptanceMetrics,
     WholeStructureParserCompatibilityMetrics,
+    product_regression,
     refinement_metrics_order_key,
     refinement_metrics_regressed,
     refinement_metrics_rejected,
     refinement_rejected_issue,
     severe_bond_regressions,
 )
+from protrepair.transformer.refinement.observations import ProductEvidence
 
 _CE_NZ = BondLengthOutlier(
     ResidueId("A", 1), "LYS", "CE", "NZ", 1.8, 1.49, 0.08, restraint_backed=True
@@ -51,6 +58,66 @@ def _metrics(
             extra_heavy_proximity_bond_count=heavy,
         ),
     )
+
+
+def test_bond_trade_requires_both_a_grade_and_an_actual_clash_reduction() -> None:
+    pair = (AtomRef(_CE_NZ.residue_id, "HZ1"), AtomRef(ResidueId("B", 7), "HG"))
+    before = ProductEvidence(
+        HeavyGeometryReport((), ()),
+        (),
+        frozenset(),
+        frozenset(),
+        {pair: 0.5},
+        frozenset(),
+    )
+    mild = replace(_CE_NZ, observed_distance_angstrom=1.63)
+    after = replace(
+        before, geometry=HeavyGeometryReport((mild,), ()), overlaps={pair: 0.4}
+    )
+    assert product_regression(before, after, policy=BondOutlierPolicy.PRESERVE)
+    assert product_regression(before, after) is None
+    assert after.geometry.bond_length_outliers == (mild,)
+    assert product_regression(before, replace(after, overlaps=before.overlaps))
+    assert product_regression(before, replace(after, overlaps={})) is None
+    # Losing a contact by losing its coverage never earns the trade.
+    assert product_regression(
+        before, replace(after, overlaps={}, unavailable=frozenset(pair))
+    )
+    alternate = (pair[0], AtomRef(ResidueId("C", 1), "H"))
+    assert product_regression(before, replace(after, overlaps={alternate: 0.01}))
+    for bond in (_CE_NZ, replace(mild, restraint_backed=False)):
+        assert product_regression(
+            before, replace(after, geometry=HeavyGeometryReport((bond,), ()))
+        )
+    angle = BondAngleOutlier(
+        _CE_NZ.residue_id, "LYS", "CD", "CE", "NZ", 130.0, 90.0, 125.0, True
+    )
+    assert product_regression(
+        before, replace(after, geometry=HeavyGeometryReport((), (angle,)))
+    )
+
+
+def test_a_count_tie_cannot_hide_a_different_or_worse_term() -> None:
+    center = AtomRef(_CE_NZ.residue_id, "CA")
+    before = ProductEvidence(
+        HeavyGeometryReport((_CE_NZ,), ()),
+        (),
+        frozenset(),
+        frozenset({center}),
+        {},
+        frozenset(),
+    )
+    assert product_regression(before, before) is None
+    assert product_regression(before, replace(before, assessed=frozenset()))
+    assert product_regression(before, replace(before, violations=frozenset({center})))
+    for bond in (
+        replace(_CE_NZ, atom_name_1="CD"),
+        replace(_CE_NZ, observed_distance_angstrom=1.9),
+        replace(_CE_NZ, tolerance_angstrom=0.09),
+    ):
+        assert product_regression(
+            before, replace(before, geometry=HeavyGeometryReport((bond,), ()))
+        )
 
 
 def test_unreadable_proxy_relief_does_not_buy_three_extra_clashes() -> None:

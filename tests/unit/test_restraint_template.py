@@ -5,7 +5,18 @@ from itertools import permutations
 import pytest
 
 from protrepair.chemistry import build_default_restraint_library
-from protrepair.chemistry.restraint.template import AngleRestraintTarget
+from protrepair.chemistry.restraint.template import (
+    AngleRestraintTarget,
+    BondRestraintTarget,
+)
+
+
+@pytest.mark.parametrize("esd", [float("nan"), float("inf"), 0.0, -0.01])
+def test_invalid_scale_cannot_supply_a_restraint_window(esd):
+    with pytest.raises(ValueError, match="esd"):
+        BondRestraintTarget("A", "B", 1.5, esd)
+    with pytest.raises(ValueError, match="esd"):
+        AngleRestraintTarget("A", "B", "C", 110.0, esd)
 
 
 @pytest.mark.parametrize("names", tuple(permutations((" n ", "Ca", " c "))))

@@ -94,6 +94,7 @@ def test_add_hydrogens_unlocks_sep_hydrogenation_after_refinement_gated_heavy_re
         allow_retained_non_polymer_rdkit_fallback=True,
         retained_non_polymer_chemistry_evidence=(),
         chemistry_observation=None,
+        hydrogen_frames=(),
     ):
         nonlocal execute_call_count
         execute_call_count += 1

@@ -40,6 +40,8 @@ class TransformerExecutionContext:
     polymer_preparation : AminoAcidPreparation or None
         Optional non-semantic seed. Consumers rebind it to their exact current
         snapshot, library and requests; it is not proposal-time authority.
+    prefer_mmff_hydrogen_orientations : bool
+        Compare clear turns during polymer H completion by local MMFF94s energy.
     """
 
     component_library: ComponentLibrary
@@ -57,6 +59,7 @@ class TransformerExecutionContext:
     polymer_preparation: AminoAcidPreparation | None = field(
         default=None, compare=False, repr=False
     )
+    prefer_mmff_hydrogen_orientations: bool = False
 
     def hydrogen_preparation_for(
         self, structure: ProteinStructure

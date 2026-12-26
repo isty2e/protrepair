@@ -21,11 +21,11 @@ REPRESENTATIVE_CASES: dict[str, RepresentativeCase] = {
         input_path=Path("tests/fixtures/pdb/1aho.pdb"),
         summary=StructureSummary(
             chain_ids=("A",),
-            chain_summaries=(ChainSummary("A", 64, 505),),
+            chain_summaries=(ChainSummary("A", 64, 912),),
             residue_count=64,
             ligand_count=0,
-            atom_count=505,
-            hydrogen_atom_count=0,
+            atom_count=912,
+            hydrogen_atom_count=407,
             component_counts=tuple(
                 sorted(
                     {
@@ -53,7 +53,7 @@ REPRESENTATIVE_CASES: dict[str, RepresentativeCase] = {
             ),
             first_residue="ATOM:VAL:A:1",
             last_residue="ATOM:HIS:A:64",
-            semantic_digest="659a2fa8b5a1945ddf4fd5526de86a1bc85f8f667aad99f1d4cf4bab58fc72c7",
+            semantic_digest="a15d0caaa77aa49811f7537886a2d0619bfc0a66939be0dbdeec9dafee436c24",
         ),
     ),
     "1aho-hydrogen-default": RepresentativeCase(
@@ -92,7 +92,7 @@ REPRESENTATIVE_CASES: dict[str, RepresentativeCase] = {
             ),
             first_residue="ATOM:VAL:A:1",
             last_residue="ATOM:HIS:A:64",
-            semantic_digest="9575d35becf62338c6a60047d6ae4f7343dff3f4f8d14059363fa33afc3e3a2a",
+            semantic_digest="e1466b3100f6175e1692dd05bd9f0879bb320ef38dd57556ee2429eff2c145bc",
         ),
         hydrogen_direct_summary=StructureSummary(
             chain_ids=("A",),
@@ -128,7 +128,7 @@ REPRESENTATIVE_CASES: dict[str, RepresentativeCase] = {
             ),
             first_residue="ATOM:VAL:A:1",
             last_residue="ATOM:HIS:A:64",
-            semantic_digest="2a3a6034e73e16f4f11377f112b295377e4dd2704621b40108d5690a557d9425",
+            semantic_digest="6f671178de95fe9e048462c3a17624e7e5b64b579346fd6ba07ef4cb7bac902c",
         ),
     ),
     "1cjc-heavy-keep-ligand": RepresentativeCase(
@@ -248,7 +248,7 @@ REPRESENTATIVE_CASES: dict[str, RepresentativeCase] = {
             ),
             first_residue="ATOM:THR:A:6",
             last_residue="ATOM:HIS:A:460",
-            semantic_digest="081fcdff10d3cc9996152dfda5343d1a0a30ff33c627f64030ea630edaa1366f",
+            semantic_digest="ec186ab04122144e25472b6fe9adf03f245e97b36b3565a9ae246b6408ff2214",
         ),
         hydrogen_direct_summary=StructureSummary(
             chain_ids=("A",),
@@ -286,7 +286,7 @@ REPRESENTATIVE_CASES: dict[str, RepresentativeCase] = {
             ),
             first_residue="ATOM:THR:A:6",
             last_residue="ATOM:HIS:A:460",
-            semantic_digest="ef16a9b642730b0b18a896b1bc1aabadffe41f7f763bd93797004998aa30dc1c",
+            semantic_digest="c75774a055d7e92282c28b544eab94dc32fbd51198862934b988656cf015c027",
         ),
     ),
     "1afc-hydrogen-his-protonated": RepresentativeCase(
@@ -335,7 +335,7 @@ REPRESENTATIVE_CASES: dict[str, RepresentativeCase] = {
             ),
             first_residue="ATOM:LYS:A:10",
             last_residue="ATOM:PRO:H:136",
-            semantic_digest="78fbb1ffe8bd4f5bf76431262d907a4287886efd345d9e532bcd3d11cfa90770",
+            semantic_digest="4cecd824a858fb3e8815501ed36f767fc3d376ff353bb1e36f4f7fee1df8044c",
         ),
         protonate_histidines=True,
         hydrogen_direct_summary=StructureSummary(
@@ -382,7 +382,7 @@ REPRESENTATIVE_CASES: dict[str, RepresentativeCase] = {
             ),
             first_residue="ATOM:LYS:A:10",
             last_residue="ATOM:PRO:H:136",
-            semantic_digest="cac367292dea663d8a1f195871062493db7c2eaa5588f2080d2b5ad67d0da631",
+            semantic_digest="ae03f5d060b2305d4f5e8e9c59f71ab2ac30b44b753f6cd35edcd0f5e04440b9",
         ),
     ),
 }

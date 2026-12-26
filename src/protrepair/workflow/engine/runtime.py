@@ -589,6 +589,9 @@ def execute_iterative_workflow(
             polymer_preparation=planning_session.observed_polymer_preparation(
                 runtime_state
             ),
+            prefer_mmff_hydrogen_orientations=(
+                transform_requests.prefer_mmff_hydrogen_orientations
+            ),
         )
         for proposal in proposal_batch:
             transformer = proposal.transformer

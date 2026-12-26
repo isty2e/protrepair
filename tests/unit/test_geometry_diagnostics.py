@@ -25,6 +25,7 @@ from protrepair.chemistry import (
 )
 from protrepair.chemistry.restraint.template import (
     AngleRestraintTarget,
+    BondRestraintTarget,
     ResidueRestraintTemplate,
 )
 from protrepair.chemistry.standard.components import build_standard_component_library
@@ -33,6 +34,7 @@ from protrepair.diagnostics import (
     detect_heavy_geometry,
 )
 from protrepair.diagnostics.geometry import (
+    assess_heavy_geometry,
     bond_angle_degrees,
     severe_intrinsic_geometry_residues,
 )
@@ -339,8 +341,46 @@ def test_detect_heavy_geometry_uses_standard_restraint_angle_targets() -> None:
     )
 
 
-def test_detect_heavy_geometry_uses_bundled_nonstandard_restraints_by_default() -> None:
-    """Bundled nonstandard residues should use packaged restraint targets by default."""
+def test_mixed_dictionary_only_grades_terms_with_uncertainty() -> None:
+    residue = build_residue(
+        component_id="ALA",
+        residue_id=ResidueId("A", 1),
+        atoms=(
+            atom_payload("N", "N", Vec3(0.0, 1.45, 0.0)),
+            atom_payload("CA", "C", Vec3(0.0, 0.0, 0.0)),
+            atom_payload("C", "C", Vec3(1.51, 0.0, 0.0)),
+            atom_payload("CB", "C", Vec3(0.0, 0.0, 2.2)),
+        ),
+    )
+    unscaled = BondRestraintTarget("N", "CA", 1.55)
+    scaled = BondRestraintTarget("CA", "C", 1.61, 0.01)
+    angle = AngleRestraintTarget("C", "CA", "N", 110.0)
+    template = ResidueRestraintTemplate(
+        "ALA",
+        (unscaled, scaled, BondRestraintTarget("C", "O", 1.23)),
+        (angle, AngleRestraintTarget("CB", "CA", "N", 110.0, 1.0)),
+    )
+    report, (coverage,) = assess_heavy_geometry(
+        build_structure((residue,)),
+        component_library=build_standard_component_library(),
+        restraint_library=RestraintLibrary(templates={"ALA": template}),
+    )
+
+    assert report.restraint_backed_outlier_count() == 2
+    assert report.fallback_outlier_count() == 1
+    assert {
+        frozenset((b.atom_name_1, b.atom_name_2)): b.restraint_backed
+        for b in report.bond_length_outliers
+    } == {
+        frozenset(("CA", "C")): True,
+        frozenset(("CA", "CB")): False,
+    }
+    assert coverage.unmeasured_terms == (("C", "O"),)
+    assert len(coverage.measured_targets) == 4
+    assert dict(coverage.ungraded_measurements) == {unscaled: 1.45, angle: 90.0}
+
+
+def test_bundled_ideal_coordinates_are_measured_without_implying_precision() -> None:
 
     structure = build_structure(
         (
@@ -361,16 +401,16 @@ def test_detect_heavy_geometry_uses_bundled_nonstandard_restraints_by_default() 
         )
     )
 
-    report = detect_heavy_geometry(
+    report, (coverage,) = assess_heavy_geometry(
         structure,
         component_library=build_default_component_library(),
     )
 
-    assert any(
-        {outlier.atom_name_1, outlier.atom_name_2} == {"CG", "SE"}
-        and outlier.component_id == "MSE"
-        and outlier.tolerance_angstrom < 0.25
-        for outlier in report.bond_length_outliers
+    assert not report.restraint_backed_outlier_count()
+    target = coverage.reference.bond_target("CG", "SE")
+    assert target is not None
+    assert dict(coverage.ungraded_measurements)[target] == pytest.approx(
+        (1.7**2 + 0.3**2) ** 0.5
     )
 
 
@@ -488,10 +528,9 @@ def test_detect_heavy_geometry_reports_unknown_fallback_bond_radii_once() -> Non
     assert "C1" in message
 
 
-def test_detect_heavy_geometry_accepts_external_ingested_restraints(
+def test_external_ideal_coordinates_remain_visible_without_a_grade(
     tmp_path: Path,
 ) -> None:
-    """Externally ingested CCD assets should provide audit targets when supplied."""
 
     cif_path = tmp_path / "custom-components.cif"
     cif_path.write_text(
@@ -550,17 +589,17 @@ def test_detect_heavy_geometry_accepts_external_ingested_restraints(
         )
     )
 
-    report = detect_heavy_geometry(
+    report, (coverage,) = assess_heavy_geometry(
         structure,
         component_library=component_library,
         restraint_library=restraint_library,
     )
 
-    assert any(
-        {outlier.atom_name_1, outlier.atom_name_2} == {"CB", "SG"}
-        and outlier.component_id == "NSX"
-        and outlier.tolerance_angstrom < 0.25
-        for outlier in report.bond_length_outliers
+    assert not report.restraint_backed_outlier_count()
+    target = coverage.reference.bond_target("CB", "SG")
+    assert target is not None
+    assert dict(coverage.ungraded_measurements)[target] == pytest.approx(
+        (1.315**2 + 0.092**2) ** 0.5
     )
 
 

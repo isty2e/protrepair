@@ -5,15 +5,68 @@ from collections.abc import Collection
 import numpy as np
 import numpy.typing as npt
 
+from protrepair.chemistry.microstate.polymer import PolymerMicrostateSite
 from protrepair.geometry import RigidTransform, Vec3
+from protrepair.structure import AtomRef, ProteinStructure
 from protrepair.structure.geometry import AtomGeometry
 from protrepair.transformer.completion.fragment_matching import ResidueFragmentMatch
 from protrepair.transformer.completion.policies import OrphanFragmentPolicy
 from protrepair.transformer.completion.shared.domain import CompletionResiduePayload
+from protrepair.transformer.completion.shared.peptide_attachment import neighbors
 
 FRAGMENT_REPAIR_ANCHOR_ATOM_NAMES: tuple[str, ...] = ("N", "CA", "C", "O")
 FloatArray = npt.NDArray[np.float64]
 MAX_SALVAGE_ALIGNMENT_RMSD = 0.35
+
+
+def applicable_fragment_policy(
+    source: ProteinStructure,
+    match: ResidueFragmentMatch,
+    requested: OrphanFragmentPolicy,
+) -> OrphanFragmentPolicy:
+    """Keep the fragment fixed when a local trial cannot carry its attachments.
+
+    Parameters
+    ----------
+    source : ProteinStructure
+        Full carrier before projection into a single chain.
+    match : ResidueFragmentMatch
+        Present fragments in the targeted residue.
+    requested : OrphanFragmentPolicy
+        Permitted treatment of disconnected template atoms.
+
+    Returns
+    -------
+    OrphanFragmentPolicy
+        Policy for both trial pruning and subsequent rigid reattachment.
+    """
+    if requested is OrphanFragmentPolicy.PRESERVE or not match.has_missing_atoms():
+        return requested
+    orphan = match.orphan_atom_names(
+        preferred_anchor_atom_names=FRAGMENT_REPAIR_ANCHOR_ATOM_NAMES
+    )
+    if not orphan:
+        return requested
+
+    residue = match.residue
+    refs = {AtomRef(residue.residue_id, name) for name in orphan}
+    observation = source.provenance.ingress.observation
+    if observation is not None and observation.has_unresolved_polymer_boundary(
+        refs, assumes_free_end=False
+    ):
+        return OrphanFragmentPolicy.PRESERVE
+    if any(other not in refs for ref in refs for other, _ in neighbors(source, ref)):
+        return OrphanFragmentPolicy.PRESERVE
+
+    # Polymer H often have no explicit bond. They are fixed even on REBUILD.
+    aliases = match.template.polymer_hydrogen_parent_aliases()
+    for atom in residue.atom_sites:
+        if (
+            atom.is_hydrogen()
+            and aliases.get(PolymerMicrostateSite.hydrogen_slot_name(atom)) in orphan
+        ):
+            return OrphanFragmentPolicy.PRESERVE
+    return requested
 
 
 def prepare_residue_for_fragment_repair(

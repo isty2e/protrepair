@@ -29,7 +29,7 @@ def skipped_geometry_placement_issue(
         severity=IssueSeverity.WARNING,
         message=(
             f"{residue.residue_id.display_token()} skipped geometry placement "
-            f"for {atom_summary} ({normalized_reason}); leaving those atoms absent"
+            f"for {atom_summary} ({normalized_reason}) in this placement attempt"
         ),
         residue_id=residue.residue_id,
         component_id=residue.component_id,

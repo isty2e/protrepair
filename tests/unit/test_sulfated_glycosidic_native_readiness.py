@@ -68,7 +68,7 @@ def sulfated_local_context() -> tuple[ProteinStructure, tuple[AtomRef, ...]]:
         atoms,
         binding=ManualContinuousRelaxationBinding(ContinuousRelaxationForceField.MMFF),
     )
-    staged, _ = repair_stage._apply_local_refinement_prerequisites(
+    staged, _, _ = repair_stage._apply_local_refinement_prerequisites(
         TransformationResult(result.structure, (), ()),
         local_refinement=directive,
         component_library=build_default_component_library(),

@@ -1,5 +1,7 @@
 """Unit tests for the RDKit local refinement specialization."""
 
+from pathlib import Path
+
 import pytest
 from tests.support.canonical_builders import (
     atom_payload,
@@ -38,8 +40,10 @@ from protrepair.chemistry.restraint.template import (
     ResidueRestraintTemplate,
 )
 from protrepair.diagnostics import ValidationIssueKind
+from protrepair.diagnostics.geometry import detect_heavy_geometry
 from protrepair.errors import RdkitUnavailableError, RefinementError
 from protrepair.geometry import Vec3
+from protrepair.io import read_structure
 from protrepair.structure import ProteinStructure
 from protrepair.structure.labels import (
     AtomRef,
@@ -52,10 +56,12 @@ from protrepair.transformer.artifacts import (
     MovedAtomDelta,
     StructureDelta,
 )
+from protrepair.transformer.completion.hydrogen import add_hydrogens
 from protrepair.transformer.continuous.settings import (
     ContinuousRelaxationConfig,
     ContinuousRelaxationForceField,
 )
+from protrepair.transformer.continuous.shared import apply_position_updates
 from protrepair.transformer.local import (
     DirectRegionTransformationSpec,
     LocalScopeSpec,
@@ -194,6 +200,210 @@ def test_public_local_result_preserves_actual_native_return(
     )
     assert len(native_returns) == 2
     assert repeated.relaxation_executions[0] is not execution
+
+
+@pytest.fixture(scope="module")
+def carboxylate_start() -> ProteinStructure:
+    source = read_structure(
+        Path("tests/fixtures/pdb/span-reconstruction/1ubq.pdb")
+    ).without_waters()
+    return add_hydrogens(
+        source, component_library=build_default_component_library()
+    ).structure
+
+
+@pytest.mark.parametrize(
+    "energy", ("native", "uphill", "flat", "nonfinite", "unavailable")
+)
+def test_only_a_downhill_displacement_can_replace_a_rejected_endpoint(
+    carboxylate_start: ProteinStructure,
+    monkeypatch: pytest.MonkeyPatch,
+    energy: str,
+) -> None:
+    target = AtomRef(ResidueId("A", 34), "OE2")
+    index = carboxylate_start.constitution.atom_index(target)
+    original_builder = continuous_rdkit.build_rdkit_force_field
+    endpoints: list[Vec3] = []
+    readings: list[float] = []
+
+    def observed_builder(molecule, **kwargs):
+        field = original_builder(molecule, **kwargs)
+        slot = kwargs["rdkit_atom_index_by_structure_atom_index"][index]
+
+        class ObservedField:
+            def Initialize(self):
+                return field.Initialize()
+
+            def Minimize(self, *, maxIts):
+                status = field.Minimize(maxIts=maxIts)
+                endpoints.append(
+                    Vec3.from_iterable(molecule.GetConformer().GetAtomPosition(slot))
+                )
+                return status
+
+            def CalcEnergy(self, positions):
+                value = field.CalcEnergy(positions)
+                readings.append(value)
+                if len(readings) == 1 or energy == "native":
+                    return value
+                if energy == "unavailable":
+                    raise RuntimeError("energy evaluation failed")
+                if energy == "nonfinite":
+                    return float("-inf")
+                return readings[0] + (1.0 if energy == "uphill" else 0.0)
+
+        return ObservedField()
+
+    monkeypatch.setattr(continuous_rdkit, "build_rdkit_force_field", observed_builder)
+    result = transform_local_region(
+        carboxylate_start,
+        DirectRegionTransformationSpec(
+            scope_spec=LocalScopeSpec.from_atoms((target,)),
+            force_field=ContinuousRelaxationForceField.UFF,
+        ),
+        component_library=build_default_component_library(),
+    )
+    (endpoint,) = endpoints
+    (execution,) = result.relaxation_executions
+    assert len(readings) > 1
+    assert execution.movable_scope.atom_refs == (target,)
+    step = result.shortened_step
+    failures = [
+        issue
+        for issue in result.issues
+        if issue.kind is ValidationIssueKind.REFINEMENT_ATTEMPT_FAILED
+    ]
+    assert bool(failures) == (energy in {"nonfinite", "unavailable"})
+    if energy != "native":
+        assert step is None
+        assert not result.delta.moved_atoms
+        assert result.refined_structure == carboxylate_start
+        assert any(
+            i.kind is ValidationIssueKind.REFINEMENT_REJECTED for i in result.issues
+        )
+        return
+
+    assert step is not None and step.execution is execution
+    assert 0 < step.fraction < 1
+    assert step.energy_change == pytest.approx(readings[-1] - readings[0])
+    assert step.energy_change < 0
+    start = carboxylate_start.geometry.position(index)
+    final = result.refined_structure.geometry.position(index)
+    assert tuple(final) == pytest.approx(
+        tuple(a + step.fraction * (b - a) for a, b in zip(start, endpoint, strict=True))
+    )
+    assert result.delta.moved_atoms == (MovedAtomDelta(index, index),)
+    assert result.refined_structure.constitution == carboxylate_start.constitution
+    assert result.refined_structure.topology == carboxylate_start.topology
+
+
+def _direct_endpoint(
+    monkeypatch: pytest.MonkeyPatch, index: AtomIndex, endpoint: Vec3
+) -> None:
+    """Control only the native displacement and its downhill direction."""
+
+    def directed_field(molecule, **kwargs):
+        slot = kwargs["rdkit_atom_index_by_structure_atom_index"][index]
+
+        class Field:
+            def Initialize(self) -> None:
+                pass
+
+            def Minimize(self, *, maxIts: int) -> int:
+                molecule.GetConformer().SetAtomPosition(slot, tuple(endpoint))
+                return 0
+
+            def CalcEnergy(self, xyz: list[float]) -> float:
+                point = Vec3.from_iterable(xyz[3 * slot : 3 * slot + 3])
+                return point.distance_to(endpoint) ** 2
+
+        return Field()
+
+    monkeypatch.setattr(continuous_rdkit, "build_rdkit_force_field", directed_field)
+
+
+@pytest.mark.parametrize("scale", [1, 2])
+def test_clash_relief_can_retain_the_same_mild_bond_finding_at_full_or_half_step(
+    scale: int, carboxylate_start: ProteinStructure, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    library = build_default_component_library()
+    target = AtomRef(ResidueId("A", 34), "OE2")
+    atom_index = carboxylate_start.constitution.atom_index
+    index = atom_index(target)
+    # OE2 clears HD2 after one increment. A second increment hits HE2.
+    source = apply_position_updates(
+        carboxylate_start,
+        moved_positions={
+            atom_index(AtomRef(ResidueId("A", 13), "HD2")): Vec3(36.392, 37.262, 8.106),
+            atom_index(AtomRef(ResidueId("A", 11), "HE2")): Vec3(
+                38.726, 37.346, 10.141
+            ),
+        },
+    )
+    start = source.geometry.position(index)
+    delta = (0.024, 0.003, 0.087)
+    _direct_endpoint(monkeypatch, index, start.with_offset(*(scale * x for x in delta)))
+    result = transform_local_region(
+        source,
+        DirectRegionTransformationSpec(
+            scope_spec=LocalScopeSpec.from_atoms((target,)),
+            force_field=ContinuousRelaxationForceField.UFF,
+        ),
+        component_library=library,
+    )
+    step = result.shortened_step
+    assert (step.fraction if step else 1) == 1 / scale
+    final = result.refined_structure
+    assert tuple(final.geometry.position(index)) == pytest.approx(
+        tuple(start.with_offset(*delta))
+    )
+    report = detect_heavy_geometry(
+        final, component_library=library, residue_ids=(target.residue_id,)
+    )
+    (bond,) = report.bond_length_outliers
+    assert bond.restraint_backed and bond.deviation_angstrom() == pytest.approx(
+        0.083, abs=0.001
+    )
+
+
+@pytest.mark.parametrize("near_h", (False, True))
+def test_shorter_step_cannot_trade_an_oxygen_clash_for_an_h_h_clash(
+    near_h: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = build_toy_structure()
+    ref = AtomRef(ResidueId("A", 1), "H1")
+    index = source.constitution.atom_index(ref)
+    ligand = ResidueId("L", 1)
+    # All three shorter moves clear O1, but H2 on the near side blocks all three.
+    positions = {
+        "O1": Vec3(1.61, 2.22, 0.0),
+        "H2": Vec3(1.48, 1.33 if near_h else 3.11, 0.55),
+        "H3": Vec3(2.50, 2.40, 0.0),
+    }
+    start = apply_position_updates(
+        source,
+        moved_positions={
+            source.constitution.atom_index(AtomRef(ligand, name)): point
+            for name, point in positions.items()
+        },
+    )
+
+    _direct_endpoint(monkeypatch, index, Vec3(0.8, 0.6, 0.0))
+    result = transform_local_region(
+        start,
+        DirectRegionTransformationSpec(
+            scope_spec=LocalScopeSpec.from_atoms((ref,)),
+            force_field=ContinuousRelaxationForceField.UFF,
+        ),
+        component_library=build_toy_component_library(),
+    )
+    if near_h:
+        assert result.refined_structure == start
+        assert result.shortened_step is None
+    else:
+        assert result.shortened_step is not None
+        assert result.refined_structure.geometry.position(index) == Vec3(0.9, 0.3, 0.0)
 
 
 def test_rdkit_refinement_preserves_movable_and_fixed_hydrogen_isotopes() -> None:

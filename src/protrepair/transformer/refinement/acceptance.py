@@ -4,48 +4,27 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 
-from protrepair.chemistry.component.library import ComponentLibrary
-from protrepair.chemistry.restraint.library import RestraintLibrary
-from protrepair.diagnostics.clashes import (
-    ClashDetectionBasis,
-    ClashPolicy,
-    StericClash,
-    prepare_clash_detection_basis,
-)
+from protrepair.diagnostics.clashes import StericClash
 from protrepair.diagnostics.events import ValidationIssue
-from protrepair.diagnostics.geometry import BondLengthOutlier, detect_heavy_geometry
-from protrepair.diagnostics.junction_geometry import (
-    FocusedContacts,
-    assess_focused_contacts,
-)
-from protrepair.diagnostics.kinds import (
-    IssueSeverity,
-    ValidationIssueKind,
-)
-from protrepair.diagnostics.near_covalent import (
-    NearCovalentContact,
-    NearCovalentContactPolicy,
-)
-from protrepair.diagnostics.parser_readability import (
-    measure_rdkit_no_conect_sanitize_readability_metrics,
-)
-from protrepair.diagnostics.stereochemistry import detect_sidechain_stereochemistry
-from protrepair.io.pdb_projection import RDKitNoConectPDBBlockProjector
-from protrepair.scope import (
-    AtomSetScope,
-    ResidueSetScope,
-    Scope,
-    coarsen_atom_scope_to_residue_scope,
-)
-from protrepair.structure.aggregate import ProteinStructure
+from protrepair.diagnostics.geometry import BondAngleOutlier, BondLengthOutlier
+from protrepair.diagnostics.kinds import IssueSeverity, ValidationIssueKind
+from protrepair.diagnostics.near_covalent import NearCovalentContact
+from protrepair.errors import RefinementError
+from protrepair.scope import Scope
+from protrepair.structure import ProteinStructure
 from protrepair.structure.labels import ResidueId
-from protrepair.structure.snapshot import ProteinStructureSnapshot
 from protrepair.transformer.artifacts import RegionTransformationResult
+from protrepair.transformer.completion.shared.peptide_attachment import (
+    PreparedHydrogenFrame,
+)
+from protrepair.transformer.refinement.observations import (
+    ProductEvidence,
+    RefinementObservations,
+    refinement_focus_residue_ids,
+)
+from protrepair.transformer.refinement.result import ShortenedStep
 
 SEVERE_RESTRAINT_BACKED_BOND_LENGTH_DEVIATION_ANGSTROM = 0.20
-
-# Contact coverage is independent of the executing force-field model.
-DEFAULT_REFINEMENT_CLASH_POLICY = ClashPolicy(include_ligands=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -205,13 +184,33 @@ class RefinementAcceptanceVerdict(str, Enum):
 
 @dataclass(frozen=True, slots=True)
 class AssessedRefinementResult:
-    """Executed refinement result plus assessment metrics and verdict."""
+    """A trial and the decision against its own fallback.
+
+    Parameters
+    ----------
+    executed_result : RegionTransformationResult
+        Pose measured for this verdict.
+    before_metrics : RefinementAcceptanceMetrics
+        Fallback observations.
+    after_metrics : RefinementAcceptanceMetrics
+        Trial observations in the same scope.
+    verdict : RefinementAcceptanceVerdict
+        Whether the trial is eligible for selection.
+    rejection_issue : ValidationIssue or None
+        Reason for retaining the fallback.
+    shortened_step : ShortenedStep or None
+        Origin of a shorter move that passed the checks.
+    scoring_errors : tuple of RefinementError
+        Failed displacement evaluations, independent of the selected pose.
+    """
 
     executed_result: RegionTransformationResult
     before_metrics: RefinementAcceptanceMetrics
     after_metrics: RefinementAcceptanceMetrics
     verdict: RefinementAcceptanceVerdict
     rejection_issue: ValidationIssue | None = None
+    shortened_step: ShortenedStep | None = None
+    scoring_errors: tuple[RefinementError, ...] = ()
 
     def accepted_metrics(self) -> RefinementAcceptanceMetrics:
         """Return the metrics of the final accepted materialized outcome."""
@@ -228,54 +227,30 @@ class AssessedRefinementResult:
 
 
 def assess_refinement_result(
-    snapshot: ProteinStructureSnapshot,
     selected_scope: Scope,
-    component_library: ComponentLibrary,
-    restraint_library: RestraintLibrary,
-    result: RegionTransformationResult,
-    *,
-    clash_basis: ClashDetectionBasis | None = None,
-) -> AssessedRefinementResult:
-    """Return assessed execution output without materializing fallback structure."""
-
-    before_metrics = measure_refinement_acceptance_metrics_for_scope(
-        snapshot.structure,
-        selected_scope=selected_scope,
-        component_library=component_library,
-        restraint_library=restraint_library,
-        clash_basis=clash_basis,
-    )
-    return assess_refinement_result_with_before_metrics(
-        selected_scope,
-        component_library,
-        restraint_library,
-        result,
-        before_metrics=before_metrics,
-        clash_basis=clash_basis,
-    )
-
-
-def assess_refinement_result_with_before_metrics(
-    selected_scope: Scope,
-    component_library: ComponentLibrary,
-    restraint_library: RestraintLibrary,
     result: RegionTransformationResult,
     *,
     before_metrics: RefinementAcceptanceMetrics,
-    clash_basis: ClashDetectionBasis | None = None,
-    pdb_block_projector: RDKitNoConectPDBBlockProjector | None = None,
+    after_metrics: RefinementAcceptanceMetrics,
 ) -> AssessedRefinementResult:
-    """Return assessed execution output using precomputed fallback metrics."""
+    """Decide whether to adopt a trial using the supplied comparison.
 
-    focus_residue_ids = frozenset(_focus_residue_ids(selected_scope))
-    after_metrics = measure_refinement_acceptance_metrics(
-        result.refined_structure,
-        focus_residue_ids=focus_residue_ids,
-        component_library=component_library,
-        restraint_library=restraint_library,
-        clash_basis=clash_basis,
-        pdb_block_projector=pdb_block_projector,
-    )
+    Parameters
+    ----------
+    selected_scope : Scope
+        Proposal scope for attributing a rejection.
+    result : RegionTransformationResult
+        Executed trial to retain alongside the verdict.
+    before_metrics : RefinementAcceptanceMetrics
+        Fallback metrics for the proposal.
+    after_metrics : RefinementAcceptanceMetrics
+        Trial metrics under the same observation query.
+
+    Returns
+    -------
+    AssessedRefinementResult
+        Verdict, both sets of metrics and any rejection issue.
+    """
     if not refinement_metrics_rejected(before_metrics, after_metrics):
         return AssessedRefinementResult(
             executed_result=result,
@@ -297,94 +272,79 @@ def assess_refinement_result_with_before_metrics(
     )
 
 
-def measure_refinement_acceptance_metrics(
-    structure: ProteinStructure,
-    *,
-    focus_residue_ids: frozenset[ResidueId],
-    component_library: ComponentLibrary,
-    restraint_library: RestraintLibrary,
-    clash_basis: ClashDetectionBasis | None = None,
-    pdb_block_projector: RDKitNoConectPDBBlockProjector | None = None,
-) -> RefinementAcceptanceMetrics:
-    """Return clash and geometry metrics over one selected residue region."""
+def coordinate_trial_refusal(
+    parent: ProteinStructure,
+    result: RegionTransformationResult,
+) -> ValidationIssue | None:
+    """Reject graph edits before using a pose with the parent's bound queries."""
+    trial = result.refined_structure
+    delta = result.delta
+    if (
+        trial.constitution != parent.constitution
+        or trial.topology != parent.topology
+        or delta.created_atom_indices
+        or delta.deleted_atom_indices
+        or delta.created_residue_indices
+        or delta.deleted_residue_indices
+        or delta.atom_element_rewrites
+        or delta.atom_formal_charge_rewrites
+        or delta.residue_identity_rewrites
+        or delta.residue_topology_rewrites
+        or delta.bond_topology_rewrites
+    ):
+        return product_rejection("the coordinate trial changed the molecular graph")
+    return None
 
-    metrics, _ = measure_refinement_with_contacts(
-        structure,
-        focus_residue_ids=focus_residue_ids,
-        component_library=component_library,
-        restraint_library=restraint_library,
-        clash_basis=clash_basis,
-        pdb_block_projector=pdb_block_projector,
+
+def product_rejection(reason: str) -> ValidationIssue:
+    """Attribute a product-level refusal without implying a focus-only failure."""
+    return ValidationIssue(
+        kind=ValidationIssueKind.REFINEMENT_REJECTED,
+        severity=IssueSeverity.WARNING,
+        message=f"Local refinement result rejected: {reason}",
     )
-    return metrics
 
 
-def measure_refinement_with_contacts(
-    structure: ProteinStructure,
-    *,
-    focus_residue_ids: frozenset[ResidueId],
-    component_library: ComponentLibrary,
-    restraint_library: RestraintLibrary,
-    clash_basis: ClashDetectionBasis | None = None,
-    pdb_block_projector: RDKitNoConectPDBBlockProjector | None = None,
-) -> tuple[RefinementAcceptanceMetrics, FocusedContacts]:
-    """Measure a pose once and keep the focused evidence alongside the score.
+def frame_refusal(
+    trial: ProteinStructure, frames: tuple[PreparedHydrogenFrame, ...]
+) -> ValidationIssue | None:
+    """Keep every retained H attachment bound by the checked preparation."""
+    for bound in frames:
+        if conflict := bound.conflict(trial):
+            return product_rejection(f"{bound.residue_id.display_token()}: {conflict}")
+    return None
+
+
+def refinement_acceptance_metrics(
+    observations: RefinementObservations,
+) -> RefinementAcceptanceMetrics:
+    """Project a pose's observations onto the current acceptance criteria.
 
     Parameters
     ----------
-    structure : ProteinStructure
-        Current trial or parent pose.
-    focus_residue_ids : frozenset of ResidueId
-        Score contacts touching these residues against the full pocket.
-    component_library : ComponentLibrary
-        Chemistry for the contact and geometry checks.
-    restraint_library : RestraintLibrary
-        Reference values for bonded geometry.
-    clash_basis : ClashDetectionBasis or None
-        Reuse compatible chemistry and pair policy, or prepare the default.
-    pdb_block_projector : RDKitNoConectPDBBlockProjector or None
-        Optional reusable projection for the whole-structure parser check.
+    observations : RefinementObservations
+        Local diagnostics and whole-structure parser evidence for one pose.
 
     Returns
     -------
-    tuple[RefinementAcceptanceMetrics, FocusedContacts]
-        Score inputs and the corresponding steric, near-covalent and junction
-        observations, including bonds outside the contact search radius.
+    RefinementAcceptanceMetrics
+        Comparable quantities and the severe bond findings used in rejections.
+
+    Raises
+    ------
+    ValueError
+        The near-covalent search was omitted.
     """
-    if clash_basis is None:
-        clash_basis = prepare_clash_detection_basis(
-            structure,
-            component_library=component_library,
-            policy=DEFAULT_REFINEMENT_CLASH_POLICY,
-        )
-    observed = assess_focused_contacts(
-        structure,
-        component_library=component_library,
-        focus_residue_ids=focus_residue_ids,
-        clash_basis=clash_basis,
-        proximity=NearCovalentContactPolicy(),
-    )
+    observed = observations.contacts
+    if observed.near_covalent is None:
+        raise ValueError("refinement requires a near-covalent search")
+
+    geometry_report = observations.geometry
+    rdkit_readability_metrics = observations.parser
     focus_clashes = observed.steric.raw_report().clashes
-    assert observed.near_covalent is not None
     near_covalent_contacts = observed.near_covalent.contacts
 
-    geometry_report = detect_heavy_geometry(
-        structure,
-        component_library=component_library,
-        restraint_library=restraint_library,
-        residue_ids=focus_residue_ids,
-    )
-    stereochemistry_report = detect_sidechain_stereochemistry(
-        structure,
-        component_library=component_library,
-        residue_ids=focus_residue_ids,
-    )
-    rdkit_readability_metrics = measure_rdkit_no_conect_sanitize_readability_metrics(
-        structure.without_waters(),
-        component_library=component_library,
-        pdb_block_projector=pdb_block_projector,
-    )
-    metrics = RefinementAcceptanceMetrics(
+    return RefinementAcceptanceMetrics(
         focus_quality=FocusRefinementQualityMetrics(
             clash_count=len(focus_clashes),
             geometry_outlier_count=(
@@ -412,7 +372,9 @@ def measure_refinement_with_contacts(
             total_near_covalent_overlap_angstrom=(
                 _total_contact_overlap_angstrom(near_covalent_contacts)
             ),
-            stereochemistry_violation_count=len(stereochemistry_report.violations),
+            stereochemistry_violation_count=len(
+                observations.stereochemistry.violations
+            ),
         ),
         parser_compatibility=WholeStructureParserCompatibilityMetrics(
             rdkit_sanitize_readable=rdkit_readability_metrics.sanitize_readable,
@@ -424,7 +386,6 @@ def measure_refinement_with_contacts(
             ),
         ),
     )
-    return metrics, observed
 
 
 def _worst_contact_overlap_angstrom(
@@ -569,6 +530,134 @@ def _focus_metrics_order_key(
     )
 
 
+def _length_key(
+    bond: BondLengthOutlier,
+) -> tuple[ResidueId, str, str, str, float, float, bool]:
+    left, right = sorted((bond.atom_name_1, bond.atom_name_2))
+    return (
+        bond.residue_id,
+        bond.component_id,
+        left,
+        right,
+        bond.expected_distance_angstrom,
+        bond.tolerance_angstrom,
+        bond.restraint_backed,
+    )
+
+
+def _angle_key(
+    angle: BondAngleOutlier,
+) -> tuple[ResidueId, str, str, str, str, float, float, bool]:
+    left, right = sorted((angle.atom_name_1, angle.atom_name_2))
+    return (
+        angle.residue_id,
+        angle.component_id,
+        left,
+        angle.center_atom_name,
+        right,
+        angle.minimum_angle_degrees,
+        angle.maximum_angle_degrees,
+        angle.restraint_backed,
+    )
+
+
+class BondOutlierPolicy(Enum):
+    """When a new or worsened bond length finding can remain in a product."""
+
+    PRESERVE = "preserve"
+    TRADE_FOR_CLASH_REDUCTION = "trade_for_clash_reduction"
+
+    def allows(self, bond: BondLengthOutlier, *, clash_improved: bool) -> bool:
+        """Limit the trade to graded, non-severe length findings."""
+        return (
+            self is BondOutlierPolicy.TRADE_FOR_CLASH_REDUCTION
+            and clash_improved
+            and bond.restraint_backed
+            and bond.deviation_angstrom()
+            < SEVERE_RESTRAINT_BACKED_BOND_LENGTH_DEVIATION_ANGSTROM
+        )
+
+
+def _increased(previous: float, current: float) -> bool:
+    # Rigid turns preserve distances and angles up to roundoff. Apply this
+    # comparison to matched measurements, never to the diagnostic thresholds.
+    return current > previous + 1.0e-9
+
+
+def product_regression(
+    before: ProductEvidence,
+    after: ProductEvidence,
+    *,
+    policy: BondOutlierPolicy = BondOutlierPolicy.TRADE_FOR_CLASH_REDUCTION,
+) -> str | None:
+    """Identify a regression on a specific center, measured term or atom pair.
+
+    Parameters
+    ----------
+    before, after : ProductEvidence
+        Parent and trial under the same chemistry and diagnostic rules.
+    policy : BondOutlierPolicy
+        Admission of length findings. Findings remain in the geometry report.
+
+    Returns
+    -------
+    str or None
+        A witness for rejection, or None when no comparison vetoes the trial.
+    """
+    lost = before.assessed - after.assessed
+    if lost:
+        return f"lost stereochemistry at {min(lost).display_token()}"
+    if new := after.violations - before.violations:
+        return f"new stereochemistry violation at {min(new).display_token()}"
+    if unavailable := after.unavailable - before.unavailable:
+        return f"lost contact coverage at {min(unavailable).display_token()}"
+    current = {row.residue_id: row for row in after.coverage}
+    for row in before.coverage:
+        other = current.get(row.residue_id)
+        if row.measured_targets and (
+            other is None
+            or other.component_id != row.component_id
+            or (
+                other.measured_targets != row.measured_targets
+                and not set(row.measured_targets).issubset(other.measured_targets)
+            )
+        ):
+            return f"lost geometry reference at {row.residue_id.display_token()}"
+
+    for pair, depth in after.overlaps.items():
+        if _increased(before.overlaps.get(pair, 0.0), depth):
+            names = " / ".join(r.display_token() for r in pair)
+            return f"new or worsened all-atom clash at {names}"
+    improved = any(
+        _increased(after.overlaps.get(pair, 0.0), depth)
+        for pair, depth in before.overlaps.items()
+    )
+
+    angles = {
+        _angle_key(a): a.deviation_degrees()
+        for a in before.geometry.bond_angle_outliers
+    }
+    for angle in after.geometry.bond_angle_outliers:
+        if _increased(angles.get(_angle_key(angle), -1), angle.deviation_degrees()):
+            return (
+                f"worsened angle at {angle.residue_id.display_token()} "
+                f"{angle.atom_name_1}-{angle.center_atom_name}-{angle.atom_name_2}"
+            )
+    lengths = {
+        _length_key(b): b.deviation_angstrom()
+        for b in before.geometry.bond_length_outliers
+    }
+    for bond in after.geometry.bond_length_outliers:
+        if _increased(
+            lengths.get(_length_key(bond), -1), bond.deviation_angstrom()
+        ) and not policy.allows(bond, clash_improved=improved):
+            return (
+                f"worsened bond at {bond.residue_id.display_token()} "
+                f"{bond.atom_name_1}-{bond.atom_name_2}"
+            )
+    return None
+
+
 def severe_bond_regressions(
     before_metrics: RefinementAcceptanceMetrics,
     after_metrics: RefinementAcceptanceMetrics,
@@ -588,25 +677,16 @@ def severe_bond_regressions(
         It does not establish that the parent bond was measured.
     """
 
-    def key(bond: BondLengthOutlier) -> tuple[ResidueId, str, str, str, float, float]:
-        left, right = sorted((bond.atom_name_1, bond.atom_name_2))
-        return (
-            bond.residue_id,
-            bond.component_id,
-            left,
-            right,
-            bond.expected_distance_angstrom,
-            bond.tolerance_angstrom,
-        )
-
     previous = {
-        key(bond): bond
+        _length_key(bond): bond
         for bond in before_metrics.focus_quality.severe_bond_length_outliers
     }
     changes = []
     for bond in after_metrics.focus_quality.severe_bond_length_outliers:
-        prior = previous.get(key(bond))
-        if prior is None or bond.deviation_angstrom() > prior.deviation_angstrom():
+        prior = previous.get(_length_key(bond))
+        if prior is None or _increased(
+            prior.deviation_angstrom(), bond.deviation_angstrom()
+        ):
             changes.append((prior, bond))
     return tuple(changes)
 
@@ -619,7 +699,7 @@ def refinement_rejected_issue(
 ) -> ValidationIssue:
     """Return one structured issue describing a rejected refinement result."""
 
-    referenced_residue_ids = _focus_residue_ids(selected_scope)
+    referenced_residue_ids = refinement_focus_residue_ids(selected_scope)
     residue_id = referenced_residue_ids[0] if len(referenced_residue_ids) == 1 else None
     before_focus = before_metrics.focus_quality
     after_focus = after_metrics.focus_quality
@@ -712,40 +792,4 @@ def refinement_rejected_issue(
         severity=IssueSeverity.INFO,
         residue_id=residue_id,
         message=message,
-    )
-
-
-def measure_refinement_acceptance_metrics_for_scope(
-    structure: ProteinStructure,
-    *,
-    selected_scope: Scope,
-    component_library: ComponentLibrary,
-    restraint_library: RestraintLibrary,
-    clash_basis: ClashDetectionBasis | None = None,
-    pdb_block_projector: RDKitNoConectPDBBlockProjector | None = None,
-) -> RefinementAcceptanceMetrics:
-    """Return acceptance metrics over one semantic refinement scope."""
-
-    return measure_refinement_acceptance_metrics(
-        structure,
-        focus_residue_ids=frozenset(_focus_residue_ids(selected_scope)),
-        component_library=component_library,
-        restraint_library=restraint_library,
-        clash_basis=clash_basis,
-        pdb_block_projector=pdb_block_projector,
-    )
-
-
-def _focus_residue_ids(selected_scope: Scope) -> tuple[ResidueId, ...]:
-    """Return focus residues implied by one local refinement selection scope."""
-
-    if isinstance(selected_scope, ResidueSetScope):
-        return selected_scope.residue_ids
-
-    if isinstance(selected_scope, AtomSetScope):
-        return coarsen_atom_scope_to_residue_scope(selected_scope).residue_ids
-
-    raise TypeError(
-        "refinement acceptance requires one residue- or atom-set scope, "
-        f"got {selected_scope.kind.value}"
     )

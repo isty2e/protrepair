@@ -25,6 +25,7 @@ from protrepair.geometry import GeometryPlacementError, Vec3
 from protrepair.structure.constitution import ResidueRole
 from protrepair.structure.geometry import AtomGeometry
 from protrepair.structure.labels import AtomRef, ResidueId
+from protrepair.structure.observation import StructureObservation
 from protrepair.transformer.polymer_microstate import (
     AminoAcidMicrostatePatch,
     MicrostateHydrogenPlacement,
@@ -61,8 +62,9 @@ def place_polymer_microstate_hydrogens(
         Source-compatible preparation preferences, not coordinate instructions.
     rebuild_existing : bool
         Regenerate selected H coordinates, including original H whose heavy anchors
-        have moved. False preserves current or original H coordinates and uses
-        them as anchors when adding missing H. Neither mode changes heavy atoms.
+        have moved. False preserves current H coordinates and reuses absent
+        H positions only while their attachment frame is unchanged. Explicit
+        site requests retain their own input-coordinate checks.
     retain_applied_choice : bool
         Preserve a previous choice at its original authority. False
         reapplies original evidence and preparation preferences instead.
@@ -229,14 +231,23 @@ def _place_site_hydrogens(
     missing = [
         (atom, parent) for atom, parent in identities if atom.name not in preserved
     ]
-    if (
-        resolution.basis is MicrostateSelectionBasis.REQUESTED
-        and missing
-        and resolution.observed_hydrogens
-    ):
+    observed = {h.hydrogen.atom_name for h in resolution.observed_hydrogens}
+    requested = resolution.basis is MicrostateSelectionBasis.REQUESTED
+    if missing and observed and (requested or not rebuild_existing):
         observation = context.site_observation(residue_id, site)
         assert observation is not None
-        original = {h.hydrogen for h in resolution.observed_hydrogens}
+        # An absent isotope can retain its identity without retaining its XYZ.
+        restorable = {
+            atom.name
+            for atom, parent in missing
+            if atom.name in observed
+            and (
+                requested
+                or _unchanged_attachment_frame(
+                    context, observation, site, AtomRef(residue_id, parent)
+                )
+            )
+        }
         placements += tuple(
             MicrostateHydrogenPlacement(
                 atom,
@@ -246,12 +257,10 @@ def _place_site_hydrogens(
                 ),
             )
             for atom, parent in missing
-            if AtomRef(residue_id, atom.name) in original
+            if atom.name in restorable
         )
         missing = [
-            (atom, parent)
-            for atom, parent in missing
-            if AtomRef(residue_id, atom.name) not in original
+            (atom, parent) for atom, parent in missing if atom.name not in restorable
         ]
     if missing:
         if Chem is None:
@@ -300,9 +309,45 @@ def _place_site_hydrogens(
     repositioned = (
         frozenset(atom.name for atom, _ in identities)
         if rebuild_existing
-        else frozenset()
+        else frozenset(atom.name for atom, _ in missing if atom.name in observed)
     )
     return placements, applied, repositioned
+
+
+def _unchanged_attachment_frame(
+    context: AminoAcidMicrostateContext,
+    observation: StructureObservation,
+    site: PolymerMicrostateSite,
+    parent: AtomRef,
+) -> bool:
+    """Compare the parent and its heavy neighbors, even on bond-free input."""
+    source = context.source
+    frame = {parent, *context.covalent_neighbors(parent)}
+    frame.update(
+        AtomRef(parent.residue_id, name)
+        for name in site.template.definition.bonded_atom_names(parent.atom_name)
+    )
+    for ref in frame:
+        current = source.constitution.resolve_atom_index(ref)
+        original = observation.constitution.resolve_atom_index(ref)
+        if current is None:
+            if (
+                original is not None
+                and not observation.constitution.atom_site_at(original).is_hydrogen()
+            ):
+                return False
+            continue
+        atom = source.constitution.atom_site_at(current)
+        if atom.is_hydrogen():
+            continue
+        if (
+            original is None
+            or observation.constitution.atom_site_at(original) != atom
+            or observation.geometry.position(original)
+            != source.geometry.position(current)
+        ):
+            return False
+    return True
 
 
 def _existing_geometry(
@@ -310,14 +355,7 @@ def _existing_geometry(
 ) -> AtomGeometry | None:
     source = context.source
     index = source.constitution.resolve_atom_index(atom_ref)
-    if index is not None:
-        return source.geometry.atom_geometry(index)
-    observation = source.provenance.local_chemistry_observation(atom_ref.residue_id)
-    if observation is not None:
-        index = observation.constitution.resolve_atom_index(atom_ref)
-        if index is not None:
-            return observation.geometry.atom_geometry(index)
-    return None
+    return None if index is None else source.geometry.atom_geometry(index)
 
 
 def _coordinate_stencil(

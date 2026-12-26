@@ -1,11 +1,15 @@
 """Coverage and residuals for the reference-backed bonded geometry goal."""
 
 from collections.abc import Collection
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import pairwise
 from math import fsum
 
-from protrepair.chemistry import ComponentLibrary, build_default_restraint_library
+from protrepair.chemistry import (
+    ComponentLibrary,
+    RestraintLibrary,
+    build_default_restraint_library,
+)
 from protrepair.chemistry.restraint.template import (
     AngleRestraintTarget,
     BondRestraintTarget,
@@ -16,6 +20,10 @@ from protrepair.diagnostics.geometry import HeavyGeometryReport, assess_heavy_ge
 from protrepair.scope import ChainSetScope, ResidueSetScope, Scope, WholeStructureScope
 from protrepair.state.structure_axes import BondedGeometryState
 from protrepair.structure.aggregate import ProteinStructure
+from protrepair.structure.backbone_availability import (
+    BackboneAvailability,
+    active_backbone_availability,
+)
 from protrepair.structure.constitution import StructureConstitution
 from protrepair.structure.labels import AtomRef, ResidueId
 from protrepair.structure.topology import BondRelationshipType
@@ -143,7 +151,10 @@ class BondedGeometryObservation:
                 continue
 
             qualified_terms = 0
+            ungraded = dict(residue.ungraded_measurements)
             for target in residue.measured_targets:
+                if ungraded and target in ungraded:
+                    continue
                 names: tuple[str, ...]
                 if isinstance(target, AngleRestraintTarget):
                     center, left, right = target.canonical_triplet()
@@ -215,6 +226,76 @@ class BondedGeometryObservation:
                 if selection.includes_term(term)
             ),
         )
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class FocusedBondedGeometry:
+    """Bind the goal and refinement checks to one pose during a repair attempt.
+
+    Parameters
+    ----------
+    structure : ProteinStructure
+        Parent or trial, with its full chemical context.
+    component_library : ComponentLibrary
+        Components for the default bonded-geometry assessment.
+    residue_ids : frozenset[ResidueId]
+        Residues touched by the declared motion scope.
+    """
+
+    structure: ProteinStructure = field(repr=False)
+    component_library: ComponentLibrary = field(repr=False)
+    residue_ids: frozenset[ResidueId]
+    observation: BondedGeometryObservation = field(init=False, repr=False)
+    _restraints: RestraintLibrary = field(
+        init=False, repr=False, default_factory=build_default_restraint_library
+    )
+    _availability: BackboneAvailability | None = field(
+        init=False, repr=False, default_factory=active_backbone_availability
+    )
+
+    def __post_init__(self) -> None:
+        observation = BondedGeometryObservation.from_structure(
+            self.structure,
+            component_library=self.component_library,
+            residue_ids=self.residue_ids,
+        )
+        object.__setattr__(self, "observation", observation)
+
+    def focused_report(
+        self,
+        structure: ProteinStructure,
+        *,
+        residue_ids: frozenset[ResidueId],
+        component_library: ComponentLibrary,
+        restraint_library: RestraintLibrary,
+    ) -> HeavyGeometryReport | None:
+        """Reuse the full diagnostic findings only for the original query.
+
+        Parameters
+        ----------
+        structure : ProteinStructure
+            Pose to score under the current backbone availability binding.
+        residue_ids : frozenset[ResidueId]
+            Exact focus, including residues without qualified goal terms.
+        component_library : ComponentLibrary
+            Component definitions for enumeration.
+        restraint_library : RestraintLibrary
+            Reference dictionary used for scoring.
+
+        Returns
+        -------
+        HeavyGeometryReport or None
+            Findings including fallback checks, or None to request a fresh pass.
+        """
+        if (
+            structure is self.structure
+            and residue_ids == self.residue_ids
+            and component_library is self.component_library
+            and restraint_library is self._restraints
+            and active_backbone_availability() is self._availability
+        ):
+            return self.observation.report
+        return None
 
 
 def _has_realized_heavy_term(structure: ProteinStructure, refs: BondedTerm) -> bool:

@@ -79,11 +79,49 @@ rather than moving the anchors. The workflow may keep the unchanged source
 instead; a complete-atom goal then remains unmet, with no automatic packing rescue.
 
 When a missing atom disconnects part of a residue, heavy-atom completion may
-temporarily remove that fragment to rebuild it. If the rebuild fails, the
-residue keeps its original heavy atoms and the workflow discards any additions
-from that attempt, including atoms copied from a reference. For example, a
-missing carbonyl C can prevent repair, but the original O stays in place.
-The failed attempt does not undo earlier repairs to other residues.
+temporarily remove the fragment to rebuild it. Before doing so, it checks
+the original connections across the whole structure. If a fragment still
+has an external attachment or carries a hydrogen, completion keeps the
+disconnected atoms in that residue fixed. For example, when a cysteine
+lacks CB, completion can place CB without moving either sulfur of its
+disulfide bond.
+
+Standalone heavy-atom placement preserves existing H, D and T. It checks the bond
+length to a newly placed hydrogen parent and the angles that the placement
+creates around that parent. For example, if a proposed CG would overlap
+an observed HB2, completion can rotate the new branch about CA-CB while
+keeping HB2 fixed. This constrains the direction of CG but leaves the
+torsions farther down the side chain undetermined.
+
+Local refinement can require a complete side chain on a neighboring
+residue that the force field must leave fixed. When a missing branch
+defines the position of one zero-occupancy H, D or T on a tetrahedral
+carbon, preparation can fit them together. For example, restoring CG
+can place a zero-occupancy HB3 while leaving an observed HB2 fixed.
+The parent must be unambiguous. Preparation preserves the atom name,
+isotope, occupancy, B factor and alternate location. It moves no
+positive-occupancy input atom.
+
+The [branch search](design/atom-completion-transitions.md#which-poses-can-a-local-preparation-reopen)
+tries torsions first. It can adjust angles with restraint targets and
+uncertainties if torsions alone do not yield a pose. A passing pose
+need not match the original rotamer. Failure to find one within the
+search budget leaves the ordinary completion rules in effect.
+
+A reference can supply coordinates, but atoms already present keep their
+own charge, occupancy, B factor and altloc. When hydrogen preparation
+rebuilds the scaffold and its dependent hydrogens together, it checks
+the resulting hydrogen positions before refinement. If a microstate H
+survives only in the input record, its old position may no longer fit.
+For example, after rebuilding a lysine side chain, completion places
+a missing terminal D relative to the new NZ and keeps the isotope and
+its original occupancy.
+
+If a fragment rebuild fails, the residue keeps its original heavy atoms.
+Completion discards additions from that attempt, including atoms copied
+from a reference. For example, a missing carbonyl C can prevent repair,
+but the original O stays in place. The failed attempt does not undo
+independent repairs to other residues.
 
 If no fragment was removed, completion can keep atoms it placed before a later
 placement failed. A successful fragment rebuild, packing or refinement can
@@ -114,8 +152,10 @@ custom branch preference without the requested-goals axis omits that tie-break.
 
 Local refinement measures contacts involving the selected residues, including
 contacts with retained ligands and cofactors. Heavy atoms and H/D/T participate;
-H-H pairs keep their usual exclusion. This default does not depend on the force
-field. Low-level callers supplying a contact basis keep its explicit policy.
+the default local comparison includes H-H pairs. Low-level callers can
+exclude H-H pairs from ranking. In that case relieving only an H-H clash
+cannot outweigh an extra geometry outlier. Admission still rejects new
+or deeper H-H clashes, regardless of the force field.
 
 The no-CONECT parser probe runs full RDKit sanitation. A successful parse can
 still attach H to a different heavy atom, so the probe separately checks
@@ -128,12 +168,28 @@ Local candidate comparison puts confirmed parser failure first, then observed
 noncanonical parser bonds, steric clashes and overlap, and soft contact proxies.
 Unknown parser status is not evidence of success or failure. Equal quality is
 not regression, and a local improvement need not fix a remote parser failure.
-An increase in the number of stereo violations or severe restraint-backed
-bond length outliers vetoes the candidate even if it ranks better. On
-rejection, the diagnostic also identifies an example of a severe bond
-with no matching severe finding in the parent or a larger deviation from
-the same target, if present. The checks apply to endpoints, not intermediate
-optimization frames.
+The [admission checks](design/validation-consumers.md#which-refinement-moves-can-compete)
+compare individual defects across the structure. A candidate cannot
+trade one clashing pair for another. If a clash clears or becomes less
+severe, a new or worsened restraint-backed bond length outlier can remain
+when its absolute deviation is below 0.20 A. The final geometry report
+still shows the outlier. A parser improvement alone cannot justify it.
+
+If an RDKit endpoint passes the native geometry checks below but fails local
+comparison, ProtRepair tries shorter moves in the same direction. It tests
+1/2, 1/4 and 1/8 of the displacement from the prepared start, in that order.
+These are new coordinates, not frames from the optimizer. Scoring rebuilds
+the same UFF or MMFF94s model once, including restraints and fixed caps,
+without another minimization. The first eligible move replaces the rejected
+endpoint in candidate selection. If none qualifies, the rejection stands.
+
+A shorter move must lower the energy relative to its own start and pass
+the native checks and the same comparison with its fallback as a full
+step. An unavailable or nonfinite energy cannot
+qualify a move. Energies from different models never rank candidates.
+An H-only parser failure can prompt a separate trial with rebuilt H
+positions. That trial must pass the checks again. It cannot inherit
+the shorter step's energy or displace an acceptable pose if it fails.
 
 When preparation moves atoms but no assessed prepared or seeded endpoint strictly
 improves the parent under the common quality order, local refinement retries
@@ -151,10 +207,18 @@ improve. The current allowance is the larger of 0.20 A and the initial deviation
 it is a coarse safeguard, not a universal H-geometry standard. It does not check
 every H direction or require native convergence before returning a candidate.
 
-Bond restraints use a soft window of at least 0.04 A or four reported standard
-deviations. Angle restraints retain their separate five-degree minimum. These
-are calibration choices for optimization, not exact validity bounds or promises
-that every reported geometry issue will disappear.
+An ideal coordinate can guide atom placement without telling us how far a
+bond length or angle may vary. When a dictionary target lacks an estimated
+standard deviation (ESD), ProtRepair [reports the measurement](public-api.md#final-geometry-checks)
+but does not grade it, add a soft restraint to the force field, or reject a
+refined bond based on that target. Even a large deviation from that ideal
+can go ungraded. The broad radius and angle checks still apply to terms
+with no dictionary target.
+
+For targets with an ESD, the soft window extends four standard deviations
+on either side of the target, with a minimum half-width of 0.04 A for bond
+lengths and five degrees for angles. These limits guide optimization.
+Diagnostics use their own tolerances.
 
 Component-state geometry references are read-only alternatives to a static
 dictionary. They apply only when the complete declared heavy scope, charge,
@@ -198,6 +262,11 @@ These are in-memory return facts, not resumable solver state or accumulated
 whole-workflow history. A native status of zero means convergence, not chemical
 validity or adoption. An empty record after an exception does not establish that
 no native work ran.
+
+When local refinement selects a shorter move, `shortened_step` identifies
+the native execution, the fraction of its displacement and the energy change
+in kcal/mol. The workflow repair event reports the method, fraction and energy
+change. The convergence code still describes the native endpoint.
 
 ## Complete, Partial, And Unsupported Outcomes
 

@@ -1,18 +1,296 @@
-"""Peptide attachment atoms shared by cap placement and donor-span closure."""
+"""Check polymer attachments and posed hydrogen geometry during completion."""
 
 from collections.abc import Iterator
+from dataclasses import dataclass
+from math import cos, radians
+from types import MappingProxyType
 
+from protrepair.chemistry.component.library import ComponentLibrary
 from protrepair.chemistry.component.template import ResidueTemplate
 from protrepair.chemistry.microstate.polymer import PolymerMicrostateSite
+from protrepair.chemistry.polar_contacts import PolarContactChemistry
 from protrepair.chemistry.retained_non_polymer.hydrogen_correspondence import (
     source_hydrogen_bond_length_is_compatible,
 )
+from protrepair.geometry import Vec3
 from protrepair.structure.aggregate import ProteinStructure
 from protrepair.structure.constitution import ResidueSite
-from protrepair.structure.labels import AtomRef
+from protrepair.structure.labels import AtomRef, ResidueId
 from protrepair.structure.observation import StructureObservation
 from protrepair.structure.topology import BondRelationshipType as Rel
 from protrepair.structure.topology import TopologyBond
+from protrepair.transformer.completion.shared.domain import CompletionResiduePayload
+
+XH_LENGTH = MappingProxyType({"C": 1.09, "N": 1.01, "O": 0.98, "S": 1.34})
+XH_ANGLE_TOLERANCE_DEGREES = 15.0
+
+
+def fits_xh_length(element: str, distance: float) -> bool:
+    """Screen an X-H/D/T distance in angstroms during placement."""
+    target = XH_LENGTH.get(element)
+    return target is not None and target - 0.25 <= distance <= target + 0.12
+
+
+def fits_xh_angle(
+    center: Vec3, h: Vec3, neighbor: Vec3, reference_degrees: float | None
+) -> bool:
+    """Screen an H-X-neighbor angle against a known parent geometry."""
+    a, b = center.distance_to(neighbor), center.distance_to(h)
+    if reference_degrees is None or min(a, b) <= 0:
+        return False
+    cosine = (a * a + b * b - h.distance_to(neighbor) ** 2) / (2 * a * b)
+    return (
+        cos(radians(reference_degrees + XH_ANGLE_TOLERANCE_DEGREES))
+        <= cosine
+        <= cos(radians(reference_degrees - XH_ANGLE_TOLERANCE_DEGREES))
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class HydrogenFrame:
+    """The retained H/D/T and all bonded arms of one affected parent."""
+
+    parent: str
+    hydrogens: tuple[str, ...]
+    arms: tuple[str, ...]
+    angle_degrees: float | None
+
+    def has_only_local_single_bonds(
+        self, source: ProteinStructure, residue: CompletionResiduePayload
+    ) -> bool:
+        """Check for conflicting declarations outside the chain-local trial."""
+        for name in (self.parent, *self.hydrogens):
+            if residue.formal_charge(name) not in (None, 0):
+                return False
+            ref = AtomRef(residue.residue_id, name)
+            expected = self.arms if name == self.parent else (self.parent,)
+            for other, bond in neighbors(source, ref):
+                if (
+                    other.residue_id != ref.residue_id
+                    or other.atom_name not in expected
+                    or bond.relationship_type is not Rel.COVALENT
+                    or bond.order != 1
+                    or bond.aromatic
+                ):
+                    return False
+        return True
+
+    def conflict(
+        self,
+        residue: CompletionResiduePayload,
+        trial_atoms: frozenset[str] | None = None,
+        modeled: frozenset[str] = frozenset(),
+    ) -> str | None:
+        """Check the trial's terms, or the entire frame when used as evidence."""
+
+        x = residue.atom_geometry(self.parent)
+        for name in self.hydrogens:
+            if x.occupancy <= 0 or (
+                residue.atom_geometry(name).occupancy <= 0 and name not in modeled
+            ):
+                return f"unavailable coordinates for {self.parent}-{name}"
+
+        for name in self.hydrogens:
+            h = residue.atom_geometry(name)
+            check_all = (
+                trial_atoms is None or self.parent in trial_atoms or name in modeled
+            )
+            if check_all and not fits_xh_length(
+                residue.atom_site(self.parent).element,
+                x.position.distance_to(h.position),
+            ):
+                return f"incompatible {self.parent}-{name} length"
+
+            for other in self.arms:
+                if other == name or (
+                    not check_all
+                    and trial_atoms is not None
+                    and other not in trial_atoms
+                    and other not in modeled
+                ):
+                    continue
+                y = residue.atom_geometry(other)
+                if (y.occupancy <= 0 and other not in modeled) or not fits_xh_angle(
+                    x.position, h.position, y.position, self.angle_degrees
+                ):
+                    return f"incompatible {name}-{self.parent}-{other} angle"
+        return None
+
+
+@dataclass(frozen=True, slots=True)
+class RetainedHydrogenConstraints:
+    """Coordinate-independent terms for poses of the same assembled residue."""
+
+    frames: tuple[HydrogenFrame, ...]
+    trial_atoms: frozenset[str]
+    uncertain: str | None = None
+
+    @classmethod
+    def bind(
+        cls,
+        template: ResidueTemplate,
+        original: CompletionResiduePayload,
+        residue: CompletionResiduePayload,
+        chemistry: PolarContactChemistry,
+        trial_atoms: frozenset[str],
+    ) -> "RetainedHydrogenConstraints":
+        """Bind retained identities before comparing alternative coordinates."""
+
+        rid = residue.residue_id
+        anchors = chemistry.hydrogen_anchors(rid)
+        parents: dict[str, list[str]] = {}
+        for atom in original.atom_sites:
+            name = atom.name
+            if not atom.is_hydrogen() or not residue.has_atom(name):
+                continue
+            parent = anchors.get(name)
+            if parent is None:
+                named = template.polymer_hydrogen_parent_aliases().get(
+                    PolymerMicrostateSite.hydrogen_slot_name(atom)
+                )
+                if (
+                    named in trial_atoms
+                    or (
+                        named is not None
+                        and not trial_atoms.isdisjoint(
+                            template.definition.bonded_atom_names(named)
+                        )
+                    )
+                    or any(
+                        chemistry.bond_hop_distance(
+                            AtomRef(rid, name), AtomRef(rid, heavy)
+                        )
+                        in (1, 2)
+                        for heavy in trial_atoms
+                    )
+                ):
+                    return cls((), trial_atoms, name)
+                continue
+            parents.setdefault(parent, []).append(name)
+
+        frames = []
+        for parent, names in parents.items():
+            arms = template.definition.bonded_atom_names(parent)
+            if parent not in trial_atoms and trial_atoms.isdisjoint(arms):
+                continue
+            frames.append(
+                HydrogenFrame(
+                    parent,
+                    tuple(sorted(names)),
+                    tuple(
+                        sorted(
+                            a.name
+                            for a in residue.atom_sites
+                            if anchors.get(a.name) == parent
+                            or (not a.is_hydrogen() and a.name in arms)
+                        )
+                    ),
+                    chemistry.hydrogen_angle_reference(AtomRef(rid, parent)),
+                )
+            )
+        return cls(tuple(frames), trial_atoms)
+
+    def conflict(
+        self,
+        residue: CompletionResiduePayload,
+        *,
+        modeled: frozenset[str] = frozenset(),
+    ) -> str | None:
+        """Check one assembled pose, counting only explicitly modeled zero rows."""
+
+        if self.uncertain is not None:
+            return f"uncertain attachment of {self.uncertain} at the placement"
+        for frame in self.frames:
+            reason = frame.conflict(residue, self.trial_atoms, modeled)
+            if reason is not None:
+                return reason
+        return None
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedHydrogenFrame:
+    """Retained isotope constraints on one occurrence after heavy completion.
+
+    Parameters
+    ----------
+    residue_id : ResidueId
+        Occurrence in the checked preparation.
+    constraints : RetainedHydrogenConstraints
+        Terms affected by the actual heavy additions.
+    modeled : frozenset of str
+        Supplied zero-occupancy isotopes placed during this preparation.
+    """
+
+    residue_id: ResidueId
+    constraints: RetainedHydrogenConstraints
+    modeled: frozenset[str]
+
+    def conflict(self, pose: ProteinStructure) -> str | None:
+        """Check the same terms on a coordinate-only trial of the preparation."""
+        return self.constraints.conflict(
+            CompletionResiduePayload.from_structure(pose, self.residue_id),
+            modeled=self.modeled,
+        )
+
+
+def prepared_hydrogen_frames(
+    source: ProteinStructure,
+    prepared: ProteinStructure,
+    library: ComponentLibrary,
+    modeled: frozenset[AtomRef],
+) -> tuple[PreparedHydrogenFrame, ...]:
+    """Bind retained H checks to additions on the published preparation.
+
+    Parameters
+    ----------
+    source, prepared : ProteinStructure
+        Input and completed polymer, before any force-field move.
+    library : ComponentLibrary
+        Active component definitions.
+    modeled : frozenset of AtomRef
+        Supplied isotopes positioned by the accepted placement.
+
+    Returns
+    -------
+    tuple of PreparedHydrogenFrame
+        Only occurrences where a restored heavy arm affects retained H.
+    """
+    if source.constitution is prepared.constitution:
+        return ()
+    chemistry = PolarContactChemistry(prepared.constitution, prepared.topology, library)
+    frames = []
+    for site in source.constitution.residue_slots:
+        if site.is_hetero or not any(a.is_hydrogen() for a in site.atom_sites):
+            continue
+        rid = site.residue_id
+        current = prepared.constitution.residue_or_ligand(rid)
+        if current is None or library.normalize_component_id(
+            current.component_id
+        ) != library.normalize_component_id(site.component_id):
+            continue
+        added = frozenset(
+            a.name
+            for a in current.atom_sites
+            if not a.is_hydrogen() and not site.has_atom_site(a.name)
+        )
+        if not added:
+            continue
+        constraints = RetainedHydrogenConstraints.bind(
+            library.require(current.component_id),
+            CompletionResiduePayload.from_structure(source, rid),
+            CompletionResiduePayload.from_structure(prepared, rid),
+            chemistry,
+            added,
+        )
+        if constraints.frames or constraints.uncertain is not None:
+            frames.append(
+                PreparedHydrogenFrame(
+                    rid,
+                    constraints,
+                    frozenset(r.atom_name for r in modeled if r.residue_id == rid),
+                )
+            )
+    return tuple(frames)
 
 
 def neighbors(

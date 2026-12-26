@@ -220,6 +220,7 @@ def test_local_refinement_stage_stages_passive_context_hydrogens(
         allow_retained_non_polymer_rdkit_fallback=True,
         retained_non_polymer_chemistry_evidence=(),
         chemistry_observation=None,
+        hydrogen_frames=(),
     ):
         assert chemistry_observation is not None
         assert (
@@ -313,6 +314,7 @@ def test_local_refinement_stage_respects_strict_passive_context_policy(
         allow_retained_non_polymer_rdkit_fallback=True,
         retained_non_polymer_chemistry_evidence=(),
         chemistry_observation=None,
+        hydrogen_frames=(),
     ):
         assert chemistry_observation is not None
         assert (
@@ -395,6 +397,7 @@ def test_local_refinement_stage_threads_retained_ligand_evidence(
         allow_retained_non_polymer_rdkit_fallback=True,
         retained_non_polymer_chemistry_evidence=(),
         chemistry_observation=None,
+        hydrogen_frames=(),
     ):
         assert chemistry_observation is not None
         assert (
@@ -679,6 +682,7 @@ def test_add_hydrogens_can_run_explicit_local_refinement(
         allow_retained_non_polymer_rdkit_fallback=True,
         retained_non_polymer_chemistry_evidence=(),
         chemistry_observation=None,
+        hydrogen_frames=(),
     ):
         assert chemistry_observation is not None
         assert (
@@ -774,6 +778,7 @@ def test_add_hydrogens_binds_recommended_mmff_at_execution_time(
         allow_retained_non_polymer_rdkit_fallback=True,
         retained_non_polymer_chemistry_evidence=(),
         chemistry_observation=None,
+        hydrogen_frames=(),
     ):
         assert chemistry_observation is not None
         assert (
@@ -837,6 +842,7 @@ def test_add_hydrogens_retries_recommended_mmff_with_uff_on_parameterization_fai
         allow_retained_non_polymer_rdkit_fallback=True,
         retained_non_polymer_chemistry_evidence=(),
         chemistry_observation=None,
+        hydrogen_frames=(),
     ):
         assert chemistry_observation is not None
         assert (
@@ -903,6 +909,7 @@ def test_add_hydrogens_skips_recommended_refinement_when_mmff_and_uff_fail(
         allow_retained_non_polymer_rdkit_fallback=True,
         retained_non_polymer_chemistry_evidence=(),
         chemistry_observation=None,
+        hydrogen_frames=(),
     ):
         assert chemistry_observation is not None
         assert (

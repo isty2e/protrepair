@@ -9,6 +9,7 @@ from protrepair.diagnostics.kinds import (
     RepairEventKind,
     ValidationIssueKind,
 )
+from protrepair.errors import RefinementError
 from protrepair.structure.aggregate import ProteinStructure
 from protrepair.structure.labels import ResidueId
 from protrepair.transformer.artifacts import RegionTransformationResult
@@ -19,6 +20,15 @@ from protrepair.transformer.refinement.result import (
     RefinementTransformationResult,
 )
 from protrepair.transformer.result import TransformationResult
+
+
+def failed_refinement_attempt(error: RefinementError) -> ValidationIssue:
+    """Report an execution or scoring error alongside another candidate's outcome."""
+    return ValidationIssue(
+        kind=ValidationIssueKind.REFINEMENT_ATTEMPT_FAILED,
+        severity=IssueSeverity.INFO,
+        message=f"Local refinement attempt failed: {error}",
+    )
 
 
 class RefinementStage(str, Enum):
@@ -78,6 +88,15 @@ class RefinementStageOutcome:
                 atom_site.name
             )
 
+        details = f"{stage.value} local refinement via {refinement_result.backend_name}"
+        if (
+            isinstance(refinement_result, LocalRefinementResult)
+            and (step := refinement_result.shortened_step) is not None
+        ):
+            details += (
+                f", shortened {step.execution.settings.force_field.value} step "
+                f"({step.fraction:g} of displacement, {step.energy_change:.4g} kcal/mol)"
+            )
         repairs: list[RepairEvent] = []
         for residue in refinement_result.refined_structure.iter_residue_sites(
             include_ligands=True
@@ -92,10 +111,7 @@ class RefinementStageOutcome:
                     residue_id=residue.residue_id,
                     component_id=residue.component_id,
                     atom_names=tuple(moved_atom_names),
-                    details=(
-                        f"{stage.value} local refinement via "
-                        f"{refinement_result.backend_name}"
-                    ),
+                    details=details,
                 )
             )
 

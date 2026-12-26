@@ -15,10 +15,9 @@ from tests.support.refinement_contract import build_refinement_inputs
 
 from protrepair.chemistry import build_default_component_library
 from protrepair.chemistry.microstate.context import PolymerMicrostateContext
-from protrepair.diagnostics.clashes import ClashDetectionBasis
+from protrepair.diagnostics.kinds import ValidationIssueKind
 from protrepair.errors import RefinementError
 from protrepair.geometry import Vec3
-from protrepair.io.pdb_projection import RDKitNoConectPDBBlockProjector
 from protrepair.structure import ProteinStructure
 from protrepair.structure.labels import (
     AtomRef,
@@ -36,6 +35,7 @@ from protrepair.transformer.continuous.settings import (
     ContinuousRelaxationConfig,
     ContinuousRelaxationForceField,
 )
+from protrepair.transformer.continuous.shared import apply_position_updates
 from protrepair.transformer.discrete import (
     BranchedSidechainSeedProvenance,
     BranchedSidechainSeedTransformer,
@@ -51,12 +51,6 @@ from protrepair.transformer.local import (
     DirectRegionTransformationSpec,
     LocalScopeSpec,
     transform_local_region,
-)
-from protrepair.transformer.refinement.acceptance import (
-    AssessedRefinementResult,
-    FocusRefinementQualityMetrics,
-    RefinementAcceptanceMetrics,
-    RefinementAcceptanceVerdict,
 )
 
 
@@ -579,64 +573,41 @@ def test_refine_local_region_preserves_discrete_correction_moves_when_backend_no
     assert refined_nd1.position != expected_input_position
 
 
-def test_refine_local_region_keeps_seed_candidates_when_baseline_candidate_fails(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("relaxed", [True, False])
+def test_seed_after_baseline_failure_still_needs_an_admissible_pose(
+    monkeypatch: pytest.MonkeyPatch, relaxed: bool
 ) -> None:
-    """Seeded candidates should still be evaluated when the baseline candidate fails."""
-
     case = REFINEMENT_BENCHMARK_CASES["1xgo-leu253"]
-    component_library = build_default_component_library()
-    structure = add_hydrogens(
-        load_case_structure(case),
-        component_library=component_library,
-        local_refinement=None,
+    library = build_default_component_library()
+    reference = add_hydrogens(
+        load_case_structure(case), component_library=library, local_refinement=None
     ).structure
-    target_residue_id = ResidueId("A", 253)
-    baseline_cd1_geometry = structure.geometry.atom_geometry(
-        structure.constitution.atom_index(AtomRef(target_residue_id, "CD1"))
-    )
-
-    baseline_cd1_position = baseline_cd1_geometry.position
-    spec = DirectRegionTransformationSpec(
-        scope_spec=LocalScopeSpec.from_residues(case.focus_residue_ids),
-        force_field=ContinuousRelaxationForceField.UFF,
-        config=ContinuousRelaxationConfig(context_radius_angstrom=0.0),
-    )
+    index = reference.constitution.atom_index(AtomRef(ResidueId("A", 253), "CD1"))
+    target = reference.geometry.position(index)
+    damaged = target.with_offset(0.4, 0, 0)
+    source = apply_position_updates(reference, moved_positions={index: damaged})
+    seeds = []
 
     class FakeBackend:
-        def relax(
-            self,
-            problem,
-            *,
-            restraint_library,
-        ) -> RegionTransformationResult:
-            del restraint_library
-            candidate_cd1_geometry = (
-                problem.region.snapshot.structure.geometry.atom_geometry(
-                    problem.region.snapshot.structure.constitution.atom_index(
-                        AtomRef(target_residue_id, "CD1")
-                    )
-                )
-            )
-
-            assert candidate_cd1_geometry is not None
-
-            candidate_cd1_position = candidate_cd1_geometry.position
-            if candidate_cd1_position == baseline_cd1_position:
+        def relax(self, problem, *, restraint_library) -> RegionTransformationResult:
+            start = problem.region.snapshot.structure
+            if start.geometry.position(index) == damaged:
                 raise RefinementError("baseline candidate rejected")
 
+            seeds.append(start.geometry.position(index))
+            moved = {
+                i: reference.geometry.position(i)
+                for i in problem.region.movable_atom_indices
+                if reference.geometry.position(i) != start.geometry.position(i)
+            }
+            if not relaxed:
+                moved[index] = target.with_offset(0.0, 2.0, 0.0)
             return RegionTransformationResult(
-                refined_structure=problem.region.snapshot.structure,
+                refined_structure=apply_position_updates(start, moved_positions=moved),
                 delta=StructureDelta(
-                    before_constitution=problem.region.snapshot.structure.constitution,
-                    after_constitution=problem.region.snapshot.structure.constitution,
-                    moved_atoms=tuple(
-                        MovedAtomDelta(
-                            before_atom_index=atom_index,
-                            after_atom_index=atom_index,
-                        )
-                        for atom_index in problem.region.movable_atom_indices
-                    ),
+                    start.constitution,
+                    start.constitution,
+                    moved_atoms=tuple(MovedAtomDelta(i, i) for i in moved),
                 ),
                 issues=(),
                 backend_name="fake",
@@ -646,69 +617,24 @@ def test_refine_local_region_keeps_seed_candidates_when_baseline_candidate_fails
         "protrepair.transformer.refinement.local_pipeline.backend.resolve_continuous_relaxation_backend",
         lambda backend_name: FakeBackend(),
     )
-
-    def assess_without_rejection(
-        selected_scope,
-        component_library,
-        restraint_library,
-        result: RegionTransformationResult,
-        *,
-        before_metrics: RefinementAcceptanceMetrics,
-        clash_basis: ClashDetectionBasis | None = None,
-        pdb_block_projector: RDKitNoConectPDBBlockProjector | None = None,
-    ) -> AssessedRefinementResult:
-        del selected_scope
-        del component_library
-        del restraint_library
-        del before_metrics
-        del clash_basis
-        del pdb_block_projector
-        zero_metrics = RefinementAcceptanceMetrics(
-            focus_quality=FocusRefinementQualityMetrics(
-                clash_count=0,
-                geometry_outlier_count=0,
-                clash_overlap_sum_angstrom=0.0,
-            ),
-        )
-        return AssessedRefinementResult(
-            executed_result=result,
-            before_metrics=zero_metrics,
-            after_metrics=zero_metrics,
-            verdict=RefinementAcceptanceVerdict.ACCEPTED,
-        )
-
-    monkeypatch.setattr(
-        "protrepair.transformer.refinement.local_pipeline.assessment.assess_refinement_result_with_before_metrics",
-        assess_without_rejection,
+    spec = DirectRegionTransformationSpec(
+        scope_spec=LocalScopeSpec.from_residues(case.focus_residue_ids),
+        force_field=ContinuousRelaxationForceField.UFF,
+        config=ContinuousRelaxationConfig(context_radius_angstrom=0.0),
     )
-
-    result = transform_local_region(
-        structure,
-        spec,
-        component_library=component_library,
-    )
-    refined_cd1 = result.refined_structure.geometry.atom_geometry(
-        result.refined_structure.constitution.atom_index(
-            AtomRef(target_residue_id, "CD1")
-        )
-    )
-
-    assert refined_cd1 is not None
-
-    assert refined_cd1.position != baseline_cd1_position
+    result = transform_local_region(source, spec, component_library=library)
+    assert seeds
     assert any(
-        result.refined_structure.constitution.residue_site_at(
-            result.refined_structure.constitution.residue_index_for_atom_index(
-                moved_atom.after_atom_index
-            )
-        ).residue_id
-        == target_residue_id
-        and result.refined_structure.constitution.atom_site_at(
-            moved_atom.after_atom_index
-        ).name
-        in {"CG", "CD1", "CD2"}
-        for moved_atom in result.delta.moved_atoms
+        i.kind is ValidationIssueKind.REFINEMENT_ATTEMPT_FAILED for i in result.issues
     )
+    assert result.refined_structure.geometry.position(index) == (
+        target if relaxed else damaged
+    )
+    assert (
+        any(i.kind is ValidationIssueKind.REFINEMENT_REJECTED for i in result.issues)
+        is not relaxed
+    )
+    assert bool(result.delta.moved_atoms) is relaxed
 
 
 def build_gln_flip_structure() -> ProteinStructure:

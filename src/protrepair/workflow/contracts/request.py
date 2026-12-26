@@ -431,6 +431,11 @@ class WorkflowTransformRequests:
         Before packing, fit selected zero-occupancy peptide backbone atoms to
         positive-occupancy anchors. Fit coupled atoms together. Retain and
         report unresolved sites even if no completion goal was requested.
+    prefer_mmff_hydrogen_orientations : bool, default=False
+        During polymer hydrogen completion, compare clear orientations of
+        newly built three-H groups with a local MMFF94s model. If no
+        comparison supports a change, keep the smallest clear turn.
+        This preference does not request H completion or minimization.
     """
 
     orphan_fragment_policy: OrphanFragmentPolicy = OrphanFragmentPolicy.REBUILD
@@ -448,6 +453,7 @@ class WorkflowTransformRequests:
     site_protonations: tuple[SiteProtonation, ...] = ()
     peptide_capping: PeptideCappingRequest | None = None
     rebuild_zero_occupancy_backbone: bool = False
+    prefer_mmff_hydrogen_orientations: bool = False
 
     def __init__(
         self,
@@ -464,11 +470,17 @@ class WorkflowTransformRequests:
         site_protonations: Iterable[SiteProtonation] = (),
         peptide_capping: PeptideCappingRequest | None = None,
         rebuild_zero_occupancy_backbone: bool = False,
+        prefer_mmff_hydrogen_orientations: bool = False,
     ) -> None:
         if type(rebuild_zero_occupancy_backbone) is not bool:
             raise TypeError("rebuild_zero_occupancy_backbone requires a bool")
         object.__setattr__(
             self, "rebuild_zero_occupancy_backbone", rebuild_zero_occupancy_backbone
+        )
+        if type(prefer_mmff_hydrogen_orientations) is not bool:
+            raise TypeError("prefer_mmff_hydrogen_orientations requires a bool")
+        object.__setattr__(
+            self, "prefer_mmff_hydrogen_orientations", prefer_mmff_hydrogen_orientations
         )
         if peptide_capping is not None and not isinstance(
             peptide_capping, PeptideCappingRequest

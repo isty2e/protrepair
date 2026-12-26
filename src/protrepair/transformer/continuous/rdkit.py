@@ -1,11 +1,13 @@
 """RDKit realization of the continuous local-relaxation backend seam."""
 
+from collections.abc import Iterator
 from dataclasses import dataclass
 from math import isfinite
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from rdkit.Chem.rdchem import Mol
+    from rdkit.ForceField.rdForceField import ForceField
 
 try:
     from rdkit import Chem, rdBase
@@ -21,6 +23,7 @@ from protrepair.chemistry.restraint.template import (
     AngleRestraintTarget,
     BondRestraintTarget,
     ResidueRestraintTemplate,
+    restraint_half_width,
 )
 from protrepair.diagnostics.events import ValidationIssue
 from protrepair.diagnostics.kinds import IssueSeverity, ValidationIssueKind
@@ -218,6 +221,74 @@ if Chem is not None:  # pragma: no branch
 
 
 @dataclass(frozen=True, slots=True)
+class _Calculation:
+    """Keep native atom ordering, constraints and guards bound to one start."""
+
+    problem: ContinuousRelaxationProblem
+    restraint_library: RestraintLibrary
+    molecule: "Mol"
+    indices: dict[AtomIndex, int]
+    field: "ForceField"
+    hydrogen_guards: tuple[_CovalentHydrogenBondGuard, ...]
+
+    @classmethod
+    def prepare(
+        cls,
+        problem: ContinuousRelaxationProblem,
+        restraint_library: RestraintLibrary,
+    ) -> "_Calculation":
+        molecule, indices = build_rdkit_molecule(problem)
+        field = build_rdkit_force_field(
+            molecule,
+            problem=problem,
+            restraint_library=restraint_library,
+            rdkit_atom_index_by_structure_atom_index=indices,
+        )
+        guards = _covalent_hydrogen_bond_guards(problem, molecule, indices)
+        return cls(problem, restraint_library, molecule, indices, field, guards)
+
+    def checked_pose(
+        self,
+        positions: dict[AtomIndex, Vec3],
+        backend_version: str,
+    ) -> RegionTransformationResult | ValidationIssue:
+        start = self.problem.region.snapshot.structure
+        pose = apply_position_updates(start, moved_positions=positions)
+        distortions = tuple(
+            distortion
+            for guard in self.hydrogen_guards
+            if (distortion := guard.distortion(pose)) is not None
+        )
+        if not distortions:
+            changes = _rdkit_chirality_changes(
+                self.problem,
+                molecule=self.molecule,
+                rdkit_atom_index_by_structure_atom_index=self.indices,
+                refined_structure=pose,
+            )
+            if changes:
+                return _chirality_refusal(self.problem, changes)
+            distortions = catastrophic_bond_distortions(
+                self.problem,
+                refined_structure=pose,
+                restraint_library=self.restraint_library,
+            )
+        if distortions:
+            return _distortion_refusal(self.problem, distortions)
+        return RegionTransformationResult(
+            refined_structure=pose,
+            delta=StructureDelta(
+                before_constitution=start.constitution,
+                after_constitution=pose.constitution,
+                moved_atoms=tuple(MovedAtomDelta(index, index) for index in positions),
+            ),
+            issues=(),
+            backend_name="rdkit",
+            backend_version=backend_version,
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class RdkitContinuousRelaxationBackend:
     """RDKit-backed continuous local geometry optimizer."""
 
@@ -235,23 +306,12 @@ class RdkitContinuousRelaxationBackend:
                 "RDKit installation"
             )
 
-        molecule, rdkit_atom_index_by_structure_atom_index = build_rdkit_molecule(
-            problem
-        )
-        force_field = build_rdkit_force_field(
-            molecule,
-            problem=problem,
-            restraint_library=restraint_library,
-            rdkit_atom_index_by_structure_atom_index=(
-                rdkit_atom_index_by_structure_atom_index
-            ),
-        )
-        hydrogen_guards = _covalent_hydrogen_bond_guards(
-            problem, molecule, rdkit_atom_index_by_structure_atom_index
-        )
+        calculation = _Calculation.prepare(problem, restraint_library)
         try:
-            force_field.Initialize()
-            minimizer_status = force_field.Minimize(maxIts=problem.spec.max_iterations)
+            calculation.field.Initialize()
+            minimizer_status = calculation.field.Minimize(
+                maxIts=problem.spec.max_iterations
+            )
         except RuntimeError as error:
             raise RefinementError(
                 f"RDKit force-field optimization failed: {error}"
@@ -265,86 +325,94 @@ class RdkitContinuousRelaxationBackend:
 
         moved_positions = {
             atom_index: conformer_position(
-                molecule.GetConformer(),
-                rdkit_atom_index_by_structure_atom_index[atom_index],
+                calculation.molecule.GetConformer(),
+                calculation.indices[atom_index],
             )
             for atom_index in problem.region.movable_atom_indices
         }
-        refined_structure = apply_position_updates(
-            problem.region.snapshot.structure,
-            moved_positions=moved_positions,
-        )
-        hydrogen_distortions = tuple(
-            distortion
-            for guard in hydrogen_guards
-            if (distortion := guard.distortion(refined_structure)) is not None
-        )
-        if hydrogen_distortions:
-            return ContinuousRelaxationResult.from_transformation(
-                rejected_original_structure_result(
-                    problem,
-                    catastrophic_distortions=tuple(
-                        sorted(
-                            hydrogen_distortions,
-                            key=lambda distortion: -distortion.deviation_angstrom(),
-                        )
-                    ),
-                    backend_version=rdBase.rdkitVersion,
-                ),
+        result = calculation.checked_pose(moved_positions, execution.backend_version)
+        if isinstance(result, ValidationIssue):
+            start = problem.region.snapshot.structure
+            return ContinuousRelaxationResult(
+                refined_structure=start,
+                delta=StructureDelta(start.constitution, start.constitution),
+                issues=(result,),
+                backend_name="rdkit",
+                backend_version=execution.backend_version,
                 execution=execution,
+                native_refusal=result,
             )
-
-        chirality_changes = _rdkit_chirality_changes(
-            problem,
-            molecule=molecule,
-            rdkit_atom_index_by_structure_atom_index=(
-                rdkit_atom_index_by_structure_atom_index
-            ),
-            refined_structure=refined_structure,
+        return ContinuousRelaxationResult.from_transformation(
+            result, execution=execution
         )
-        if chirality_changes:
-            return ContinuousRelaxationResult.from_transformation(
-                _rejected_chirality_change_result(
-                    problem,
-                    chirality_changes=chirality_changes,
-                    backend_version=rdBase.rdkitVersion,
-                ),
-                execution=execution,
+
+    def score_steps(
+        self,
+        problem: ContinuousRelaxationProblem,
+        endpoint: ContinuousRelaxationResult,
+        *,
+        fractions: tuple[float, ...],
+        restraint_library: RestraintLibrary,
+    ) -> Iterator[tuple[float, float, RegionTransformationResult] | RefinementError]:
+        """Score shorter displacements on the original calculation model.
+
+        Parameters
+        ----------
+        problem : ContinuousRelaxationProblem
+            Starting graph, including any fixed calculation-only atoms.
+        endpoint : ContinuousRelaxationResult
+            Guarded endpoint projected onto the original atom indices.
+        fractions : tuple of float
+            Trial fractions between the prepared start and native endpoint.
+        restraint_library : RestraintLibrary
+            Same restraint definitions as the native run.
+
+        Yields
+        ------
+        tuple or RefinementError
+            Fraction, energy change in kcal/mol and a guard-checked calculation
+            pose, or a scoring failure. No additional minimization takes place.
+        """
+        start = problem.region.snapshot.structure
+        # Rebuild only for a rejected endpoint. Do not keep mutable native
+        # fields alive across the batch or build a new shell around a trial.
+        try:
+            calculation = _Calculation.prepare(problem, restraint_library)
+            coordinates = (
+                calculation.molecule.GetConformer().GetPositions().ravel().tolist()
             )
-
-        catastrophic_distortions = catastrophic_bond_distortions(
-            problem,
-            refined_structure=refined_structure,
-            restraint_library=restraint_library,
-        )
-        if catastrophic_distortions:
-            return ContinuousRelaxationResult.from_transformation(
-                rejected_original_structure_result(
-                    problem,
-                    catastrophic_distortions=catastrophic_distortions,
-                    backend_version=rdBase.rdkitVersion,
-                ),
-                execution=execution,
-            )
-
-        return ContinuousRelaxationResult(
-            refined_structure=refined_structure,
-            delta=StructureDelta(
-                before_constitution=problem.region.snapshot.structure.constitution,
-                after_constitution=refined_structure.constitution,
-                moved_atoms=tuple(
-                    MovedAtomDelta(
-                        before_atom_index=atom_index,
-                        after_atom_index=atom_index,
-                    )
-                    for atom_index in problem.region.movable_atom_indices
-                ),
-            ),
-            issues=(),
-            backend_name="rdkit",
-            backend_version=rdBase.rdkitVersion,
-            execution=execution,
-        )
+            calculation.field.Initialize()
+            initial = calculation.field.CalcEnergy(coordinates)
+        except (RefinementError, RuntimeError, ValueError) as error:
+            yield RefinementError(f"Could not score the starting pose: {error}")
+            return
+        if not isfinite(initial):
+            yield RefinementError("Nonfinite starting energy for displacement scoring")
+            return
+        for fraction in fractions:
+            moved = {}
+            for index in problem.region.movable_atom_indices:
+                before = start.geometry.position(index)
+                after = endpoint.refined_structure.geometry.position(index)
+                xyz = Vec3.from_iterable(
+                    a + fraction * (b - a) for a, b in zip(before, after, strict=True)
+                )
+                offset = 3 * calculation.indices[index]
+                coordinates[offset : offset + 3] = tuple(xyz)
+                moved[index] = xyz
+            try:
+                change = calculation.field.CalcEnergy(coordinates) - initial
+            except (RuntimeError, ValueError) as error:
+                yield RefinementError(f"Could not score fraction {fraction:g}: {error}")
+                continue
+            if not isfinite(change):
+                yield RefinementError(
+                    f"Nonfinite energy change at fraction {fraction:g}"
+                )
+                continue
+            trial = calculation.checked_pose(moved, endpoint.execution.backend_version)
+            if not isinstance(trial, ValidationIssue):
+                yield fraction, change, trial
 
 
 def catastrophic_bond_distortions(
@@ -368,6 +436,8 @@ def catastrophic_bond_distortions(
             continue
 
         for target in restraint_template.bond_targets:
+            if target.esd_angstrom is None:
+                continue
             if not residue_site.has_atom_site(target.atom_name_1):
                 continue
             if not residue_site.has_atom_site(target.atom_name_2):
@@ -504,20 +574,18 @@ def _rdkit_chiral_center_assignments_for_structure(
     }
 
 
-def rejected_original_structure_result(
+def _distortion_refusal(
     problem: ContinuousRelaxationProblem,
-    *,
     catastrophic_distortions: tuple[_CatastrophicBondDistortion, ...],
-    backend_version: str,
-) -> RegionTransformationResult:
-    """Return an explicit no-op result when RDKit tears bonded geometry."""
-
+) -> ValidationIssue:
     original_structure = problem.region.snapshot.structure
-    worst_distortion = catastrophic_distortions[0]
+    worst_distortion = max(
+        catastrophic_distortions, key=lambda d: d.deviation_angstrom()
+    )
     residue_site = original_structure.constitution.residue_site_at(
         worst_distortion.residue_index
     )
-    issue = ValidationIssue.for_residue(
+    return ValidationIssue.for_residue(
         kind=ValidationIssueKind.REFINEMENT_REJECTED,
         severity=IssueSeverity.WARNING,
         residue_id=residue_site.residue_id,
@@ -533,26 +601,12 @@ def rejected_original_structure_result(
             f"({len(catastrophic_distortions)} severe bond distortion(s))"
         ),
     )
-    return RegionTransformationResult(
-        refined_structure=original_structure,
-        delta=StructureDelta(
-            before_constitution=original_structure.constitution,
-            after_constitution=original_structure.constitution,
-        ),
-        issues=(issue,),
-        backend_name="rdkit",
-        backend_version=backend_version,
-    )
 
 
-def _rejected_chirality_change_result(
+def _chirality_refusal(
     problem: ContinuousRelaxationProblem,
-    *,
     chirality_changes: tuple[_ChiralityChange, ...],
-    backend_version: str,
-) -> RegionTransformationResult:
-    """Return an explicit no-op result when RDKit changes assigned chirality."""
-
+) -> ValidationIssue:
     original_structure = problem.region.snapshot.structure
     worst_change = chirality_changes[0]
     constitution = original_structure.constitution
@@ -561,7 +615,7 @@ def _rejected_chirality_change_result(
     )
     atom_site = constitution.atom_site_at(worst_change.atom_index)
     after_code = worst_change.after_code or "unassigned"
-    issue = ValidationIssue.for_residue(
+    return ValidationIssue.for_residue(
         kind=ValidationIssueKind.REFINEMENT_REJECTED,
         severity=IssueSeverity.WARNING,
         residue_id=residue_site.residue_id,
@@ -573,16 +627,6 @@ def _rejected_chirality_change_result(
             f"{worst_change.before_code}->{after_code} "
             f"({len(chirality_changes)} changed chiral center(s))"
         ),
-    )
-    return RegionTransformationResult(
-        refined_structure=original_structure,
-        delta=StructureDelta(
-            before_constitution=original_structure.constitution,
-            after_constitution=original_structure.constitution,
-        ),
-        issues=(issue,),
-        backend_name="rdkit",
-        backend_version=backend_version,
     )
 
 
@@ -866,6 +910,10 @@ def add_residue_bond_constraints(
         if not residue_site.has_atom_site(target.atom_name_2):
             continue
 
+        tolerance = bond_constraint_tolerance_angstrom(target)
+        if tolerance is None:
+            continue
+
         atom_index_1 = constitution.atom_index_in_residue(
             residue_index,
             target.atom_name_1,
@@ -875,7 +923,6 @@ def add_residue_bond_constraints(
             target.atom_name_2,
         )
 
-        tolerance = bond_constraint_tolerance_angstrom(target)
         add_rdkit_distance_constraint(
             force_field,
             force_field_family=force_field_family,
@@ -924,6 +971,10 @@ def add_residue_angle_constraints(
         if not residue_site.has_atom_site(target.atom_name_2):
             continue
 
+        tolerance = angle_constraint_tolerance_degrees(target)
+        if tolerance is None:
+            continue
+
         atom_index_1 = constitution.atom_index_in_residue(
             residue_index,
             target.atom_name_1,
@@ -937,7 +988,6 @@ def add_residue_angle_constraints(
             target.atom_name_2,
         )
 
-        tolerance = angle_constraint_tolerance_degrees(target)
         add_rdkit_angle_constraint(
             force_field,
             force_field_family=force_field_family,
@@ -1161,27 +1211,43 @@ def add_rdkit_angle_constraint(
     )
 
 
-def bond_constraint_tolerance_angstrom(target: BondRestraintTarget) -> float:
-    """Return one conservative soft-window width for a bond target."""
+def bond_constraint_tolerance_angstrom(target: BondRestraintTarget) -> float | None:
+    """Return the soft distance window for a scaled target.
 
-    if target.esd_angstrom is None:
-        return BOND_CONSTRAINT_MIN_TOLERANCE_ANGSTROM
+    Parameters
+    ----------
+    target : BondRestraintTarget
+        Bond selected for this chemical state.
 
-    return max(
-        BOND_CONSTRAINT_MIN_TOLERANCE_ANGSTROM,
-        target.esd_angstrom * BOND_CONSTRAINT_ESD_MULTIPLIER,
+    Returns
+    -------
+    float or None
+        Half-width in angstroms, or None to omit the restraint.
+    """
+    return restraint_half_width(
+        target.esd_angstrom,
+        multiplier=BOND_CONSTRAINT_ESD_MULTIPLIER,
+        minimum=BOND_CONSTRAINT_MIN_TOLERANCE_ANGSTROM,
     )
 
 
-def angle_constraint_tolerance_degrees(target: AngleRestraintTarget) -> float:
-    """Return one conservative soft-window width for an angle target."""
+def angle_constraint_tolerance_degrees(target: AngleRestraintTarget) -> float | None:
+    """Return the soft angle window for a scaled target.
 
-    if target.esd_degrees is None:
-        return ANGLE_CONSTRAINT_MIN_TOLERANCE_DEGREES
+    Parameters
+    ----------
+    target : AngleRestraintTarget
+        Angle selected for this chemical state.
 
-    return max(
-        ANGLE_CONSTRAINT_MIN_TOLERANCE_DEGREES,
-        target.esd_degrees * ANGLE_CONSTRAINT_ESD_MULTIPLIER,
+    Returns
+    -------
+    float or None
+        Half-width in degrees, or None to omit the restraint.
+    """
+    return restraint_half_width(
+        target.esd_degrees,
+        multiplier=ANGLE_CONSTRAINT_ESD_MULTIPLIER,
+        minimum=ANGLE_CONSTRAINT_MIN_TOLERANCE_DEGREES,
     )
 
 

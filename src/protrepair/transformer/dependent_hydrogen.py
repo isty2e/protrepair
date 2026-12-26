@@ -1,36 +1,33 @@
-"""Dependent-hydrogen revalidation after accepted local refinement."""
+"""Coordinate-only H proposals for local refinement candidates."""
 
 from dataclasses import replace
 from typing import TypeVar
 
-from protrepair.chemistry import ComponentLibrary, RestraintLibrary
+from protrepair.chemistry import ComponentLibrary
 from protrepair.chemistry.microstate.context import PolymerMicrostateContext
 from protrepair.chemistry.microstate.preparation import AminoAcidPreparation
 from protrepair.chemistry.retained_non_polymer.evidence import (
     SelectedRetainedChemistry,
     evidence_by_residue_id,
 )
-from protrepair.diagnostics.clashes import ClashDetectionBasis
 from protrepair.diagnostics.events import ValidationIssue
 from protrepair.diagnostics.kinds import IssueSeverity
 from protrepair.diagnostics.parser_readability import (
     rdkit_no_conect_parser_failing_residue_ids,
 )
 from protrepair.io.pdb_projection import RDKitNoConectPDBBlockProjector
-from protrepair.scope import Scope
 from protrepair.structure.aggregate import ProteinStructure
 from protrepair.structure.labels import ResidueId
 from protrepair.structure.slots import AtomIndex
 from protrepair.transformer.artifacts import (
     MovedAtomDelta,
     RegionTransformationResult,
-    StructureDelta,
 )
 from protrepair.transformer.refinement.acceptance import (
     RefinementAcceptanceMetrics,
-    measure_refinement_acceptance_metrics_for_scope,
-    refinement_metrics_rejected,
 )
+from protrepair.transformer.refinement.candidate_selection import needs_hydrogen_update
+from protrepair.transformer.refinement.observations import RefinementObservationQuery
 
 ResultT = TypeVar("ResultT", bound=RegionTransformationResult)
 
@@ -38,42 +35,39 @@ ResultT = TypeVar("ResultT", bound=RegionTransformationResult)
 def revalidate_dependent_hydrogens_after_refinement(
     result: ResultT,
     *,
-    selected_scope: Scope,
-    component_library: ComponentLibrary,
-    restraint_library: RestraintLibrary,
-    current_metrics: RefinementAcceptanceMetrics | None = None,
-    clash_basis: ClashDetectionBasis | None = None,
-    pdb_block_projector: RDKitNoConectPDBBlockProjector | None = None,
+    query: RefinementObservationQuery,
+    current_metrics: RefinementAcceptanceMetrics,
     retained_non_polymer_chemistry_evidence: tuple[
         SelectedRetainedChemistry,
         ...,
     ] = (),
 ) -> ResultT:
-    """Re-materialize stale dependent hydrogens only behind validation gates."""
+    """Try a coordinate-only H refresh after an H-only parser failure.
 
-    active_current_metrics = current_metrics
-    if active_current_metrics is None:
-        active_current_metrics = measure_refinement_acceptance_metrics_for_scope(
-            result.refined_structure,
-            selected_scope=selected_scope,
-            component_library=component_library,
-            restraint_library=restraint_library,
-            clash_basis=clash_basis,
-            pdb_block_projector=pdb_block_projector,
-        )
-    if active_current_metrics.parser_compatibility.rdkit_sanitize_readable is not False:
+    Parameters
+    ----------
+    result : ResultT
+        Trial including preconditioning moves.
+    query : RefinementObservationQuery
+        Checks used for the selected proposal.
+    current_metrics : RefinementAcceptanceMetrics
+        Already measured metrics of the proposed pose.
+    retained_non_polymer_chemistry_evidence : tuple of SelectedRetainedChemistry
+        Retained chemistry for hydrogen preparation.
+
+    Returns
+    -------
+    ResultT
+        A trial for full reassessment, or the unchanged input.
+    """
+    if not needs_hydrogen_update(current_metrics):
         return result
 
-    hydrogen_only_failure = _has_hydrogen_only_parser_visibility_failure(
-        active_current_metrics
-    )
-    if not hydrogen_only_failure:
-        return result
-
+    component_library = query.component_library
     target_residue_ids = _dependent_hydrogen_revalidation_residue_ids(
         result,
         component_library=component_library,
-        pdb_block_projector=pdb_block_projector,
+        pdb_block_projector=query.pdb_block_projector,
     )
     if not target_residue_ids:
         return result
@@ -117,35 +111,11 @@ def revalidate_dependent_hydrogens_after_refinement(
     if not moved_hydrogen_atom_indices:
         return result
 
-    candidate_metrics = measure_refinement_acceptance_metrics_for_scope(
-        candidate_structure,
-        selected_scope=selected_scope,
-        component_library=component_library,
-        restraint_library=restraint_library,
-        clash_basis=clash_basis,
-        pdb_block_projector=pdb_block_projector,
-    )
-    if refinement_metrics_rejected(active_current_metrics, candidate_metrics):
-        return result
-
     return _with_refreshed_hydrogen_coordinates(
         result,
         candidate_structure=candidate_structure,
         moved_hydrogen_atom_indices=moved_hydrogen_atom_indices,
         appended_issues=hydrogen_result.issues,
-    )
-
-
-def _has_hydrogen_only_parser_visibility_failure(
-    metrics: RefinementAcceptanceMetrics,
-) -> bool:
-    """Return whether parser visibility currently fails only through H contacts."""
-
-    parser_compatibility = metrics.parser_compatibility
-    return (
-        parser_compatibility.rdkit_sanitize_readable is False
-        and parser_compatibility.extra_proximity_bond_count > 0
-        and parser_compatibility.extra_heavy_proximity_bond_count == 0
     )
 
 
@@ -244,11 +214,11 @@ def _is_coordinate_only_hydrogen_rematerialization(
     for atom_index in (
         AtomIndex(index) for index in range(current_structure.geometry.atom_count())
     ):
-        current_position = current_structure.geometry.atom_geometry(atom_index).position
-        candidate_position = candidate_structure.geometry.atom_geometry(
-            atom_index
-        ).position
-        if current_position == candidate_position:
+        current = current_structure.geometry.atom_geometry(atom_index)
+        candidate = candidate_structure.geometry.atom_geometry(atom_index)
+        if candidate.with_position(current.position) != current:
+            return False
+        if current.position == candidate.position:
             continue
 
         atom_site = current_structure.constitution.atom_site_at(atom_index)
@@ -294,28 +264,12 @@ def _with_refreshed_hydrogen_coordinates(
     return replace(
         result,
         refined_structure=candidate_structure,
-        delta=StructureDelta(
-            before_constitution=result.delta.before_constitution,
-            after_constitution=candidate_structure.constitution,
+        delta=replace(
+            result.delta,
             moved_atoms=(
                 *result.delta.moved_atoms,
-                *(
-                    MovedAtomDelta(
-                        before_atom_index=atom_index,
-                        after_atom_index=atom_index,
-                    )
-                    for atom_index in moved_hydrogen_atom_indices
-                ),
+                *(MovedAtomDelta(i, i) for i in moved_hydrogen_atom_indices),
             ),
-            created_atom_indices=result.delta.created_atom_indices,
-            deleted_atom_indices=result.delta.deleted_atom_indices,
-            created_residue_indices=result.delta.created_residue_indices,
-            deleted_residue_indices=result.delta.deleted_residue_indices,
-            residue_identity_rewrites=result.delta.residue_identity_rewrites,
-            residue_topology_rewrites=result.delta.residue_topology_rewrites,
-            atom_element_rewrites=result.delta.atom_element_rewrites,
-            atom_formal_charge_rewrites=result.delta.atom_formal_charge_rewrites,
-            bond_topology_rewrites=result.delta.bond_topology_rewrites,
         ),
         issues=(*result.issues, *appended_issues),
     )

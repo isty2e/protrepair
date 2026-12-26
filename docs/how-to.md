@@ -103,6 +103,21 @@ Hydrogen completion can still be blocked when required heavy atoms or chemistry
 are unavailable. Inspect `result.requested_goal_report` rather than assuming
 that a requested action succeeded.
 
+### Choose among hydrogen orientations
+
+When three newly built hydrogens on a methyl or ammonium group clash
+with their surroundings, polymer hydrogen completion tries turning them
+together. It checks nearby atoms, including other H and retained water,
+and keeps the smallest clear turn on a 5-degree grid. It leaves groups
+with supplied H, D or T out of this search.
+
+To compare the clear orientations by local MMFF94s energy, pass
+`WorkflowTransformRequests(prefer_mmff_hydrogen_orientations=True)`
+as `transform_requests` alongside the hydrogen goal above. This costs
+extra model builds. It does not minimize the structure. If the model
+is unavailable or the selected turn loses its advantage after the
+groups are placed together, that group keeps its first clear turn.
+
 ## Reconstruct A Missing Polymer Span From A Donor
 
 Use an explicit span request when another structure contains the residues that

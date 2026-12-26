@@ -1131,6 +1131,69 @@ def prepare_projected_clash_detection_context(
         include_ligands=normalized_policy.include_ligands,
         polar_chemistry=polar_chemistry,
     )
+    return _context_for_residues(structure, residue_contexts, normalized_policy)
+
+
+def hydrogen_placement_context(
+    structure: ProteinStructure, component_library: ComponentLibrary
+) -> ClashDetectionContext:
+    """Include stationary waters and H-H pairs when trying new H positions.
+
+    Parameters
+    ----------
+    structure : ProteinStructure
+        Fully assembled trial, including the generated H.
+    component_library : ComponentLibrary
+        Active definitions for the trial.
+
+    Returns
+    -------
+    ClashDetectionContext
+        Sites for local contact checks. The final water comparison still
+        checks custody and both baselines.
+
+    Raises
+    ------
+    UnknownElementRadiusError
+        A trial atom lacks a van der Waals radius.
+    """
+    contexts = build_residue_contexts(
+        structure, component_library=component_library, include_ligands=True
+    )
+    if structure.constitution.waters:
+        polar = (
+            contexts[0].polar_chemistry
+            if contexts
+            else PolarContactChemistry(
+                structure.constitution, structure.topology, component_library
+            )
+        )
+        contexts += tuple(
+            ResidueContext(
+                water,
+                structure.residue_geometry(
+                    structure.constitution.residue_index(water.residue_id)
+                ),
+                None,
+                ContactDomain.WATER,
+                None,
+                None,
+                polar,
+            )
+            for water in structure.constitution.waters
+        )
+    return _context_for_residues(
+        structure,
+        contexts,
+        ClashPolicy(include_hydrogen_hydrogen=True, include_ligands=True),
+    )
+
+
+def _context_for_residues(
+    structure: ProteinStructure,
+    residue_contexts: tuple[ResidueContext, ...],
+    normalized_policy: ClashPolicy,
+) -> ClashDetectionContext:
     elements = _atom_site_elements_from_residue_contexts(
         residue_contexts,
         policy=normalized_policy,

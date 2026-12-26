@@ -8,7 +8,10 @@ from unittest.mock import patch
 import pytest
 
 from protrepair import process_structure
-from protrepair.chemistry import build_default_component_library
+from protrepair.chemistry import (
+    build_default_component_library,
+    build_default_restraint_library,
+)
 from protrepair.diagnostics import detect_sidechain_stereochemistry
 from protrepair.diagnostics.events import ValidationIssue
 from protrepair.diagnostics.kinds import (
@@ -64,6 +67,11 @@ from protrepair.transformer.continuous.settings import ContinuousRelaxationForce
 from protrepair.transformer.local import LocalScopeSpec
 from protrepair.transformer.packing import PackingSpec
 from protrepair.transformer.packing.faspr import backend as faspr_backend
+from protrepair.transformer.refinement.observations import (
+    CoordinateTrialSeries,
+    ProductEvidence,
+    RefinementObservationQuery,
+)
 from protrepair.transformer.refinement.spec import RepairRefinementSpec
 from protrepair.transformer.result import TransformationResult
 from protrepair.workflow.actions import stereochemistry as stereo_action
@@ -1000,6 +1008,44 @@ def test_a_rigidly_moved_carrier_keeps_partial_credit(case):
         names = _unresolved(binding, structure, rid)
         assert case.unknown.atom_name in names
         assert case.selected.atom_name not in names
+
+
+@pytest.mark.parametrize("case", _CASES)
+def test_refinement_rechecks_a_stationary_placement_when_its_pocket_moves(case):
+    parent, binding = _staged(_source(case))
+    point = _geometry(parent, _OBSTACLE).position
+    clear = _moved_to(parent, _OBSTACLE, point.with_offset(0.01, 0.0, 0.0))
+    trial = _moved_to(parent, _OBSTACLE, _geometry(parent, case.selected).position)
+    query = RefinementObservationQuery(
+        focus_residue_ids=frozenset({_OBSTACLE.residue_id}),
+        component_library=_LIBRARY,
+        restraint_library=build_default_restraint_library(),
+    )
+    with backbone_repair_run(binding):
+        series = CoordinateTrialSeries(parent, query)
+        _, first = series.compare(clear)
+        assert first.unavailable == {case.unknown}
+        before, after = series.compare(trial)
+        assert before.unavailable == {case.unknown}
+        assert after.unavailable == {case.unknown, case.selected}
+        rid = case.selected.residue_id
+        prior, current = (
+            next(row for row in pose.coverage if row.residue_id == rid)
+            for pose in (before, after)
+        )
+        lost = set(current.unmeasured_terms) - set(prior.unmeasured_terms)
+        assert lost and all(case.selected.atom_name in term for term in lost)
+        if case is _CARBONYL:
+            assert case.anchor in before.assessed - after.assessed
+        assert (before, after) == tuple(
+            ProductEvidence.observe(pose, _LIBRARY, query.restraint_library)
+            for pose in (parent, trial)
+        )
+
+    # The same coordinates no longer carry this run's placement decisions.
+    unbound = series.compare(trial)
+    assert not unbound[0].unavailable
+    assert unbound == CoordinateTrialSeries(parent, query).compare(trial)
 
 
 @pytest.mark.parametrize("branch", _BRANCHES)

@@ -6,7 +6,13 @@ from pathlib import Path
 import pytest
 
 from protrepair import RepairRefinementSpec, StructureIngressOptions, process_structure
-from protrepair.chemistry import build_default_component_library
+from protrepair.chemistry import (
+    ComponentLibrary,
+    RestraintLibrary,
+    build_default_component_library,
+    build_default_restraint_library,
+)
+from protrepair.diagnostics import geometry as geometry_diagnostics
 from protrepair.diagnostics.clash_pair_generation import ContactDomain
 from protrepair.diagnostics.clashes import (
     ClashDetectionContext,
@@ -25,6 +31,7 @@ from protrepair.scope import (
     WholeStructureScope,
 )
 from protrepair.state import BondedGeometryState, HydrogenCoverageState
+from protrepair.state.bonded_geometry import FocusedBondedGeometry
 from protrepair.structure import ProteinStructure
 from protrepair.structure.backbone_availability import (
     BackboneAvailability,
@@ -38,6 +45,11 @@ from protrepair.transformer.continuous.binding import (
 )
 from protrepair.transformer.continuous.shared import apply_position_updates
 from protrepair.transformer.local.models import LocalScopeSpec
+from protrepair.transformer.refinement.acceptance import (
+    FocusRefinementQualityMetrics,
+    refinement_acceptance_metrics,
+)
+from protrepair.transformer.refinement.observations import RefinementObservationQuery
 from protrepair.transformer.result import TransformationResult
 from protrepair.workflow.actions.bonded_geometry import (
     BondedGeometryAttemptResult,
@@ -162,6 +174,34 @@ def test_alpha_chirality_can_change_without_a_geometry_warning(reflect: bool) ->
     assert not alpha.unassessed_centers
     assert [v.residue_id for v in alpha.violations] == ([_LEU] if reflect else [])
     assert alpha.consistent_centers == (() if reflect else (AtomRef(_LEU, "CA"),))
+
+
+def test_unscaled_dictionary_is_neither_a_warning_nor_a_satisfied_goal() -> None:
+    residue = ResidueId("A", 68)
+    goal = requested_process_goal(
+        scope=ResidueSetScope((residue,)), value=BondedGeometryState.WITHIN_TOLERANCE
+    )
+    source = read_structure(_FIXTURES / "refinement" / "4pep_sep68_local.pdb")
+    result = process_structure(source, requested_goals=(goal,))
+    assert not any(
+        issue.kind is ValidationIssueKind.INVALID_GEOMETRY
+        and residue in issue.scope.residue_ids
+        for issue in result.issues
+    )
+
+    report = result.validation_report
+    assert report is not None
+    row = next(r for r in report.reference_coverage if r.residue_id == residue)
+    assert row.unmeasured_terms and row.measured_targets
+    assert len(row.ungraded_measurements) == len(row.measured_targets)
+    (angle,) = row.reference.angle_targets_for_center("OG")
+    assert dict(row.ungraded_measurements)[angle] == pytest.approx(141.863, abs=0.001)
+
+    assert result.requested_goal_report is not None
+    outcome = result.requested_goal_report.outcome_for(goal)
+    assert outcome is not None and outcome.status is RequestedGoalStatus.UNMET
+    assert outcome.observed_state is None
+    assert not result.relaxation_executions
 
 
 def test_final_validation_keeps_findings_and_measurement_gaps_together() -> None:
@@ -448,6 +488,79 @@ def _prepared_carbonyl_trial() -> tuple[
         orphan_fragment_policy=OrphanFragmentPolicy.REBUILD,
     )
     return trial, carrier, context
+
+
+def test_trial_measures_each_carbonyl_once(monkeypatch) -> None:
+    trial, carrier, context = _prepared_carbonyl_trial()
+    measure = geometry_diagnostics.bond_angle_degrees
+    readings = []
+
+    def observe(residue, *, atom_name_1, center_atom_name, atom_name_2):
+        value = measure(
+            residue,
+            atom_name_1=atom_name_1,
+            center_atom_name=center_atom_name,
+            atom_name_2=atom_name_2,
+        )
+        if center_atom_name == "C" and {atom_name_1, atom_name_2} == {"CA", "O"}:
+            readings.append(value)
+        return value
+
+    monkeypatch.setattr(geometry_diagnostics, "bond_angle_degrees", observe)
+    outcome = trial.execute(carrier, context=context)
+    assert isinstance(outcome, BondedGeometryAttemptResult)
+    assert outcome.feedback.failure is None
+    assert outcome.structure != carrier.structure
+    assert readings == [
+        measure(
+            pose.residue_geometry(pose.constitution.residue_index(_LEU)),
+            atom_name_1="CA",
+            center_atom_name="C",
+            atom_name_2="O",
+        )
+        for pose in (carrier.structure, outcome.structure)
+    ]
+
+
+def test_trial_geometry_reuse_requires_the_same_measurement() -> None:
+    original = read_structure(_FIXTURES / "span-reconstruction" / "1ubq.pdb")
+    parent = _short_carbonyl(original)
+    components = build_default_component_library()
+    restraints = build_default_restraint_library()
+    focus = frozenset({_LEU})
+    observed = FocusedBondedGeometry(
+        parent, component_library=components, residue_ids=focus
+    )
+
+    def compare(
+        pose: ProteinStructure = parent,
+        *,
+        scope: frozenset[ResidueId] = focus,
+        library: ComponentLibrary = components,
+        references: RestraintLibrary = restraints,
+    ) -> FocusRefinementQualityMetrics:
+        query = RefinementObservationQuery(
+            focus_residue_ids=scope,
+            component_library=library,
+            restraint_library=references,
+        )
+        fresh = query.observe(pose)
+        offered = query.observe(pose, bonded_geometry=observed)
+        assert fresh == offered
+        return refinement_acceptance_metrics(fresh).focus_quality
+
+    assert compare().severe_restraint_backed_bond_length_outlier_count == 1
+    assert compare(original).geometry_outlier_count == 0
+    neighbor = compare(scope=frozenset({ResidueId("A", 9)}))
+    assert not neighbor.severe_bond_length_outliers
+    assert compare(library=ComponentLibrary()).geometry_outlier_count == 0
+    assert compare(references=RestraintLibrary()).fallback_geometry_outlier_count == 1
+
+    oxygen = AtomRef(_LEU, "O")
+    placement = BackbonePlacement("LEU", frozenset({"O"}), {}, "refused", oxygen)
+    binding = BackboneAvailability(parent, {_LEU: (placement,)}, lambda _: {})
+    with backbone_repair_run(binding):
+        assert compare().geometry_outlier_count == 0
 
 
 def test_rejected_trial_reports_only_new_and_deeper_crossing_pairs(monkeypatch) -> None:

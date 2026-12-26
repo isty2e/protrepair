@@ -34,7 +34,7 @@ pytestmark = pytest.mark.corpus
     (
         pytest.param(
             Path("tests/fixtures/corpus/pdb2a1d.ent"),
-            "b8474959152c79ca08b1290af70e6354f9094f2481580736f9f991664785d584",
+            "bea41d74627e1295a44817a6a5c3b5cfe79c75d2787090fd3849a132e80a7384",
             id="pdb2a1d",
         ),
         pytest.param(

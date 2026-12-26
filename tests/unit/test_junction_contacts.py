@@ -56,8 +56,9 @@ from protrepair.transformer.discrete.parser_witness_pre_untangle_scoring import 
     ParserWitnessContactAssessmentBasis,
 )
 from protrepair.transformer.refinement.acceptance import (
-    measure_refinement_acceptance_metrics,
+    refinement_acceptance_metrics,
 )
+from protrepair.transformer.refinement.observations import RefinementObservationQuery
 from protrepair.workflow.contracts import StructureIngressOptions
 from protrepair.workflow.contracts.planning import (
     WorkflowLigandContextMode,
@@ -432,13 +433,13 @@ def test_asn_flip_rebinds_junctions_and_contacts_for_each_score(
         assert indexed.near_covalent is not None
         assert len(indexed.near_covalent.contacts) == near
 
-        metrics = measure_refinement_acceptance_metrics(
-            pose,
+        query = RefinementObservationQuery(
             component_library=_LIBRARY,
             restraint_library=build_default_restraint_library(),
             focus_residue_ids=focus,
             clash_basis=basis,
-        ).focus_quality
+        )
+        metrics = refinement_acceptance_metrics(query.observe(pose)).focus_quality
         assert metrics.near_covalent_contact_count == near
         assert metrics.clash_count == len(indexed.steric.contacts) == 4
         assert metrics.clash_overlap_sum_angstrom == sum(

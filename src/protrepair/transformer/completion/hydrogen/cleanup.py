@@ -94,7 +94,7 @@ def cleanup_residual_hydrogen_clashes(
     )
     cleaned_residues_by_id: dict[ResidueId, CompletionResiduePayload] = {}
     if cleanup_targets:
-        clash_runtime = _build_hydrogen_cleanup_clash_runtime(clash_context)
+        clash_runtime = build_hydrogen_contact_grid(clash_context)
         current_residues_by_id: dict[ResidueId, CompletionResiduePayload] = {}
         for target in cleanup_targets:
             current_residue = cleaned_residues_by_id.get(target.residue_id)
@@ -152,7 +152,7 @@ def _cleanup_targeted_hydrogen(
     current_residue: CompletionResiduePayload,
     *,
     target: RotatableHydrogenCleanupTarget,
-    clash_runtime: "_HydrogenCleanupClashRuntime",
+    clash_runtime: "HydrogenContactGrid",
 ) -> CompletionResiduePayload | None:
     """Return a residue payload with one rotatable hydrogen reoriented if useful."""
 
@@ -191,8 +191,8 @@ def _cleanup_targeted_hydrogen(
 
 
 @dataclass(frozen=True, slots=True)
-class _HydrogenCleanupClashRuntime:
-    """Reusable clash state for residual rotatable-hydrogen cleanup."""
+class HydrogenContactGrid:
+    """Index stationary neighbors of trial H positions on one bound structure."""
 
     context: ClashDetectionContext
     hydrogen_sites_by_key: Mapping[tuple[ResidueId, str], DiagnosticAtomSite]
@@ -237,7 +237,7 @@ class _TargetedHydrogenClashScorer:
     """Score one moved hydrogen against the fixed atom sites in a structure."""
 
     hydrogen_site: DiagnosticAtomSite
-    clash_runtime: _HydrogenCleanupClashRuntime
+    clash_runtime: HydrogenContactGrid
 
     def clash_burden(
         self,
@@ -276,10 +276,22 @@ class _TargetedHydrogenClashScorer:
         return RotatableHydrogenClashBurden.from_positive_overlaps(overlaps)
 
 
-def _build_hydrogen_cleanup_clash_runtime(
+def build_hydrogen_contact_grid(
     context: ClashDetectionContext,
-) -> _HydrogenCleanupClashRuntime:
-    """Build reusable spatial clash state for rotatable-hydrogen cleanup."""
+) -> HydrogenContactGrid:
+    """Index H identities and the neighbors selected by the contact policy.
+
+    Parameters
+    ----------
+    context : ClashDetectionContext
+        Chemistry and sites for one pose.
+
+    Returns
+    -------
+    HydrogenContactGrid
+        H are always addressable as movers, but only indexed as obstacles
+        when the policy includes H-H pairs.
+    """
 
     hydrogen_sites_by_key: dict[tuple[ResidueId, str], DiagnosticAtomSite] = {}
     atom_sites_by_cell: dict[tuple[int, int, int], list[DiagnosticAtomSite]] = (
@@ -295,7 +307,7 @@ def _build_hydrogen_cleanup_clash_runtime(
 
         atom_sites_by_cell[cell_id(atom_site)].append(atom_site)
 
-    return _HydrogenCleanupClashRuntime(
+    return HydrogenContactGrid(
         context=context,
         hydrogen_sites_by_key=hydrogen_sites_by_key,
         atom_sites_by_cell={
@@ -308,7 +320,7 @@ def _build_targeted_hydrogen_clash_scorer(
     *,
     residue_id: ResidueId,
     hydrogen_atom_name: str,
-    clash_runtime: _HydrogenCleanupClashRuntime,
+    clash_runtime: HydrogenContactGrid,
 ) -> _TargetedHydrogenClashScorer:
     """Build a scorer for one residue-local movable hydrogen."""
 
