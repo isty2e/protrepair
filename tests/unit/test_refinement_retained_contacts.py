@@ -1,6 +1,7 @@
 """Local candidate selection observes retained contacts independently of FF mode."""
 
 from dataclasses import replace
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -65,13 +66,14 @@ from protrepair.transformer.local import (
     profile_transform_local_region,
     transform_local_region,
 )
+from protrepair.transformer.refinement import observations
 from protrepair.transformer.refinement.acceptance import (
     assess_refinement_result,
     product_regression,
     refinement_acceptance_metrics,
 )
 from protrepair.transformer.refinement.local_pipeline.assessment import (
-    assess_refinement_candidate,
+    assess_refinement_candidate_batch,
     execute_and_assess_refinement_candidate_batch,
     select_refinement_candidate,
 )
@@ -87,12 +89,16 @@ from protrepair.transformer.refinement.local_pipeline.request import (
     LocalRefinementRequest,
 )
 from protrepair.transformer.refinement.observations import (
+    CoordinateTrialSeries,
     ProductEvidence,
     RefinementObservationQuery,
     refinement_focus_residue_ids,
 )
 from protrepair.transformer.refinement.spec import RepairRefinementSpec
-from protrepair.transformer.refinement.speculative_planning import SpeculativeExecution
+from protrepair.transformer.refinement.speculative_planning import (
+    SpeculativeExecution,
+    SpeculativeExecutionBatch,
+)
 from protrepair.transformer.result import TransformationResult
 from protrepair.workflow.actions.context import TransformerExecutionContext
 from protrepair.workflow.actions.local_refinement import LocalRefinementTransformer
@@ -194,16 +200,18 @@ def _fragments(
 
 
 def _request(
-    source: ProteinStructure, library: ComponentLibrary
+    source: ProteinStructure,
+    library: ComponentLibrary,
+    *,
+    slots: tuple[int, ...] = (1,),
 ) -> LocalRefinementRequest:
-    rid = source.constitution.residue_slots[1].residue_id
+    selected = tuple(source.constitution.residue_slots[i].residue_id for i in slots)
+    indices = tuple(
+        i for rid in selected for i in source.constitution.atom_indices_for_residue(rid)
+    )
     context = ProteinTransformationContext.from_snapshot_atom_input(
         ProteinStructureSnapshot.from_structure(source),
-        AtomInput(
-            tuple(source.constitution.atom_indices_for_residue(rid)),
-            AtomInputBasis.RESIDUEWISE,
-            ResidueSetScope((rid,)),
-        ),
+        AtomInput(indices, AtomInputBasis.RESIDUEWISE, ResidueSetScope(selected)),
     )
     return LocalRefinementRequest.from_context(
         context,
@@ -215,8 +223,10 @@ def _request(
     )
 
 
-def _frame(source: ProteinStructure, offset: float) -> RegionTransformationResult:
-    rid = source.constitution.residue_slots[1].residue_id
+def _frame(
+    source: ProteinStructure, offset: float, *, slot: int = 1
+) -> RegionTransformationResult:
+    rid = source.constitution.residue_slots[slot].residue_id
     indices = source.constitution.atom_indices_for_residue(rid)
     return RegionTransformationResult(
         apply_position_updates(
@@ -458,7 +468,7 @@ def test_product_check_catches_an_h_pair_outside_the_ranking_focus() -> None:
             source.constitution.atom_index(left): point.with_offset(-1.36, 0, 0)
         },
     )
-    before, after = ProductEvidence.for_coordinate_trial(source, trial, query=query)
+    before, after = CoordinateTrialSeries(source, query).compare(trial)
     assert not before.overlaps
     assert set(after.overlaps) == {(left, right)}
     assert (
@@ -488,6 +498,66 @@ def test_retained_contacts_outside_selected_focus_do_not_add_local_burden() -> N
     assert metrics.focus_clash_count == 0
 
 
+def test_sibling_moves_compare_their_own_pairs_against_the_same_parent() -> None:
+    # Each pocket starts with a clash. Moving one pair slightly apart still
+    # leaves a hit: it would look new against the other pocket's parent hits.
+    source, library = _fragments(centers=(0, 2.65, 20, 22.65))
+    request = _request(source, library, slots=(1, 3))
+    proposal = RefinementExecutionCandidate(
+        request.context, RefinementCandidateLineage(), source
+    )
+    moves = tuple(
+        SpeculativeExecution(proposal, _frame(source, offset, slot=i))
+        for i, offset in ((1, 0.02), (3, 0.02), (1, -0.30))
+    )
+
+    def assess(*executions: ExecutedRefinementCandidate):
+        return assess_refinement_candidate_batch(
+            SpeculativeExecutionBatch(executions), request=request
+        ).evaluated_proposals
+
+    fresh = tuple(assess(move)[0] for move in moves)
+    assert [p.evaluation.is_accepted() for p in fresh] == [True, True, False]
+    for p in fresh[:2]:
+        assert p.evaluation.after_metrics.focus_clash_count == 2
+    with patch.object(
+        observations, "assess_heavy_geometry", wraps=observations.assess_heavy_geometry
+    ) as measure:
+        assert assess(moves[-1]) == (fresh[-1],)
+        measure.assert_not_called()
+        assert assess(*moves) == fresh
+        measured = [call.args[0] for call in measure.call_args_list]
+        assert len(measured) == 3
+        for pose in (source, *(m.outcome.refined_structure for m in moves[:2])):
+            assert sum(item is pose for item in measured) == 1
+    assert assess(*reversed(moves)) == tuple(reversed(fresh))
+
+
+def test_failed_first_comparison_does_not_publish_the_parent(monkeypatch) -> None:
+    source, library = _fragments()
+    request = _request(source, library)
+    query = request.observation_query(request.context.atom_input.as_scope())
+    series = CoordinateTrialSeries(source, query)
+    failed = _frame(source, 0.02).refined_structure
+    retry = _frame(source, 0.05).refined_structure
+    fresh = CoordinateTrialSeries(source, query).compare(retry)
+    measure = observations.assess_heavy_geometry
+    measured = []
+
+    def fail_on_trial(pose, **kwargs):
+        if pose is failed:
+            raise UnknownElementRadiusError("missing trial radius")
+        measured.append(pose)
+        return measure(pose, **kwargs)
+
+    monkeypatch.setattr(observations, "assess_heavy_geometry", fail_on_trial)
+    with pytest.raises(UnknownElementRadiusError, match="missing trial radius"):
+        series.compare(failed)
+    measured.clear()
+    assert series.compare(retry) == fresh
+    assert any(pose is source for pose in measured)
+
+
 def test_proposal_focus_does_not_narrow_the_parser_or_change_the_fallback() -> None:
     source, library = _fragments(centers=(0, 2.65, 100))
     request = _request(source, library)
@@ -498,9 +568,8 @@ def test_proposal_focus_does_not_narrow_the_parser_or_change_the_fallback() -> N
         AtomInputBasis.ATOMWISE,
         AtomSetScope((remote,)),
     )
-    cache = {}
 
-    def assess(fallback, selection):
+    def execution(fallback, selection) -> ExecutedRefinementCandidate:
         context = ProteinTransformationContext.from_snapshot_atom_input(
             ProteinStructureSnapshot.from_structure(fallback), selection
         )
@@ -513,16 +582,20 @@ def test_proposal_focus_does_not_narrow_the_parser_or_change_the_fallback() -> N
             (),
             "unchanged",
         )
-        return assess_refinement_candidate(
-            SpeculativeExecution(proposal, unchanged),
-            request=request,
-            before_metrics_cache=cache,
-        ).evaluation
+        return SpeculativeExecution(proposal, unchanged)
 
-    local = assess(source, request.context.atom_input)
-    far = assess(source, remote_input)
-    different_parent = assess(damaged, remote_input)
-    repeat = assess(source, remote_input)
+    batch = SpeculativeExecutionBatch(
+        (
+            execution(source, request.context.atom_input),
+            execution(source, remote_input),
+            execution(damaged, remote_input),
+            execution(source, remote_input),
+        )
+    )
+    result = assess_refinement_candidate_batch(batch, request=request)
+    local, far, different_parent, repeat = (
+        p.evaluation for p in result.evaluated_proposals
+    )
 
     assert local.before_metrics.focus_clash_count == 1
     assert far.before_metrics.focus_clash_count == 0

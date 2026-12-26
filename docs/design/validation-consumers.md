@@ -225,10 +225,18 @@ runs the no-CONECT parser on the entire structure except water. A distant
 parser failure can therefore coexist with zero local clashes.
 
 The [transformer](../../src/protrepair/transformer/refinement/local_pipeline/assessment.py)
-applies the same query to the fallback and trial. Within one request it
-can reuse fallback metrics for the same structure and selection. It
-measures each trial and any subsequent change to hydrogen coordinates
-afresh. The [acceptance policy](../../src/protrepair/transformer/refinement/acceptance.py)
+applies the same query to the fallback and trial. Within a batch it can
+reuse local metrics for the same fallback, selection and active chemistry
+bindings. It measures each trial and any subsequent change to hydrogen
+coordinates afresh.
+
+The first trial to reach the whole-product check also establishes the
+fallback's geometry, reference coverage, stereochemistry and contact
+sites. Later trials can reuse these observations while the fallback and
+bindings stay the same. Each move determines which contacts to check on
+**both** poses. A different move can expose a different set of pairs,
+so the transformer never reuses another trial's list of overlaps.
+The [acceptance policy](../../src/protrepair/transformer/refinement/acceptance.py)
 derives metrics from these reports and compares them without running
 diagnostics again.
 

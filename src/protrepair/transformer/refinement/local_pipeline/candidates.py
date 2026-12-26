@@ -6,7 +6,6 @@ from enum import Enum
 from typing import TYPE_CHECKING, TypeAlias
 
 from protrepair.errors import ModelInvariantError, RefinementError
-from protrepair.scope import Scope
 from protrepair.structure.aggregate import ProteinStructure
 from protrepair.transformer.artifacts import RegionTransformationResult
 from protrepair.transformer.artifacts.patch import StructureDelta
@@ -25,7 +24,6 @@ from protrepair.transformer.continuous.readiness import (
 from protrepair.transformer.continuous.result import ContinuousRelaxationResult
 from protrepair.transformer.refinement.acceptance import (
     AssessedRefinementResult,
-    RefinementAcceptanceMetrics,
 )
 from protrepair.transformer.refinement.candidate_selection import (
     admit_shorter_step,
@@ -401,4 +399,3 @@ SelectedRefinementCandidate: TypeAlias = SpeculativeAdoptionDecision[
     RegionTransformationResult,
     AssessedRefinementResult,
 ]
-BeforeMetricsCache: TypeAlias = dict[tuple[int, Scope], RefinementAcceptanceMetrics]

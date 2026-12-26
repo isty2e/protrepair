@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 
 from protrepair.chemistry.component.library import ComponentLibrary
+from protrepair.chemistry.microstate.context import PolymerChemistryBindings
 from protrepair.chemistry.restraint.library import RestraintLibrary
 from protrepair.diagnostics.clashes import (
     ClashDetectionBasis,
@@ -101,87 +102,8 @@ class ProductEvidence:
         context = prepare_clash_detection_context(
             structure, component_library=library, policy=ALL_ATOM_CONTACTS
         )
-        return cls._measure(structure, library, references, context, None, placeholders)
-
-    @classmethod
-    def for_coordinate_trial(
-        cls,
-        parent: ProteinStructure,
-        trial: ProteinStructure,
-        *,
-        query: "RefinementObservationQuery",
-    ) -> tuple["ProductEvidence", "ProductEvidence"]:
-        """Compare all pairs whose coordinates or exemption evidence can differ.
-
-        Parameters
-        ----------
-        parent, trial : ProteinStructure
-            Two poses of the same graph.
-        query : RefinementObservationQuery
-            Chemistry and references shared by both poses.
-
-        Returns
-        -------
-        tuple of ProductEvidence
-            Parent and trial observations on the same comparison domain.
-        """
-        library = query.component_library
-        basis = query.clash_basis
-        if basis is None or basis.policy != ALL_ATOM_CONTACTS:
-            basis = prepare_clash_detection_basis(
-                parent, component_library=library, policy=ALL_ATOM_CONTACTS
-            )
-        series = ClashPoseSeries(basis)
-
-        def bind(pose: ProteinStructure) -> ClashDetectionContext:
-            return series.bind_context(
-                pose,
-                component_library=library,
-                candidate_cell_size_angstrom=series.candidate_cell_size_angstrom,
-            )
-
-        left, right = bind(parent), bind(trial)
-        # On an unchanged inventory the basis fixes site order. The series
-        # shares a site only if its entire residue binding (including donors)
-        # is unchanged. Either end of a pair can invalidate its exemption.
-        affected = None
-        if left.unavailable == right.unavailable:
-            affected = frozenset(
-                a.residue_id
-                for a, b in zip(left.atom_sites, right.atom_sites, strict=True)
-                if a is not b
-            )
-        references = query.restraint_library
-        return (
-            cls._measure(parent, library, references, left, affected),
-            cls._measure(trial, library, references, right, affected),
-        )
-
-    @classmethod
-    def _measure(
-        cls,
-        structure: ProteinStructure,
-        library: ComponentLibrary,
-        references: RestraintLibrary,
-        context: ClashDetectionContext,
-        affected: frozenset[ResidueId] | None,
-        placeholders: frozenset[AtomRef] = frozenset(),
-    ) -> "ProductEvidence":
-        geometry, coverage = assess_heavy_geometry(
-            structure, component_library=library, restraint_library=references
-        )
-        stereo = (
-            assess_standard_alpha_carbon_chirality(structure),
-            detect_sidechain_stereochemistry(structure, component_library=library),
-        )
-        violations, assessed = _stereo_centers(stereo)
-        overlaps = contact_overlaps_by_pair(
-            context.detect_clashes(focus_residue_ids=affected).clashes
-        )
-        if placeholders:
-            overlaps = {k: v for k, v in overlaps.items() if placeholders.isdisjoint(k)}
-        return cls(
-            geometry, coverage, violations, assessed, overlaps, context.unavailable
+        return _MeasuredPose.measure(structure, library, references, context).evidence(
+            None, placeholders
         )
 
     @classmethod
@@ -229,6 +151,161 @@ class ProductEvidence:
             contacts.overlaps_by_pair(),
             contacts.unavailable,
         )
+
+
+@dataclass(frozen=True, slots=True)
+class _MeasuredPose:
+    """Full geometry and bound sites, before choosing any contact pairs."""
+
+    context: ClashDetectionContext
+    geometry: HeavyGeometryReport
+    coverage: tuple[ResidueReferenceCoverage, ...]
+    violations: frozenset[AtomRef]
+    assessed: frozenset[AtomRef]
+
+    @classmethod
+    def measure(
+        cls,
+        structure: ProteinStructure,
+        library: ComponentLibrary,
+        references: RestraintLibrary,
+        context: ClashDetectionContext,
+    ) -> "_MeasuredPose":
+        geometry, coverage = assess_heavy_geometry(
+            structure, component_library=library, restraint_library=references
+        )
+        violations, assessed = _stereo_centers(
+            (
+                assess_standard_alpha_carbon_chirality(structure),
+                detect_sidechain_stereochemistry(structure, component_library=library),
+            )
+        )
+        return cls(context, geometry, coverage, violations, assessed)
+
+    def evidence(
+        self,
+        affected: frozenset[ResidueId] | None,
+        placeholders: frozenset[AtomRef] = frozenset(),
+    ) -> ProductEvidence:
+        overlaps = contact_overlaps_by_pair(
+            self.context.detect_clashes(focus_residue_ids=affected).clashes
+        )
+        if placeholders:
+            overlaps = {k: v for k, v in overlaps.items() if placeholders.isdisjoint(k)}
+        return ProductEvidence(
+            self.geometry,
+            self.coverage,
+            self.violations,
+            self.assessed,
+            overlaps,
+            self.context.unavailable,
+        )
+
+
+class CoordinateTrialSeries:
+    """Compare coordinate trials against one parent under the current bindings.
+
+    Create a series for one refinement request. Its libraries and contact
+    basis stay fixed, even when individual proposals select different atoms.
+
+    Parameters
+    ----------
+    parent : ProteinStructure
+        Checked fallback shared by the trials.
+    query : RefinementObservationQuery
+        Libraries and contact basis for this scan. The ranking focus does
+        not restrict the product checks.
+    """
+
+    def __init__(
+        self, parent: ProteinStructure, query: "RefinementObservationQuery"
+    ) -> None:
+        self._parent = parent
+        self._query = query
+        self._reference: tuple[ClashPoseSeries, _MeasuredPose] | None = None
+        self._bindings = PolymerChemistryBindings()
+
+    def matches(self, parent: ProteinStructure) -> bool:
+        """Check whether a proposal in this request can use the stored parent.
+
+        Parameters
+        ----------
+        parent : ProteinStructure
+            Fallback for the next proposal in the same request.
+
+        Returns
+        -------
+        bool
+            True for the original object under the original run bindings.
+            This check does not compare libraries or contact bases across requests.
+        """
+        return self._parent is parent and self._bindings.is_current()
+
+    def compare(
+        self, trial: ProteinStructure
+    ) -> tuple[ProductEvidence, ProductEvidence]:
+        """Measure both sides on the contact domain of this particular move.
+
+        If the active chemistry bindings have changed, measure both poses
+        afresh and leave this series bound to its original context.
+
+        Parameters
+        ----------
+        trial : ProteinStructure
+            A new pose of the parent's molecular graph.
+
+        Returns
+        -------
+        tuple of ProductEvidence
+            Parent and trial findings, including newly unavailable sites.
+
+        Raises
+        ------
+        ValueError
+            The contact basis is incompatible with a pose or library.
+        """
+        if not self._bindings.is_current():
+            return CoordinateTrialSeries(self._parent, self._query).compare(trial)
+
+        query = self._query
+        library = query.component_library
+        references = query.restraint_library
+
+        def bind(pose: ProteinStructure) -> ClashDetectionContext:
+            return series.bind_context(
+                pose,
+                component_library=library,
+                candidate_cell_size_angstrom=series.candidate_cell_size_angstrom,
+            )
+
+        if self._reference is None:
+            basis = query.clash_basis
+            if basis is None or basis.policy != ALL_ATOM_CONTACTS:
+                basis = prepare_clash_detection_basis(
+                    self._parent, component_library=library, policy=ALL_ATOM_CONTACTS
+                )
+            series = ClashPoseSeries(basis)
+            left, right = bind(self._parent), bind(trial)
+            parent = _MeasuredPose.measure(self._parent, library, references, left)
+        else:
+            series, parent = self._reference
+            left, right = parent.context, bind(trial)
+
+        # A moved donor can change an exemption at two stationary endpoints.
+        # The series shares sites only for identical residue bindings.
+        affected = None
+        if left.unavailable == right.unavailable:
+            affected = frozenset(
+                a.residue_id
+                for a, b in zip(left.atom_sites, right.atom_sites, strict=True)
+                if a is not b
+            )
+        before = parent.evidence(affected)
+        after = _MeasuredPose.measure(trial, library, references, right).evidence(
+            affected
+        )
+        self._reference = series, parent
+        return before, after
 
 
 def _stereo_centers(
