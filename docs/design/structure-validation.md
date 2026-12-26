@@ -574,7 +574,7 @@ but does not assign aromaticity, validate valence or select a reference.
 
 For a pair with both ends in `D`, set aside
 [peptide caps](../../src/protrepair/chemistry/peptide_caps.py), including
-unresolved cap links. For the remaining pairs use the following partition:
+unresolved cap links. The ligand profile uses the following partition:
 
 | Canonical record | Evidence available to this comparison |
 | --- | --- |
@@ -589,11 +589,17 @@ For H/D/T require the same heavy parent in the topology's
 resolve identity from an untyped source record. It cannot turn `UNKNOWN`
 into `COVALENT`.
 
-A crossing joins distinct residues, at least one a retained ligand. A
+In this profile a crossing joins distinct residues, at least one a retained ligand. A
 verified crossing has role `Junction`. A verified edge that is not a junction
 has role `SupportOnly` if it shares one endpoint with a junction. Omit other
 verified edges. Only a junction can explain a direct hit. A support arm
 can help explain a two-bond hit.
+
+The internal [completion query](../../src/protrepair/diagnostics/junction_geometry.py)
+also measures crossings between polymer residues, including typed
+disulfides. A polymer C–N port pair can supply an arm but does not start
+a crossing. Coordination and hydrogen bonds still supply neither. Both
+profiles use the realized graph: an absent bond produces no angle row.
 
 **Readings.** Apply the following rules in order. A failure tag carries no
 numeric sentinel or free-form list of atoms.
@@ -622,8 +628,12 @@ are `Descriptive`; the other variants identify why a reading is `Blocked`.
 An uncertain edge can have a measured separation without establishing a bond.
 
 ```text
-BondLength    = { ends: Pair, order: Order, role: Role, distance: Separation }
-BondAngle     = { left: BondLength, right: BondLength, angle: AngleReading }
+Reference     = None | JunctionTarget | ReferenceGap
+BondLength    = { ends: Pair, order: Order, role: Role, distance: Separation,
+                  relationship_type: COVALENT | DISULFIDE, aromatic: bool,
+                  reference: Reference }
+BondAngle     = { left: BondLength, right: BondLength, angle: AngleReading,
+                  outer_distance: None | Separation, reference: Reference }
 UncertainEdge = { ends: Pair, order: Order, reason: LinkCause, distance: Separation }
 UncertainPath = Direct(UncertainEdge) | Via(BondLength, UncertainEdge)
 
@@ -638,14 +648,22 @@ ContactAssessment = { policy: ClashPolicy, unavailable: frozenset[AtomRef],
                       contacts: tuple[Contact, ...] }
 ```
 
-The fields constrain each other. For a given binding:
+`None` in `reference` or `outer_distance` means the ligand profile skipped
+that query. Completion measures the outer pair even when the center is
+unavailable or the pair lies outside the contact cutoff. It looks up
+[product references](../../src/protrepair/chemistry/restraint/junction.py)
+separately, so a blocked angle can still have a target. An unresolved
+order, unresolved roles, conflicting targets or no applicable entry
+leaves a `ReferenceGap`. Neither a target nor a gap grades the reading.
+
+The fields constrain each other. For a whole-structure binding:
 
 | Field | Admissible contents |
 | --- | --- |
 | `lengths` | One row per edge with a role, keyed by `Pair`. A junction encountered as an arm keeps its role. |
 | `angles` | One row per [angle key](#enumerate-terms-before-applying-a-contact-mask). Its arms are distinct rows in `lengths` with one common center and at least one junction. Order them by outer atom. |
 | `uncertain` | One `Direct` per uncertain crossing. One `Via` per distinct junction and uncertain edge sharing exactly one endpoint. Reuse the junction row from `lengths`. |
-| `policy` | The actual `ClashPolicy(include_ligands=True)` used for this search, with all other defaults. |
+| `policy` | The ligand query uses `ClashPolicy(include_ligands=True)`. Completion also includes H–H hits and runs a separate near-covalent search. |
 | `unavailable` | Both assessments share the same immutable set `D - S`, including every atom of a residue that lost all its sites. |
 | `contacts` | One row per original `StericClash`, preserving order and multiplicity even when a path explains the hit. |
 | `paths` | All matching direct junctions, angles and uncertain paths from the bonded assessment, in that order. Empty if none match. A support-only length cannot appear on its own. |
@@ -765,6 +783,9 @@ already does. An omission at ingress is a separate observation.
 4. Compare measurements on like terms. Compare excess only with the same
    reference and grading policy. Keep changes of reference, capability or
    coverage separate. Do not subtract the counts of unmatched findings.
+
+The [atom completion proposal](atom-completion-transitions.md) applies
+these rules when a fitter temporarily omits an observed fragment or H.
 
 For short-range contacts use the union of the two searches' witnesses and
 test the corresponding keys in both poses. Distinguish a pair proved beyond

@@ -2,7 +2,8 @@
 
 from dataclasses import replace
 from itertools import combinations, product
-from math import inf, nan, sqrt
+from math import cos, inf, nan, radians, sin, sqrt
+from pathlib import Path
 
 import pytest
 from tests.support.canonical_builders import (
@@ -28,6 +29,11 @@ from protrepair.chemistry import (
     build_default_component_library,
     build_default_restraint_library,
 )
+from protrepair.chemistry.restraint.junction import (
+    JunctionRestraints,
+    JunctionTarget,
+    ReferenceGap,
+)
 from protrepair.diagnostics import clashes
 from protrepair.diagnostics.geometry import GEOMETRY_DEGENERATE_NORM_EPSILON
 from protrepair.diagnostics.junction_geometry import (
@@ -43,14 +49,16 @@ from protrepair.diagnostics.junction_geometry import (
     LengthGap,
     LinkCause,
     Via,
+    assess_completion_junctions,
     assess_junction_contacts,
     assess_junction_geometry,
 )
 from protrepair.diagnostics.kinds import ValidationIssueKind
 from protrepair.geometry import Vec3
-from protrepair.io import read_structure_string
+from protrepair.io import read_structure, read_structure_string
 from protrepair.io.ingress_policy import (
     NonPolymerRetentionPolicy,
+    OccupancyPolicy,
     RetentionAction,
     StructureNormalizationPolicy,
 )
@@ -148,6 +156,236 @@ def _bond(
 
 def _observe(source: ProteinStructure) -> BondedGeometryAssessment:
     return assess_junction_geometry(source, component_library=_LIBRARY)
+
+
+@pytest.mark.parametrize(
+    "kind", [BondRelationshipType.DISULFIDE, BondRelationshipType.COVALENT]
+)
+def test_completion_measures_both_sides_of_a_polymer_bridge(
+    kind: BondRelationshipType,
+) -> None:
+    first, second = ResidueId("P", 1), ResidueId("P", 8)
+    a, b = AtomRef(first, "CB"), AtomRef(first, "SG")
+    c, d = AtomRef(second, "SG"), AtomRef(second, "CB")
+    chain = chain_payload(
+        "P",
+        tuple(
+            residue_payload(
+                component_id="CYS",
+                residue_id=rid,
+                atoms=(
+                    atom_payload("CB", "C", Vec3(x, y, 0.0)),
+                    atom_payload("SG", "S", Vec3(x, 0.0, 0.0)),
+                ),
+            )
+            for rid, x, y in ((first, 0.0, 1.8), (second, 2.04, -1.8))
+        ),
+    )
+    src = build_structure(chains=(chain,), source_format=FileFormat.PDB)
+    source = with_bonds(
+        src, (_bond(src, c, d), _bond(src, c, b, kind=kind), _bond(src, a, b))
+    )
+    assert not _observe(source).lengths
+    result = assess_completion_junctions(
+        source, component_library=_LIBRARY, focus_residue_ids=frozenset({first})
+    )
+    (link,) = (row for row in result.junctions.lengths if row.role is BondRole.JUNCTION)
+    assert (link.ends, link.relationship_type, link.order) == ((b, c), kind, 1)
+    assert link.distance == pytest.approx(2.04)
+    assert link.reference is ReferenceGap.NO_REFERENCE
+    near, far = result.junctions.angles
+    assert _angle_key(near) == (b, a, c)
+    assert _angle_key(far) == (c, b, d)
+    assert near.angle == far.angle == pytest.approx(90.0)
+    assert far.right.ends == (d, c)
+    assert far.outer_distance == pytest.approx(sqrt(2.04**2 + 1.8**2))
+    assert not result.junctions.uncertain
+
+
+@pytest.mark.parametrize(
+    ("occupancy", "distance"),
+    [(OccupancyPolicy.HIGHEST, 5.400606), (OccupancyPolicy.LOWEST, 2.086521)],
+)
+def test_deposited_bridge_follows_selected_coordinates_not_ssbond_distance(
+    occupancy: OccupancyPolicy,
+    distance: float,
+) -> None:
+    # The same 2.09 A SSBOND record accompanies both conformers.
+    source = read_structure(
+        Path(__file__).resolve().parents[1] / "fixtures/corpus/pdb4gcr.ent",
+        policy=StructureNormalizationPolicy(occupancy_policy=occupancy),
+    )
+    first, second = ResidueId("A", 18), ResidueId("A", 22)
+    view = assess_completion_junctions(
+        source, component_library=_LIBRARY, focus_residue_ids=frozenset({first})
+    )
+    (bridge,) = (row for row in view.junctions.lengths if row.role is BondRole.JUNCTION)
+    assert bridge.ends == (AtomRef(first, "SG"), AtomRef(second, "SG"))
+    assert bridge.relationship_type is BondRelationshipType.DISULFIDE
+    assert bridge.distance == pytest.approx(distance)
+    assert bridge.reference is ReferenceGap.NO_REFERENCE
+    assert {_angle_key(row)[0] for row in view.junctions.angles} == set(bridge.ends)
+
+
+@pytest.mark.parametrize("angle", [35.0, 115.0, 180.0])
+def test_readings_survive_both_explained_hits_and_no_hits(angle: float) -> None:
+    t = radians(angle)
+    src = _graph(
+        left=Vec3(1.43 * cos(t), 1.43 * sin(t), 0.0), right=Vec3(1.58, 0.0, 0.0)
+    )
+    source = with_bonds(src, (_bond(src, _A, _B), _bond(src, _A, _C)))
+    result = assess_completion_junctions(
+        source, component_library=_LIBRARY, focus_residue_ids=frozenset({_A.residue_id})
+    )
+    (reading,) = result.junctions.angles
+    assert reading.angle == pytest.approx(angle)
+    assert reading.outer_distance == pytest.approx(
+        sqrt(1.43**2 + 1.58**2 - 2 * 1.43 * 1.58 * cos(t))
+    )
+    assert reading.reference is ReferenceGap.NO_REFERENCE
+    pair = _pair(_B, _C)
+    assert result.near_covalent is not None
+    assert (pair in result.near_covalent.overlaps_by_pair()) == (angle == 35)
+    assert (pair in result.steric.overlaps_by_pair()) == (angle < 180)
+    if angle < 180:
+        hit = _between(result.steric, _B, _C)
+        assert hit.disposition is ContactDisposition.BONDED_NEIGHBOR
+        assert hit.paths == (reading,)
+        assert hit.hit.overlap_angstrom > 0.0
+
+
+def test_reference_and_outer_pair_survive_unavailable_angle_center(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    src = _graph()
+    source = with_bonds(src, (_bond(src, _A, _B), _bond(src, _A, _C)))
+    target = JunctionTarget(
+        (_B, _A, _C), ("branch", "center", "anchor"), "synthetic", "v1", 110.0, 3.0
+    )
+    reverse = replace(target, atoms=(_C, _A, _B), roles=("anchor", "center", "branch"))
+    references = JunctionRestraints(
+        source, component_library=_LIBRARY, matches=(reverse, target)
+    )
+    monkeypatch.setattr(
+        clashes,
+        "unresolved_atom_names",
+        lambda _, rid: frozenset({"CA"}) if rid == _A.residue_id else frozenset(),
+    )
+    result = assess_completion_junctions(
+        source,
+        component_library=_LIBRARY,
+        focus_residue_ids=frozenset({_B.residue_id}),
+        references=references,
+    )
+    (reading,) = result.junctions.angles
+    assert reading.angle is AngleGap.BLOCKED_BY_ARMS
+    assert reading.outer_distance == pytest.approx(sqrt(2.0))
+    assert reading.reference == target
+    assert (
+        _between(result.steric, _B, _C).disposition
+        is ContactDisposition.UNUSABLE_PATH_WITNESS
+    )
+
+
+def test_completion_keeps_unresolved_paths_and_respects_chemical_boundaries() -> None:
+    src = _graph()
+    source = with_bonds(
+        src,
+        (
+            _bond(src, _A, _C, kind=BondRelationshipType.UNKNOWN),
+            _bond(src, _C, _D),
+            _bond(src, _A, _D, kind=BondRelationshipType.METAL_COORDINATION),
+            _bond(src, _B, _D, kind=BondRelationshipType.HYDROGEN_BOND),
+        ),
+    )
+    view = assess_completion_junctions(
+        source, component_library=_LIBRARY, focus_residue_ids=frozenset({_A.residue_id})
+    )
+    assert not view.junctions.lengths and not view.junctions.angles
+    direct, via = view.junctions.uncertain
+    assert isinstance(direct, Direct) and isinstance(via, Via)
+    assert via.edge is direct.edge
+    assert direct.edge.ends == _pair(_A, _C)
+    assert direct.edge.reason is LinkCause.UNKNOWN_RELATIONSHIP
+    assert via.junction.ends == _pair(_C, _D)
+    assert (
+        _between(view.steric, _A, _C).disposition is ContactDisposition.UNRESOLVED_PATH
+    )
+
+
+def test_role_gap_is_local_to_the_correct_angle_center() -> None:
+    src = _graph()
+    source = with_bonds(
+        src, (_bond(src, _A, _B), _bond(src, _A, _C), _bond(src, _B, _C))
+    )
+    matched = JunctionTarget(
+        (_A, _B, _C), ("one", "two", "three"), "synthetic", "v1", 90.0
+    )
+    references = JunctionRestraints(
+        source,
+        component_library=_LIBRARY,
+        matches=(matched,),
+        unresolved_roles=((_B, _A, _C),),
+    )
+    view = assess_completion_junctions(
+        source,
+        component_library=_LIBRARY,
+        focus_residue_ids=frozenset({_A.residue_id}),
+        references=references,
+    )
+    by_center = {_angle_key(row)[0]: row for row in view.junctions.angles}
+    assert by_center[_A].angle == pytest.approx(90.0)
+    assert by_center[_A].reference is ReferenceGap.UNRESOLVED_ROLES
+    assert by_center[_B].angle == pytest.approx(45.0)
+    assert by_center[_B].reference == matched
+    assert by_center[_C].reference is ReferenceGap.NO_REFERENCE
+
+
+def test_conflicting_targets_and_unknown_order_never_choose_by_distance() -> None:
+    src = _graph()
+    source = with_bonds(
+        src, (_bond(src, _A, _B), _bond(src, _A, _C), _bond(src, _A, _D, order=None))
+    )
+    exact = JunctionTarget((_A, _C), ("center", "anchor"), "synthetic", "v1", 1.0)
+    other = replace(exact, value=1.5)
+    unverified = replace(exact, atoms=(_A, _D))
+    for matches in ((exact, other), (other, exact)):
+        references = JunctionRestraints(
+            source, component_library=_LIBRARY, matches=(*matches, unverified)
+        )
+        result = assess_completion_junctions(
+            source,
+            component_library=_LIBRARY,
+            focus_residue_ids=frozenset({_A.residue_id}),
+            references=references,
+        )
+        rows = {r.ends: r for r in result.junctions.lengths}
+        assert rows[_pair(_A, _C)].distance == 1.0
+        assert rows[_pair(_A, _C)].reference is ReferenceGap.CONFLICTING_TARGETS
+        assert rows[_pair(_A, _D)].reference is ReferenceGap.UNRESOLVED_ORDER
+        assert rows[_pair(_A, _D)].order is None
+        assert len(result.junctions.angles) == 3
+        for angle in result.junctions.angles:
+            if _D in _angle_key(angle):
+                assert angle.reference is ReferenceGap.UNRESOLVED_ORDER
+
+
+def test_references_cannot_be_carried_over_to_a_new_structure_or_library() -> None:
+    src = _graph()
+    source = with_bonds(src, (_bond(src, _A, _C),))
+    target = JunctionTarget((_A, _C), ("center", "anchor"), "synthetic", "v1", 1.0)
+    references = JunctionRestraints(
+        source, component_library=_LIBRARY, matches=(target,)
+    )
+    changed_order = with_bonds(src, (_bond(src, _A, _C, order=2),))
+    for candidate, library in ((changed_order, _LIBRARY), (source, replace(_LIBRARY))):
+        with pytest.raises(ValueError, match="snapshot"):
+            assess_completion_junctions(
+                candidate,
+                component_library=library,
+                focus_residue_ids=frozenset({_A.residue_id}),
+                references=references,
+            )
 
 
 def _between(report: ContactAssessment, a: AtomRef, b: AtomRef) -> Contact:
@@ -282,10 +520,23 @@ def test_all_four_atom_graphs_against_outer_pair_census(
             _bond(source, *p, kind=BondRelationshipType.UNKNOWN, order=4)
             for p in unknown
         )
+        snapshot = with_bonds(source, bonds)
         geometry, contacts = assess_junction_contacts(
-            with_bonds(source, bonds), component_library=_LIBRARY
+            snapshot, component_library=_LIBRARY
         )
         _check_census(geometry, contacts, known, unknown, unavailable)
+        completion = assess_completion_junctions(
+            snapshot,
+            component_library=_LIBRARY,
+            focus_residue_ids=frozenset(ref.residue_id for ref in _REFS),
+        )
+        _check_census(
+            completion.junctions, completion.steric, known, unknown, unavailable
+        )
+        assert completion.steric.raw_report() == contacts.raw_report()
+        for term in completion.junctions.angles:
+            _, a, b = _angle_key(term)
+            assert term.outer_distance == _square_distance((a, b), unavailable)
 
 
 def test_three_bonds_do_not_explain_a_hit_and_contact_focus_excludes_its_center() -> (
@@ -492,7 +743,19 @@ def test_polymer_bond_can_support_a_ligand_angle_but_is_not_a_junction() -> None
     crossing = _bond(source, nitrogen, ligand)
     assert _observe(with_bonds(source, (peptide,))) == _observe(with_bonds(source, ()))
 
-    result = _observe(with_bonds(source, (peptide, crossing)))
+    linked = with_bonds(source, (peptide, crossing))
+    result = _observe(linked)
+    completion = assess_completion_junctions(
+        linked,
+        component_library=_LIBRARY,
+        focus_residue_ids=frozenset({SER.residue_id}),
+    )
+    assert {row.ends: row.role for row in completion.junctions.lengths} == {
+        _pair(carbon, nitrogen): BondRole.SUPPORT_ONLY,
+        _pair(nitrogen, ligand): BondRole.JUNCTION,
+    }
+    (junction_angle,) = completion.junctions.angles
+    assert _angle_key(junction_angle) == (nitrogen, carbon, ligand)
     assert {row.ends: row.role for row in result.lengths} == {
         _pair(carbon, nitrogen): BondRole.SUPPORT_ONLY,
         _pair(nitrogen, ligand): BondRole.JUNCTION,
