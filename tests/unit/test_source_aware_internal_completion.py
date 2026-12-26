@@ -5,6 +5,12 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from tests.support.canonical_builders import (
+    atom_payload,
+    build_structure,
+    chain_payload,
+    residue_payload,
+)
 
 from protrepair.api import process_structure
 from protrepair.chemistry.component.semantics import HeavyAtomSemantics
@@ -14,16 +20,18 @@ from protrepair.chemistry.standard.heavy_atom_programs import (
 )
 from protrepair.chemistry.standard.restraints import STANDARD_RESTRAINT_TEMPLATES
 from protrepair.diagnostics.kinds import IssueSeverity, ValidationIssueKind
-from protrepair.geometry import InternalCoordinateFrame
+from protrepair.geometry import InternalCoordinateFrame, Vec3
 from protrepair.io import read_structure, read_structure_string
 from protrepair.scope import ResidueSetScope, WholeStructureScope
 from protrepair.state import HydrogenCoverageState, SidechainHeavyAtomCompletenessState
-from protrepair.structure.labels import ResidueId
+from protrepair.structure.labels import AtomRef, ResidueId
 from protrepair.structure.provenance import FileFormat
+from protrepair.structure.slots import ResidueIndex
 from protrepair.transformer.completion.atom.internal_coordinates import (
     InternalCoordinateEnvironment,
 )
 from protrepair.transformer.completion.heavy.core import repair_heavy_atoms_core
+from protrepair.transformer.completion.policies import OrphanFragmentPolicy
 from protrepair.transformer.completion.shared.domain import CompletionResiduePayload
 from protrepair.workflow.contracts import requested_process_goal
 
@@ -103,6 +111,87 @@ def test_heavy_repair_pipeline_preserves_connected_tyr_source_prefix() -> None:
     assert (
         len(result.structure.constitution.residue_site_at(after_index).atom_sites) == 12
     )
+
+
+@pytest.mark.parametrize("policy", tuple(OrphanFragmentPolicy))
+def test_rebuilding_cb_cannot_move_a_disulfide(policy: OrphanFragmentPolicy) -> None:
+    original = read_structure(CRAMBIN)
+    rid, partner = ResidueId("A", 3), ResidueId("A", 40)
+    source = original.without_atom_refs({AtomRef(rid, "CB")})
+    endpoints = (AtomRef(rid, "SG"), AtomRef(partner, "SG"))
+    bond = source.topology.bond_between(
+        *(source.constitution.atom_index(ref) for ref in endpoints)
+    )
+    assert bond is not None
+    output = repair_heavy_atoms_core(
+        source,
+        target_residue_ids=frozenset({rid}),
+        orphan_fragment_policy=policy,
+        augment_c_terminal_oxt=False,
+    ).structure
+    assert output.constitution.resolve_atom_index(AtomRef(rid, "CB")) is not None
+    for ref in endpoints:
+        assert output.geometry.atom_geometry(
+            output.constitution.atom_index(ref)
+        ) == source.geometry.atom_geometry(source.constitution.atom_index(ref))
+    assert output.topology.bond_between(
+        *(output.constitution.atom_index(ref) for ref in endpoints)
+    ) == replace(
+        bond,
+        atom_index_1=output.constitution.atom_index(endpoints[0]),
+        atom_index_2=output.constitution.atom_index(endpoints[1]),
+    )
+
+
+@pytest.mark.parametrize("charge", (0, 1))
+def test_rebuilt_unlinked_fragment_keeps_its_own_fields(charge: int) -> None:
+    rid = ResidueId("A", 6)
+    source = read_structure(UBIQUITIN).without_atom_refs({AtomRef(rid, "CG")})
+    index = source.constitution.residue_index(rid)
+    source = source.with_updated_residue_facets(
+        source.constitution.residue_site_at(index),
+        residue_geometry=source.residue_geometry(index),
+        formal_charge_by_atom_name=(("NZ", charge),),
+    )
+    output = repair_heavy_atoms_core(
+        source,
+        target_residue_ids=frozenset({rid}),
+        orphan_fragment_policy=OrphanFragmentPolicy.REBUILD,
+        augment_c_terminal_oxt=False,
+    ).structure
+
+    before = source.residue_geometry(index).atom_geometry("NZ")
+    after = output.residue_geometry(index).atom_geometry("NZ")
+    assert output.constitution.resolve_atom_index(AtomRef(rid, "CG")) is not None
+    assert after.position != before.position
+    assert after == before.with_position(after.position)
+    assert output.residue_formal_charge_by_atom_name(index) == (("NZ", charge),)
+
+
+def test_normalizing_atom_names_keeps_declared_bonds_through_repair() -> None:
+    rows = [
+        row.replace(" CD1 ", " CD  ")
+        for row in Path("tests/fixtures/pdb/1aho.pdb").read_text().splitlines()
+        if row.startswith("ATOM ") and row[21:26] == "A   6"
+    ]
+    source = read_structure_string(
+        "\n".join([*rows, "CONECT   81   79   90", "END", ""]), FileFormat.PDB
+    )
+    rid = ResidueId("A", 6)
+    output = repair_heavy_atoms_core(source, augment_c_terminal_oxt=False).structure
+    before = source.constitution.atom_index(AtomRef(rid, "CD"))
+    after = output.constitution.atom_index(AtomRef(rid, "CD1"))
+    assert source.geometry.atom_geometry(before) == output.geometry.atom_geometry(after)
+    for atom in ("CG1", "HD11"):
+        partner = AtomRef(rid, atom)
+        bond = source.topology.bond_between(
+            before, source.constitution.atom_index(partner)
+        )
+        assert bond is not None and bond.source_metadata is not None
+        assert (
+            output.topology.bond_between(after, output.constitution.atom_index(partner))
+            == bond
+        )
 
 
 def test_hydrogen_goal_keeps_the_carbonyl_oxygen_when_carbon_is_missing() -> None:
@@ -368,6 +457,154 @@ def test_custom_coherent_replacement_program_remains_literal() -> None:
     STANDARD_HEAVY_ATOM_SEMANTICS["PHE"].program.apply(context)
     assert context.geometry.position("CG") != source.position("CG")
     assert context.torsion(("N", "CA", "CB", "CG")) == pytest.approx(-64.7)
+
+
+@pytest.mark.parametrize(
+    ("number", "parent", "hydrogens", "missing"),
+    ((8, "CB", ("HB2", "HB3"), "CG"), (37, "CG", ("HG2", "HG3"), "CD")),
+)
+@pytest.mark.parametrize("isotope", ("H", "D", "T"))
+def test_observed_hydrogen_arms_constrain_a_missing_branch(
+    number: int, parent: str, hydrogens: tuple[str, str], missing: str, isotope: str
+) -> None:
+    original = _source_payload(
+        Path("tests/fixtures/pdb/1aho.pdb"), ResidueId("A", number)
+    )
+    keep = {"N", "CA", "C", "O", "CB", parent, *hydrogens}
+    gap = original.without_atom_sites(set(original.atom_names()) - keep)
+    site = replace(
+        gap.residue_site,
+        atom_sites=tuple(
+            replace(atom, element=isotope) if atom.is_hydrogen() else atom
+            for atom in gap.atom_sites
+        ),
+    )
+    source = build_structure(
+        chains=(chain_payload("A", ((site, gap.residue_geometry, ()),)),),
+        source_format=FileFormat.PDB,
+    )
+    result = repair_heavy_atoms_core(source, augment_c_terminal_oxt=False)
+    final = result.structure.constitution.residue_site_at(ResidueIndex(0))
+    geometry = result.structure.residue_geometry(ResidueIndex(0))
+    assert final.has_atom_site(missing)
+    assert geometry.position(missing).distance_to(original.position(missing)) < 0.3
+    for atom in site.atom_sites:
+        assert final.atom_site(atom.name) == atom
+        assert geometry.atom_geometry(atom.name) == gap.atom_geometry(atom.name)
+    center = geometry.position(parent).to_array()
+    for name in hydrogens:
+        x = geometry.position(name).to_array() - center
+        y = geometry.position(missing).to_array() - center
+        angle = np.degrees(np.arccos(x @ y / (np.linalg.norm(x) * np.linalg.norm(y))))
+        assert 94.47 <= angle <= 124.47
+
+
+def test_unreliable_fixed_hydrogen_cannot_drive_a_new_placement() -> None:
+    original = _source_payload(Path("tests/fixtures/pdb/1aho.pdb"), ResidueId("A", 19))
+    keep = {"N", "CA", "C", "O", "CB", "HB2", "HB3"}
+    gap = original.without_atom_sites(set(original.atom_names()) - keep)
+    assert gap.position("CB").distance_to(gap.position("HB2")) < 0.84
+    source = build_structure(
+        chains=(chain_payload("A", ((gap.residue_site, gap.residue_geometry, ()),)),),
+        source_format=FileFormat.PDB,
+    )
+    result = repair_heavy_atoms_core(source, augment_c_terminal_oxt=False)
+    assert not result.repairs
+    assert result.structure.geometry == source.geometry
+    assert any("CG" in issue.atom_names for issue in result.issues)
+
+
+@pytest.mark.parametrize("endpoint", ("CB", "HB2"))
+def test_observed_hydrogen_fit_respects_out_of_chain_connections(endpoint: str) -> None:
+    records = [
+        line
+        for line in Path("tests/fixtures/pdb/1aho.pdb").read_text().splitlines()
+        if line.startswith("ATOM")
+        and line[17:26] == "ASP A   8"
+        and line[12:16].strip() in {"N", "CA", "C", "O", "CB", "HB2", "HB3"}
+    ]
+    serial = next(line[6:11] for line in records if line[12:16].strip() == endpoint)
+    records.append(
+        "HETATM  900  C1  LIG L   1      25.000   0.000   0.000  1.00 10.00           C"
+    )
+    rid = ResidueId("A", 8)
+    ligand = AtomRef(ResidueId("L", 1), "C1")
+    for linked in (False, True):
+        lines = [*records, f"CONECT{serial}  900"] if linked else records
+        source = read_structure_string("\n".join([*lines, "END", ""]), FileFormat.PDB)
+        bond = source.topology.bond_between(
+            source.constitution.atom_index(AtomRef(rid, endpoint)),
+            source.constitution.atom_index(ligand),
+        )
+        assert (bond is not None) == linked
+        result = repair_heavy_atoms_core(source, augment_c_terminal_oxt=False)
+        if linked:
+            assert not result.repairs
+            assert result.structure.geometry == source.geometry
+        else:
+            assert (
+                result.structure.constitution.resolve_atom_index(AtomRef(rid, "CG"))
+                is not None
+            )
+
+
+@pytest.mark.parametrize("xyz", (Vec3(7, -1, 2), Vec3(500, 0, 0)))
+def test_unavailable_hydrogen_does_not_supply_a_direction(xyz: Vec3) -> None:
+    original = _source_payload(Path("tests/fixtures/pdb/1aho.pdb"), ResidueId("A", 8))
+    keep = {"N", "CA", "C", "O", "CB", "HB2", "HB3"}
+    gap = original.without_atom_sites(set(original.atom_names()) - keep)
+    dummy = replace(gap.atom_geometry("HB3"), position=xyz, occupancy=0.0)
+    geometry = gap.residue_geometry.with_atom_geometries((("HB3", dummy),))
+    source = build_structure(
+        chains=(chain_payload("A", ((gap.residue_site, geometry, ()),)),),
+        source_format=FileFormat.PDB,
+    )
+    result = repair_heavy_atoms_core(source, augment_c_terminal_oxt=False)
+    assert not result.repairs
+    assert result.structure.geometry == source.geometry
+    assert any("HB3" in issue.message for issue in result.issues)
+
+
+def test_one_observed_hydrogen_leaves_two_directions_for_the_pocket() -> None:
+    original = _source_payload(Path("tests/fixtures/pdb/1aho.pdb"), ResidueId("A", 33))
+    keep = {"N", "CA", "C", "O", "CB", "HB3"}
+    gap = original.without_atom_sites(set(original.atom_names()) - keep)
+    cb = gap.position("CB").to_array()
+
+    def attempt(*blocked: Vec3) -> Vec3 | None:
+        obstacles = tuple(
+            residue_payload(
+                residue_id=ResidueId("L", index),
+                component_id="LIG",
+                is_hetero=True,
+                atoms=(
+                    atom_payload(
+                        "C1",
+                        "C",
+                        Vec3.from_iterable(cb + 2.5 * (point.to_array() - cb)),
+                    ),
+                ),
+            )
+            for index, point in enumerate(blocked, start=1)
+        )
+        source = build_structure(
+            chains=(
+                chain_payload("A", ((gap.residue_site, gap.residue_geometry, ()),)),
+            ),
+            ligands=obstacles,
+            source_format=FileFormat.PDB,
+        )
+        result = repair_heavy_atoms_core(source, augment_c_terminal_oxt=False)
+        if not result.repairs:
+            assert result.issues and result.structure.geometry == source.geometry
+            return None
+        return result.structure.residue_geometry(ResidueIndex(0)).position("OG")
+
+    first = attempt()
+    assert first is not None
+    second = attempt(first)
+    assert second is not None and second.distance_to(first) > 1.5
+    assert attempt(first, second) is None
 
 
 def test_partial_completion_preserves_scalar_metadata() -> None:

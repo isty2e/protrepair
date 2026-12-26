@@ -7,12 +7,10 @@ from protrepair.chemistry.component.topology import (
 from protrepair.diagnostics.events import RepairEvent, ValidationIssue
 from protrepair.diagnostics.kinds import RepairEventKind
 from protrepair.structure.aggregate import ProteinStructure
-from protrepair.structure.constitution import ChainSite, StructureConstitution
-from protrepair.structure.geometry import StructureGeometry
 from protrepair.structure.labels import ResidueId
-from protrepair.structure.slots import ChainIndex, ResidueIndex
+from protrepair.structure.slots import ChainIndex
 from protrepair.structure.snapshot import ProteinStructureSnapshot
-from protrepair.structure.topology import AtomTopology, StructureTopology
+from protrepair.structure.topology import StructureTopology
 from protrepair.transformer.completion.atom.terminal import (
     TerminalAtomPlacementTransformer,
 )
@@ -82,36 +80,13 @@ def augment_c_terminal_oxt(
         template = library.get(terminal_residue.component_id)
         assert template is not None
         terminal_site = ResidueCompletionSite(
-            residue_index=ResidueIndex(len(chain_residue_indices) - 1),
+            residue_index=terminal_residue_index,
             template=template,
             original_payload=terminal_residue,
         )
-        chain_residue_payloads: list[CompletionResiduePayload] = []
-        for chain_residue_index in chain_residue_indices:
-            residue_site = augmented_structure.constitution.residue_site_at(
-                chain_residue_index
-            )
-            chain_residue_geometry = augmented_structure.residue_geometry(
-                chain_residue_index
-            )
-            chain_residue_payloads.append(
-                CompletionResiduePayload(
-                    residue_site=residue_site,
-                    residue_geometry=chain_residue_geometry,
-                    formal_charge_by_atom_name=(
-                        augmented_structure.residue_formal_charge_by_atom_name(
-                            chain_residue_index
-                        )
-                    ),
-                )
-            )
-        terminal_snapshot = _chain_snapshot(
-            chain_id=chain_site.chain_id,
-            chain_residues=tuple(chain_residue_payloads),
-            source_structure=augmented_structure,
-        )
+        terminal_snapshot = ProteinStructureSnapshot.from_structure(augmented_structure)
         placement_outcome = TerminalAtomPlacementTransformer(
-            terminal_site
+            terminal_site, library
         ).placement_outcome(
             ProteinTransformationContext.from_snapshot_atom_input(
                 terminal_snapshot,
@@ -133,13 +108,7 @@ def augment_c_terminal_oxt(
         if not augmented_terminal_residue.has_atom_site("OXT"):
             continue
 
-        augmented_structure = augmented_structure.with_updated_residue_facets(
-            augmented_terminal_residue.residue_site,
-            residue_geometry=augmented_terminal_residue.residue_geometry,
-            formal_charge_by_atom_name=(
-                augmented_terminal_residue.formal_charge_by_atom_name
-            ),
-        )
+        augmented_structure = augmented_terminal_snapshot.structure
         repairs.append(
             RepairEvent.for_residue(
                 kind=RepairEventKind.C_TERMINAL_OXT_ADDED,
@@ -179,60 +148,3 @@ def augment_c_terminal_oxt(
         repairs=tuple(repairs),
         issues=tuple(issues),
     ).checked_against_stationary_waters(structure, library)
-
-
-def _chain_snapshot(
-    *,
-    chain_id: str,
-    chain_residues: tuple[CompletionResiduePayload, ...],
-    source_structure: ProteinStructure,
-) -> ProteinStructureSnapshot:
-    """Return one chain-local snapshot for terminal augmentation."""
-
-    chain_constitution = ChainSite(
-        chain_id=chain_id,
-        residues=tuple(residue.residue_site for residue in chain_residues),
-    )
-    chain_structure_constitution = StructureConstitution(
-        chains=(chain_constitution,), ligands=(), waters=()
-    )
-    chain_geometry = StructureGeometry(
-        constitution=chain_structure_constitution,
-        atom_geometries=tuple(
-            atom_geometry
-            for residue in chain_residues
-            for atom_geometry in residue.residue_geometry.atoms_by_name.values()
-        ),
-    )
-    chain_topology = StructureTopology(
-        constitution=chain_structure_constitution,
-        atom_topologies=tuple(
-            (
-                None
-                if formal_charge is None
-                else AtomTopology(formal_charge=formal_charge)
-            )
-            for residue in chain_residues
-            for atom_site in residue.residue_site.atom_sites
-            for formal_charge in (
-                dict(residue.formal_charge_by_atom_name).get(atom_site.name),
-            )
-        ),
-        bonds=source_structure.topology.bonds_for_constitution(
-            source_constitution=source_structure.constitution,
-            target_constitution=chain_structure_constitution,
-        ),
-    )
-    return ProteinStructureSnapshot.from_structure(
-        ProteinStructure.from_payload(
-            constitution=chain_structure_constitution,
-            geometry=chain_geometry,
-            topology=chain_topology,
-            polymer_blueprint=(
-                None
-                if source_structure.polymer_blueprint is None
-                else source_structure.polymer_blueprint.select_chains((chain_id,))
-            ),
-            provenance=source_structure.provenance,
-        )
-    )

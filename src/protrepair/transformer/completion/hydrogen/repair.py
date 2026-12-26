@@ -8,11 +8,14 @@ from protrepair.chemistry.microstate.preparation import AminoAcidPreparation
 from protrepair.diagnostics.events import RepairEvent, ValidationIssue
 from protrepair.structure.aggregate import ProteinStructure
 from protrepair.structure.labels import AtomRef, ResidueId
-from protrepair.transformer.completion.heavy.core import repair_heavy_atoms_core
+from protrepair.transformer.completion.heavy.core import stage_heavy_atoms
 from protrepair.transformer.completion.hydrogen.cleanup import (
     cleanup_residual_hydrogen_clashes,
 )
-from protrepair.transformer.completion.hydrogen.core import materialize_hydrogens_core
+from protrepair.transformer.completion.hydrogen.core import (
+    incompatible_hydrogen_rebuilds,
+    materialize_hydrogens_core,
+)
 from protrepair.transformer.completion.hydrogen.protonation import (
     HistidineProtonationRequest,
     normalize_histidine_protonation_request,
@@ -100,61 +103,86 @@ def add_hydrogens(
         for atom in residue.atom_sites
         if atom.is_hydrogen()
     )
-    prepared_structure = structure
-    repairs: tuple[RepairEvent, ...] = ()
-    issues: tuple[ValidationIssue, ...] = ()
-    if prepare_heavy_atoms:
-        heavy_result = repair_heavy_atoms_core(
-            structure,
-            component_library=library,
-            reference_structure=reference_structure,
-            target_residue_ids=target_residue_ids,
-            orphan_fragment_policy=orphan_fragment_policy,
-            augment_c_terminal_oxt=False,
-            # The core uses this only to authorize refinement-gated scaffold
-            # placement. Execution stays below, after coupled H/graph realization.
-            local_refinement=local_refinement,
-        )
-        prepared_structure = heavy_result.structure
-        repairs = heavy_result.repairs
-        issues = heavy_result.issues
-        preparation = (
-            AminoAcidPreparation(PolymerMicrostateContext(prepared_structure), library)
-            if preparation is None
-            else preparation.for_inputs(prepared_structure, library)
-        )
-        terminal_targets = frozenset(
-            residue.residue_id
-            for chain in prepared_structure.constitution.chains
-            for residue in chain.residues
-            if target_residue_ids is None or residue.residue_id in target_residue_ids
-            if any(
-                target.requires_terminal_oxygen()
-                for target in preparation.targets_for(residue.residue_id)
+    # A joint trial may use the eventual H pose, but it cannot reach the
+    # caller or refinement until the actual H placement has passed.
+    heavy_targets = target_residue_ids
+    refused: dict[ResidueId, ValidationIssue] = {}
+    initial_preparation = preparation
+    while True:
+        preparation = initial_preparation
+        prepared_structure = structure
+        repairs: tuple[RepairEvent, ...] = ()
+        issues: tuple[ValidationIssue, ...] = ()
+        if prepare_heavy_atoms:
+            heavy_result = stage_heavy_atoms(
+                structure,
+                component_library=library,
+                reference_structure=reference_structure,
+                target_residue_ids=heavy_targets,
+                orphan_fragment_policy=orphan_fragment_policy,
+                augment_c_terminal_oxt=False,
+                # The core uses this only to authorize refinement-gated scaffold
+                # placement. Execution stays below, after coupled H/graph realization.
+                local_refinement=local_refinement,
+                fixed_hydrogens=False,
             )
-        )
-        if terminal_targets:
-            terminal_result = augment_c_terminal_oxt(
-                prepared_structure, library, target_residue_ids=terminal_targets
+            prepared_structure = heavy_result.structure
+            repairs = heavy_result.repairs
+            issues = heavy_result.issues
+            preparation = (
+                AminoAcidPreparation(
+                    PolymerMicrostateContext(prepared_structure), library
+                )
+                if preparation is None
+                else preparation.for_inputs(prepared_structure, library)
             )
-            prepared_structure = terminal_result.structure
-            repairs += terminal_result.repairs
-            issues += terminal_result.issues
+            terminal_targets = frozenset(
+                residue.residue_id
+                for chain in prepared_structure.constitution.chains
+                for residue in chain.residues
+                if target_residue_ids is None
+                or residue.residue_id in target_residue_ids
+                if any(
+                    target.requires_terminal_oxygen()
+                    for target in preparation.targets_for(residue.residue_id)
+                )
+            )
+            if terminal_targets:
+                terminal_result = augment_c_terminal_oxt(
+                    prepared_structure, library, target_residue_ids=terminal_targets
+                )
+                prepared_structure = terminal_result.structure
+                repairs += terminal_result.repairs
+                issues += terminal_result.issues
 
-    placement_result = materialize_hydrogens_core(
-        prepared_structure,
-        component_library=library,
-        source_isotope_structure=structure,
-        target_residue_ids=target_residue_ids,
-        histidine_protonation=histidine_protonation_request,
-        preparation=preparation,
-        prefer_mmff_hydrogen_orientations=prefer_mmff_hydrogen_orientations,
-    )
-    staged_result = TransformationResult(
-        structure=placement_result.structure,
-        repairs=(*repairs, *placement_result.repairs),
-        issues=(*issues, *placement_result.issues),
-    )
+        placement_result = materialize_hydrogens_core(
+            prepared_structure,
+            component_library=library,
+            source_isotope_structure=structure,
+            target_residue_ids=target_residue_ids,
+            histidine_protonation=histidine_protonation_request,
+            preparation=preparation,
+            prefer_mmff_hydrogen_orientations=prefer_mmff_hydrogen_orientations,
+        )
+        staged_result = TransformationResult(
+            structure=placement_result.structure,
+            repairs=(*repairs, *placement_result.repairs),
+            issues=(*refused.values(), *issues, *placement_result.issues),
+        )
+        failed = incompatible_hydrogen_rebuilds(
+            structure, staged_result.structure, library, repairs
+        )
+        if not failed:
+            break
+        # Retry from the input with strictly fewer heavy targets. Do not
+        # propagate coordinates or success events from the discarded trial.
+        refused.update(failed)
+        if heavy_targets is None:
+            heavy_targets = frozenset(
+                r.residue_id for r in structure.iter_residue_sites()
+            )
+        heavy_targets = heavy_targets.difference(failed)
+
     refinement_result = apply_repair_stage_local_refinement(
         staged_result,
         local_refinement=local_refinement,

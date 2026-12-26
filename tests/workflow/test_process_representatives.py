@@ -1,6 +1,7 @@
 """Representative workflow replay tests."""
 
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -33,18 +34,21 @@ from protrepair.diagnostics.parser_readability import (
     rdkit_no_conect_parser_failing_residue_ids,
     rdkit_no_conect_parser_problem_witnesses,
 )
-from protrepair.io import read_structure
+from protrepair.io import FileFormat, read_structure, read_structure_string
 from protrepair.state import HydrogenCoverageState
-from protrepair.structure.labels import AtomRef, ResidueId
+from protrepair.structure import AtomRef, ProteinStructure, ResidueId
 from protrepair.transformer.completion.hydrogen import add_hydrogens
 from protrepair.transformer.completion.retained_non_polymer_hydrogen.repair import (
     add_retained_non_polymer_hydrogens,
 )
+from protrepair.transformer.context import ProteinTransformationContext
 from protrepair.transformer.continuous.binding_policy import (
     ManualContinuousRelaxationBinding,
 )
 from protrepair.transformer.continuous.settings import ContinuousRelaxationForceField
 from protrepair.transformer.local.models import LocalScopeSpec
+from protrepair.transformer.refinement import repair_stage
+from protrepair.transformer.refinement.result import LocalRefinementResult
 from protrepair.transformer.refinement.spec import RepairRefinementSpec
 from protrepair.workflow.contracts import (
     LigandPolicy,
@@ -350,39 +354,34 @@ def test_requested_uff_can_stop_short_of_a_stretched_carboxylate(
     assert measure_rdkit_no_conect_sanitize_readability(result.structure)
 
 
-@pytest.mark.representative_regression
-def test_explicit_3j6b_repair_uses_calculation_only_peptide_boundaries() -> None:
-    """Close the FF graph without exporting caps or inventing free termini."""
-
-    source = Path(
-        "tests/fixtures/pdb/refinement/3j6b_terminal_helix_misthread_local.pdb"
+_HELIX = Path("tests/fixtures/pdb/refinement/3j6b_terminal_helix_misthread_local.pdb")
+_HELIX_TARGETS = tuple(ResidueId("9", n) for n in (149, 152, 235))
+_HELIX_REQUEST = transform_requests(
+    repair_refinement=RepairRefinementSpec(
+        scope_spec=LocalScopeSpec.from_residues(_HELIX_TARGETS),
+        binding=ManualContinuousRelaxationBinding(ContinuousRelaxationForceField.UFF),
     )
+)
+
+
+@pytest.fixture(scope="module")
+def refined_helix() -> ProcessResult:
+    return process_structure(_HELIX, transform_requests=_HELIX_REQUEST)
+
+
+@pytest.mark.representative_regression
+def test_explicit_3j6b_repair_uses_calculation_only_peptide_boundaries(
+    refined_helix: ProcessResult,
+) -> None:
+    """Close the FF graph without exporting caps or inventing free termini."""
 
     assert (
         measure_rdkit_no_conect_sanitize_readability(
-            process_structure(source).structure
+            process_structure(_HELIX).structure
         )
         is True
     )
-
-    result = process_structure(
-        source,
-        transform_requests=transform_requests(
-            repair_refinement=RepairRefinementSpec(
-                scope_spec=LocalScopeSpec.from_residues(
-                    (
-                        ResidueId("9", 149),
-                        ResidueId("9", 152),
-                        ResidueId("9", 235),
-                    )
-                ),
-                binding=ManualContinuousRelaxationBinding(
-                    ContinuousRelaxationForceField.UFF
-                ),
-            )
-        ),
-    )
-
+    result = refined_helix
     assert any(
         event.kind is RepairEventKind.LOCAL_REFINEMENT_APPLIED
         and "rdkit" in (event.details or "")
@@ -395,7 +394,7 @@ def test_explicit_3j6b_repair_uses_calculation_only_peptide_boundaries() -> None
     assert measure_rdkit_no_conect_sanitize_readability(result.structure)
     assert not detect_clashes_involving_residues(
         result.structure,
-        residue_ids=frozenset(ResidueId("9", n) for n in (149, 152, 235)),
+        residue_ids=frozenset(_HELIX_TARGETS),
         component_library=build_default_component_library(),
     ).clashes
     for site in result.structure.constitution.residue_slots:
@@ -407,6 +406,145 @@ def test_explicit_3j6b_repair_uses_calculation_only_peptide_boundaries() -> None
     score = result.branch_report.preferred_outcome().branch_quality_score
     assert score.parser_incompatible == 0
     assert score.parser_extra_heavy_bond_count == 0
+
+
+def _repositioned(result: ProcessResult) -> set[AtomRef]:
+    return {
+        AtomRef(event.residue_id, name)
+        for event in result.repairs
+        if event.kind is RepairEventKind.HYDROGEN_REPOSITIONED
+        and event.residue_id is not None
+        for name in event.atom_names
+    }
+
+
+def test_preparation_motion_is_reported_separately_from_uff(
+    refined_helix: ProcessResult,
+) -> None:
+    source = read_structure(_HELIX)
+    actual = refined_helix.structure
+    modeled = _repositioned(refined_helix)
+    assert len(modeled) == 10
+    (execution,) = refined_helix.relaxation_executions
+    mobile = set(execution.movable_scope.atom_refs)
+    assert {ref.residue_id for ref in mobile} == set(_HELIX_TARGETS)
+    assert len(modeled - mobile) == 8
+    for site in source.constitution.residue_slots:
+        for atom in site.atom_sites:
+            ref = AtomRef(site.residue_id, atom.name)
+            assert actual.constitution.resolve_atom_site(ref) == atom
+            before = source.geometry.atom_geometry(source.constitution.atom_index(ref))
+            after = actual.geometry.atom_geometry(actual.constitution.atom_index(ref))
+            if ref in modeled:
+                assert atom.is_hydrogen() and before.occupancy == 0
+                assert after.position != before.position
+                assert after.with_position(before.position) == before
+            elif ref not in mobile:
+                assert after == before
+
+
+def _helix_with_hydrogen(name: str, occupancy: float) -> ProteinStructure:
+    rows = _HELIX.read_text().splitlines()
+    index = next(i for i, row in enumerate(rows) if row[12:26] == " HB3 LYS 9 148")
+    row = rows[index]
+    rows[index] = (
+        f"{row[:12]} {name} {row[17:30]} 123.010 234.020 456.030"
+        f"{occupancy:6.2f} 52.30{row[66:77]}{name[0]}  "
+    )
+    return read_structure_string("\n".join(rows) + "\n", FileFormat.PDB)
+
+
+@pytest.mark.parametrize("name", ("DB3", "TB3"))
+def test_preparation_ignores_dummy_coordinates_but_keeps_the_isotope(
+    refined_helix: ProcessResult, name: str
+) -> None:
+    source = _helix_with_hydrogen(name, 0)
+    result = process_structure(source, transform_requests=_HELIX_REQUEST)
+    rid = ResidueId("9", 148)
+    ref = AtomRef(rid, name)
+    assert ref in _repositioned(result)
+    assert result.structure.constitution.resolve_atom_site(
+        ref
+    ) == source.constitution.resolve_atom_site(ref)
+    assert result.relaxation_executions
+    before = source.geometry.atom_geometry(source.constitution.atom_index(ref))
+    actual = result.structure.residue_geometry(
+        result.structure.constitution.residue_index(rid)
+    )
+    expected = refined_helix.structure.residue_geometry(
+        refined_helix.structure.constitution.residue_index(rid)
+    )
+    assert actual.position(name) == expected.position("HB3")
+    assert actual.atom_geometry(name).with_position(before.position) == before
+    assert actual.position("NZ") == expected.position("NZ")
+
+
+def test_incompatible_observed_hydrogen_stays_fixed_without_losing_independent_preparation() -> (
+    None
+):
+    source = _helix_with_hydrogen("HB3", 1)
+    result = process_structure(source, transform_requests=_HELIX_REQUEST)
+    ref = AtomRef(ResidueId("9", 148), "HB3")
+    assert ref not in _repositioned(result)
+    assert result.structure.geometry.atom_geometry(
+        result.structure.constitution.atom_index(ref)
+    ) == source.geometry.atom_geometry(source.constitution.atom_index(ref))
+    assert (
+        result.structure.constitution.resolve_atom_site(AtomRef(ref.residue_id, "CG"))
+        is None
+    )
+    assert (
+        result.structure.constitution.resolve_atom_site(
+            AtomRef(ResidueId("9", 151), "NZ")
+        )
+        is not None
+    )
+    assert not result.relaxation_executions
+    assert any(i.kind is ValidationIssueKind.REFINEMENT_REJECTED for i in result.issues)
+
+
+@pytest.mark.parametrize("name", ("HB3", "OE2"))
+def test_preparation_survives_invalid_refinement_coordinates(
+    monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    """Distinguish an executed but rejected displacement from a skipped solve."""
+    execute = repair_stage.execute_local_transformation
+    prepared: list[ProteinStructure] = []
+    rid = ResidueId("9", 152)
+
+    def damage_one_atom(
+        context: ProteinTransformationContext, **kwargs
+    ) -> LocalRefinementResult:
+        trial = execute(context, **kwargs)
+        prepared.append(context.source_snapshot.structure)
+        actual = trial.refined_structure
+        r = actual.residue_geometry(actual.constitution.residue_index(rid))
+        damaged = (
+            r.position("HB2")
+            if name == "HB3"
+            else r.position(name).with_offset(3.0, 0, 0)
+        )
+        geometry = r.with_atom_geometries(
+            ((name, r.atom_geometry(name).with_position(damaged)),)
+        )
+        return replace(
+            trial,
+            refined_structure=actual.with_updated_residue_geometries(
+                ((rid, geometry),)
+            ),
+        )
+
+    monkeypatch.setattr(repair_stage, "execute_local_transformation", damage_one_atom)
+    result = process_structure(_HELIX, transform_requests=_HELIX_REQUEST)
+    assert result.relaxation_executions
+    assert AtomRef(rid, "HB3") in _repositioned(result)
+    assert not any(
+        e.kind is RepairEventKind.LOCAL_REFINEMENT_APPLIED for e in result.repairs
+    )
+    assert any(i.kind is ValidationIssueKind.REFINEMENT_REJECTED for i in result.issues)
+    (checked,) = prepared
+    assert result.structure.geometry == checked.geometry
+    assert result.structure.topology == checked.topology
 
 
 @pytest.mark.representative_regression

@@ -87,6 +87,9 @@ from protrepair.transformer.completion.hydrogen.topology import (
 )
 from protrepair.transformer.completion.shared.domain import CompletionResiduePayload
 from protrepair.transformer.completion.shared.patch import OrderedAtomPatch
+from protrepair.transformer.completion.shared.peptide_attachment import (
+    RetainedHydrogenConstraints,
+)
 from protrepair.transformer.completion.targets import require_non_water_hydrogen_targets
 from protrepair.transformer.polymer_microstate import (
     MicrostateHydrogenPlacement,
@@ -173,11 +176,6 @@ def materialize_hydrogens_core(
         for residue_id in targets
         if rebuild_existing
         or _heavy_anchors_changed(structure, source_isotope_structure, residue_id)
-    )
-    # Heavy completion may strip H. Restore identity/scalars first; the explicit
-    # rebuilding set controls coordinate replacement before any FF can run.
-    structure = _restore_preparation_hydrogens(
-        structure, source_isotope_structure, targets
     )
     forbidden = tuple(
         atom_ref
@@ -768,62 +766,67 @@ def _payload(
     )
 
 
-def _restore_preparation_hydrogens(
-    structure: ProteinStructure,
-    before: ProteinStructure | None,
-    residue_ids: frozenset[ResidueId],
-) -> ProteinStructure:
-    if before is None or before is structure:
-        return structure
-    updates = []
-    restored_refs = set()
-    for residue_id in sorted(residue_ids):
-        source = before.constitution.residue_or_ligand(residue_id)
-        if source is None:
+def incompatible_hydrogen_rebuilds(
+    before: ProteinStructure,
+    after: ProteinStructure,
+    library: ComponentLibrary,
+    repairs: tuple[RepairEvent, ...],
+) -> dict[ResidueId, ValidationIssue]:
+    """Identify staged heavy placements still incompatible with the rebuilt H.
+
+    Parameters
+    ----------
+    before, after : ProteinStructure
+        The input and the complete heavy plus H trial before refinement.
+    library : ComponentLibrary
+        Chemical definitions used by both stages.
+    repairs : tuple of RepairEvent
+        Heavy placements in the joint trial.
+
+    Returns
+    -------
+    dict of ResidueId to ValidationIssue
+        Local refusals to retain when discarding the trial.
+    """
+    failed = {}
+    chemistry = None
+    for event in repairs:
+        rid = event.residue_id
+        if event.kind is not RepairEventKind.HEAVY_ATOMS_ADDED or rid is None:
             continue
-        source_payload = _payload(before, residue_id)
-        payload = _payload(structure, residue_id)
-        for atom in source.atom_sites:
-            if not atom.is_hydrogen() or payload.has_atom_site(atom.name):
-                continue
-            payload = payload.with_atom_payload(
-                atom,
-                atom_geometry=source_payload.atom_geometry(atom.name),
-                formal_charge=source_payload.formal_charge(atom.name),
+        original = _payload(before, rid)
+        if not any(a.is_hydrogen() for a in original.atom_sites):
+            continue
+        if chemistry is None:
+            chemistry = PolarContactChemistry(
+                after.constitution, after.topology, library
             )
-            restored_refs.add(AtomRef(residue_id, atom.name))
-        updates.append(
-            (
-                payload.residue_site,
-                payload.residue_geometry,
-                payload.formal_charge_by_atom_name,
+        placed = _payload(after, rid)
+        changed = frozenset(
+            atom.name
+            for atom in placed.atom_sites
+            if not atom.is_hydrogen()
+            and (
+                not original.has_atom(atom.name)
+                or original.position(atom.name) != placed.position(atom.name)
             )
         )
-    if not restored_refs:
-        return structure
-    result = structure.with_updated_residue_facets_batch(updates)
-    bonds = tuple(
-        bond
-        for bond in before.topology.bonds_for_constitution(
-            source_constitution=before.constitution,
-            target_constitution=result.constitution,
+        constraints = RetainedHydrogenConstraints.bind(
+            library.require(placed.component_id), original, placed, chemistry, changed
         )
-        if any(
-            result.constitution.atom_ref_at(index) in restored_refs
-            for index in bond.endpoint_pair()
+        regenerated = frozenset(
+            name
+            for frame in constraints.frames
+            for name in frame.hydrogens
+            if placed.atom_geometry(name).occupancy <= 0
+            and original.position(name) != placed.position(name)
         )
-    )
-    return ProteinStructure.from_payload(
-        constitution=result.constitution,
-        geometry=result.geometry,
-        topology=StructureTopology(
-            constitution=result.constitution,
-            atom_topologies=result.topology.atom_topologies,
-            bonds=(*result.topology.bonds, *bonds),
-        ),
-        provenance=result.provenance,
-        polymer_blueprint=result.polymer_blueprint,
-    )
+        conflict = constraints.conflict(placed, modeled=regenerated)
+        if conflict is not None:
+            failed[rid] = skipped_geometry_placement_issue(
+                original, atom_names=event.atom_names, reason=conflict
+            )
+    return failed
 
 
 def _secondary_amide_patch(

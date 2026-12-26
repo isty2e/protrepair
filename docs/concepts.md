@@ -79,11 +79,49 @@ rather than moving the anchors. The workflow may keep the unchanged source
 instead; a complete-atom goal then remains unmet, with no automatic packing rescue.
 
 When a missing atom disconnects part of a residue, heavy-atom completion may
-temporarily remove that fragment to rebuild it. If the rebuild fails, the
-residue keeps its original heavy atoms and the workflow discards any additions
-from that attempt, including atoms copied from a reference. For example, a
-missing carbonyl C can prevent repair, but the original O stays in place.
-The failed attempt does not undo earlier repairs to other residues.
+temporarily remove the fragment to rebuild it. Before doing so, it checks
+the original connections across the whole structure. If a fragment still
+has an external attachment or carries a hydrogen, completion keeps the
+disconnected atoms in that residue fixed. For example, when a cysteine
+lacks CB, completion can place CB without moving either sulfur of its
+disulfide bond.
+
+Standalone heavy-atom placement preserves existing H, D and T. It checks the bond
+length to a newly placed hydrogen parent and the angles that the placement
+creates around that parent. For example, if a proposed CG would overlap
+an observed HB2, completion can rotate the new branch about CA-CB while
+keeping HB2 fixed. This constrains the direction of CG but leaves the
+torsions farther down the side chain undetermined.
+
+Local refinement can require a complete side chain on a neighboring
+residue that the force field must leave fixed. When a missing branch
+defines the position of one zero-occupancy H, D or T on a tetrahedral
+carbon, preparation can fit them together. For example, restoring CG
+can place a zero-occupancy HB3 while leaving an observed HB2 fixed.
+The parent must be unambiguous. Preparation preserves the atom name,
+isotope, occupancy, B factor and alternate location. It moves no
+positive-occupancy input atom.
+
+The [branch search](design/atom-completion-transitions.md#which-poses-can-a-local-preparation-reopen)
+tries torsions first. It can adjust angles with restraint targets and
+uncertainties if torsions alone do not yield a pose. A passing pose
+need not match the original rotamer. Failure to find one within the
+search budget leaves the ordinary completion rules in effect.
+
+A reference can supply coordinates, but atoms already present keep their
+own charge, occupancy, B factor and altloc. When hydrogen preparation
+rebuilds the scaffold and its dependent hydrogens together, it checks
+the resulting hydrogen positions before refinement. If a microstate H
+survives only in the input record, its old position may no longer fit.
+For example, after rebuilding a lysine side chain, completion places
+a missing terminal D relative to the new NZ and keeps the isotope and
+its original occupancy.
+
+If a fragment rebuild fails, the residue keeps its original heavy atoms.
+Completion discards additions from that attempt, including atoms copied
+from a reference. For example, a missing carbonyl C can prevent repair,
+but the original O stays in place. The failed attempt does not undo
+independent repairs to other residues.
 
 If no fragment was removed, completion can keep atoms it placed before a later
 placement failed. A successful fragment rebuild, packing or refinement can

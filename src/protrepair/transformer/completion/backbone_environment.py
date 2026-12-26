@@ -3,8 +3,7 @@
 from collections import defaultdict
 from collections.abc import Iterator, Mapping
 from itertools import chain, pairwise, product
-from math import cos, floor, isfinite, radians
-from types import MappingProxyType
+from math import floor, isfinite
 
 from protrepair.chemistry.component.library import ComponentLibrary
 from protrepair.chemistry.microstate.polymer import PolymerMicrostateSite
@@ -20,13 +19,11 @@ from protrepair.structure.constitution import ResidueSite
 from protrepair.structure.labels import AtomRef, ResidueId
 from protrepair.structure.peptide import has_verified_backbone_link
 from protrepair.structure.topology import BondRelationshipType
-
-_XH_LENGTH = MappingProxyType({"C": 1.09, "N": 1.01, "O": 0.98, "S": 1.34})
-
-
-def _fits_xh_length(element: str, distance: float) -> bool:
-    target = _XH_LENGTH.get(element)
-    return target is not None and target - 0.25 <= distance <= target + 0.12
+from protrepair.transformer.completion.shared.peptide_attachment import (
+    XH_LENGTH,
+    fits_xh_angle,
+    fits_xh_length,
+)
 
 
 class BackboneEnvironment:
@@ -227,7 +224,7 @@ class BackboneEnvironment:
         element = self._elements[parent]
         if self._chemistry is None or h in self.protected or parent in self.protected:
             return False
-        if not _fits_xh_length(element, point.distance_to(center)):
+        if not fits_xh_length(element, point.distance_to(center)):
             return False
 
         s = self.structure
@@ -273,7 +270,7 @@ class BackboneEnvironment:
         return not any(
             atom != parent
             and atom not in self.hydrogens
-            and _fits_xh_length(self._elements[atom], point.distance_to(pos))
+            and fits_xh_length(self._elements[atom], point.distance_to(pos))
             for atom, pos in chain(self._nearby(point), proposed.items())
         )
 
@@ -324,7 +321,7 @@ class BackboneEnvironment:
             if not self.fits_hydrogen_parent(other, q, parent, center, proposed):
                 return False
         else:
-            if self._elements[other] not in _XH_LENGTH:
+            if self._elements[other] not in XH_LENGTH:
                 return False
             expected = covalent_radius_angstrom(
                 self._elements[other]
@@ -340,18 +337,12 @@ class BackboneEnvironment:
         """Check the H-parent-neighbor angle at the proposed parent position."""
         if self._chemistry is None:
             return False
-        a, b = center.distance_to(neighbor), center.distance_to(h)
-        if min(a, b) <= 0:
-            return False
-        cosine = (a * a + b * b - h.distance_to(neighbor) ** 2) / (2 * a * b)
         angle = (
             120.0
             if parent.atom_name == "N" and parent in self._junctions
             else self._chemistry.hydrogen_angle_reference(parent)
         )
-        return angle is not None and cos(radians(angle + 15)) <= cosine <= cos(
-            radians(angle - 15)
-        )
+        return fits_xh_angle(center, h, neighbor, angle)
 
     def clash(
         self, a: AtomRef, p: Vec3, b: AtomRef, q: Vec3, proposed: Mapping[AtomRef, Vec3]

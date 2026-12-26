@@ -638,8 +638,8 @@ def test_repair_heavy_atoms_ligand_only_input_preserves_ligand_hydrogens() -> No
     assert ligand_atom_names(result.structure) == ("C1", "H1")
 
 
-def test_repair_heavy_atoms_strips_polymer_hydrogens_but_keeps_ligands() -> None:
-    """Direct heavy repair should strip polymer hydrogens without touching ligands."""
+def test_repair_heavy_atoms_keeps_polymer_and_ligand_hydrogens() -> None:
+    """Terminal oxygen placement does not own either hydrogen inventory."""
 
     structure = build_test_structure(
         residues=(
@@ -672,7 +672,11 @@ def test_repair_heavy_atoms_strips_polymer_hydrogens_but_keeps_ligands() -> None
     result = repair_heavy_atoms(structure)
     residue_id = ResidueId(chain_id="A", seq_num=1)
 
-    assert "H1" not in residue_atom_names(result.structure, residue_id)
+    assert {"H1", "OXT"} <= set(residue_atom_names(result.structure, residue_id))
+    index = structure.constitution.residue_index(residue_id)
+    assert result.structure.residue_geometry(index).atom_geometry(
+        "H1"
+    ) == structure.residue_geometry(index).atom_geometry("H1")
     assert ligand_atom_names(result.structure) == ("C1", "H1")
 
 

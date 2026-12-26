@@ -10,6 +10,7 @@ class RepairEventKind(str, Enum):
     HEAVY_ATOMS_ADDED = "heavy_atoms_added"
     BACKBONE_ATOMS_REBUILT = "backbone_atoms_rebuilt"
     HYDROGENS_ADDED = "hydrogens_added"
+    HYDROGEN_REPOSITIONED = "hydrogen_repositioned"
     HYDROGEN_TOPOLOGY_RESOLVED = "hydrogen_topology_resolved"
     RETAINED_NON_POLYMER_TOPOLOGY_RESOLVED = "retained_non_polymer_topology_resolved"
     POLYMER_MICROSTATE_APPLIED = "polymer_microstate_applied"

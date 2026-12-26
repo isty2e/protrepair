@@ -222,6 +222,28 @@ resulting frame and pocket. If an atom is explicitly fixed or its parent
 is ambiguous, try an alternative that leaves that dependency intact.
 Do not move a neighbor's H merely because it is nearby.
 
+The [branch fitter](../../src/protrepair/transformer/completion/heavy/hydrogen_fit.py)
+handles one case with fixed H. If the initial placement conflicts with
+H on a saturated carbon, the fitter can turn a wholly new branch about
+the bond to the carbon's one fixed heavy neighbor. It requires a usable
+H frame and checks the full input for conflicting bonds at the pivot
+and its H. A zero-occupancy H cannot supply a direction.
+
+The fitter and the placement check use the same [bound H angles](../../src/protrepair/transformer/completion/shared/peptide_attachment.py).
+The fitter tries turns that give an ideal angle, then samples the intervals
+between angle limits. The placement check tests the assembled coordinates
+against all affected H, bond and stereochemistry constraints and screens
+the new atoms for clashes against the input, including other chains and
+ligands. The search can miss a narrow opening in the pocket. If no trial
+passes, the repair can remain unresolved.
+
+When a microstate H is absent from the current structure, distinguish
+its identity from its position. In ordinary H completion, reuse a recorded
+position only if the parent and its heavy neighbors still match the input
+frame. Otherwise generate coordinates on the current structure and retain
+the recorded isotope and scalar fields. Explicit site requests have their
+own [input and anchor checks](../../src/protrepair/chemistry/microstate/context.py).
+
 ## Admit the assembled candidate
 
 ### Separate motion from chemical edits
@@ -429,6 +451,101 @@ by rollback. A previous refusal can lose its cause. Even when a repeated
 calculation returns the same position, use its current dependencies for
 the next change. When the inputs cannot be bounded, repeat the stage.
 
+### Which poses can a local preparation reopen?
+
+A local refinement may require a complete side chain outside the atoms
+it can move. Adding CG changes the frame for H on CB, even though CB
+stays put. The planner selects the repairs to attempt together (U) and
+which trial poses to reconsider. Neither choice expands the set of
+atoms the force field may move.
+
+For this comparison, keep all positive-occupancy input positions fixed.
+Fit the missing atoms. Reposition a supplied zero-occupancy H, D or T
+only if its attachment is unambiguous and its frame depends on a branch
+actually restored in this trial. Preserve its identity, parent and
+scalar fields. Ignore its placeholder coordinates. Check these limits
+again on the actual edits. A previously published atom does not become
+editable just because an earlier operation generated it.
+
+Determine H requirements on the proposed product. Restoring a heavy
+atom can establish a role that was unknown on S. If no permitted pose
+can supply missing evidence, report the gap and continue independent
+work. Never choose a protonation state to clear a clash.
+
+Fix S, U, the intended chemistry and the rules above. For a heavy-atom
+placement b with known requirements, H(b) describes the joint H placements
+in that frame before testing the pocket. A site known to need no H
+contributes one empty choice. An unknown requirement cannot do that.
+
+Call a trial choice we hold constant a *pin*. For example, keep the
+template turn of an unrelated branch. A target with no surviving pose
+needs no initial pin. Bind choices to their defining atoms on S or to
+their roles in the proposed product, not to offsets from a failed trial.
+
+    R(P) = { (b, h) : h belongs to H(b) and the choices agree with pins P }
+    Q is a subset of P  =>  R(P) is a subset of R(Q)
+
+Removing pins preserves the old alternatives, not necessarily the
+winner or what a bounded search visits. Permissions lie outside P.
+The fitter can solve for b and h together. Each result
+still needs [assembly and checks](#check-the-boundary-of-the-actual-change)
+from S. Combining two successful local fits can introduce an H-H clash.
+
+1. Try the template fit. Keep unrelated choices pinned. Collect the
+   affected choices across **all** rejected alternatives in this batch,
+   including ones pruned before assembly. If one turn hits a fixed atom
+   and another hits a generated branch, keeping only the first failure
+   hides a possible joint fit. A bare failure from the current
+   [branch fitter](../../src/protrepair/transformer/completion/heavy/placement.py)
+   loses that distinction.
+2. Reopen choices that can change a failed placement or check. Include
+   defining neighbors and possible sources of missing support, such as
+   X in the [acceptor example](#which-changes-stand-together). A fixed
+   oxygen need not move for its contact to change. Keep the union of
+   implicated choices open for this attempt. It guides the next trial;
+   it cannot establish independence or certify a result.
+3. Fit the released choices together. Check the assembled result and
+   repeat for newly implicated choices. Charge rejected trials and
+   retries to the same budget. Stop on success or when no further trial
+   is available within budget. If a generator cannot explain why it
+   produced nothing, report that gap. Distinguish it from a chemical
+   blocker and from running out of trials. None alone proves geometric
+   infeasibility.
+
+The [local preparation](../../src/protrepair/transformer/refinement/branch_preparation.py)
+implements a bounded version of this search. It first assembles the
+template placement. For a new tree attached at a tetrahedral carbon,
+it can turn the new atoms about single bonds and place one supplied
+zero-occupancy isotope opposite the other three arms. It samples the
+trees separately, then fits failed or mutually clashing choices together.
+If the independent poses look clear but assembly fails, the search can
+reopen all trees. It does not trace every dependency of a rejected pose.
+
+The [solver](../../src/protrepair/transformer/refinement/branch_search.py)
+tries fixed angles before allowing a bend at supported single-child
+pivots. The search range spans two estimated standard deviations on
+either side of the target and includes the starting angle. This is a
+trial allocation. It does not change the geometry validator. A predicted
+H position can guide the search, but each alternative starts from the
+same parent and runs H preparation again. Context H added during a trial
+need not reproduce the provisional inventory.
+
+For an adopted joint preparation, check the actual H frames and the
+non-water no-CONECT parse. Compare clashes (including H-H), heavy
+geometry outliers and stereochemical violations individually against
+the preparation input. A placeholder clash gives no credit. Repeat
+these checks on a refinement move against the prepared structure.
+If that move fails, keep the checked preparation and the native
+execution record. These comparisons cannot certify a clean input.
+
+If the missing support requires another repair or a different product,
+return that decision to the planner. On withdrawal, derive permissions
+again from S for the remaining targets. Withdrawing CG also withdraws
+the reason to reposition its dependent H on CB. Reassess independent
+repairs on replay. Recheck [refinement prerequisites](../../src/protrepair/transformer/refinement/repair_stage.py)
+for the original request on the resulting structure before running the
+force field.
+
 ### Retry and publication
 
 Use the following conservative withdrawal rule as a comparator:
@@ -595,6 +712,19 @@ its exemption without a change in distance. Test placement separately:
   only the first changes. The first position now beats the second,
   moving H by 0.96 angstrom even though the old winner's score is
   unchanged. Checking only the old winner misses this change.
+
+Test [joint preparation](#which-poses-can-a-local-preparation-reopen)
+against full enumeration on a small example. Give four branches two
+choices each, initially pinning B0, C0 and D0. A0 hits a fixed atom.
+A1 hits B0. B1 clashes with C0 only through a generated H. D is remote.
+Both its poses include a newly placed, supplied zero-occupancy deuterium.
+With just those conflicts, the 16 combinations admit `1110` and `1111`
+in ABCD order. With enough trials the selective search should find
+`1110` without reopening D. Reverse A's trial order. Repeat with both
+choices pruned before assembly: require the same recovery when the
+generator identifies B and an explicit gap when it gives no evidence.
+Finally, put an unknown H requirement beside a solvable pair. Check
+independent progress separately from readiness for refinement.
 
 Compare each fresh trial with the reuse path for the same scope. Visit
 sibling scopes in both orders, then return to the original scope. At

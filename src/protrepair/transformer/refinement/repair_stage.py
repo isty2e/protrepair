@@ -9,7 +9,13 @@ from protrepair.chemistry.retained_non_polymer.evidence import (
     SelectedRetainedChemistry,
     evidence_by_residue_id,
 )
-from protrepair.diagnostics import ValidationIssueKind
+from protrepair.diagnostics import (
+    IssueSeverity,
+    RepairEventKind,
+    ValidationIssue,
+    ValidationIssueKind,
+)
+from protrepair.diagnostics.events import EventScope
 from protrepair.errors import RefinementError
 from protrepair.state.chemistry_observation import StructureChemistryObservation
 from protrepair.state.retained_non_polymer_chemistry import (
@@ -228,13 +234,39 @@ def apply_repair_stage_local_refinement(
                 local_refinement=local_refinement,
                 message=str(error),
             )
-    return merge_refinement_stage_outcome(
-        staged_result,
-        RefinementStageOutcome.from_result(
-            refinement_result,
-            stage=RefinementStage.REPAIR,
-        ),
+    outcome = RefinementStageOutcome.from_result(
+        refinement_result, stage=RefinementStage.REPAIR
     )
+    dependent = tuple(
+        e
+        for e in staged_result.repairs[len(result.repairs) :]
+        if e.kind is RepairEventKind.HYDROGEN_REPOSITIONED
+    )
+    if outcome.repairs and dependent:
+        from protrepair.transformer.refinement.branch_preparation import (
+            refinement_regression,
+        )
+
+        reason = refinement_regression(
+            staged_result.structure, outcome.structure, dependent, component_library
+        )
+        if reason:
+            focus = local_refinement.single_focus_residue_id()
+            refusal = ValidationIssue(
+                kind=ValidationIssueKind.REFINEMENT_REJECTED,
+                severity=IssueSeverity.WARNING,
+                scope=EventScope.for_residue(focus)
+                if focus is not None
+                else EventScope.for_structure(),
+                message=f"local refinement result rejected; retained the prepared structure: {reason}",
+            )
+            outcome = replace(
+                outcome,
+                structure=staged_result.structure,
+                repairs=(),
+                issues=(*outcome.issues, refusal),
+            )
+    return merge_refinement_stage_outcome(staged_result, outcome)
 
 
 def _merge_rejected_refinement_outcome(
@@ -278,6 +310,7 @@ def _apply_local_refinement_prerequisites(
         SelectedRetainedChemistry,
         ...,
     ],
+    try_dependent_h: bool = True,
 ) -> tuple[TransformationResult, StructureChemistryObservation]:
     """Return staged prerequisites and observations bound to the resulting carrier."""
 
@@ -288,6 +321,7 @@ def _apply_local_refinement_prerequisites(
         allow_retained_non_polymer_rdkit_fallback=allow_retained_non_polymer_rdkit_fallback,
         retained_non_polymer_chemistry_evidence=retained_non_polymer_chemistry_evidence,
     )
+    attempted_heavy: set[ResidueId] = set()
     # Heavy, terminal, retained topology/H, then polymer H prerequisites.
     for _ in range(5):
         observation = observation.for_structure(staged_result.structure)
@@ -306,17 +340,60 @@ def _apply_local_refinement_prerequisites(
         if prerequisite_targets.is_empty():
             return staged_result, observation
 
-        if prerequisite_targets.heavy_residue_ids:
+        remaining = tuple(
+            r
+            for r in prerequisite_targets.heavy_residue_ids
+            if r not in attempted_heavy
+        )
+        if remaining:
             from protrepair.transformer.completion.heavy.core import (
                 repair_heavy_atoms_core,
             )
+            from protrepair.transformer.refinement.branch_preparation import (
+                BranchSearchFailure,
+                prepare_branches,
+            )
 
+            if try_dependent_h:
+
+                def finish(
+                    heavy: TransformationResult,
+                    parent: TransformationResult = staged_result,
+                ) -> tuple[TransformationResult, StructureChemistryObservation]:
+                    return _apply_local_refinement_prerequisites(
+                        _merge_completion_stage_result(parent, stage_result=heavy),
+                        local_refinement=local_refinement,
+                        component_library=component_library,
+                        allow_retained_non_polymer_rdkit_fallback=allow_retained_non_polymer_rdkit_fallback,
+                        retained_non_polymer_chemistry_evidence=retained_non_polymer_chemistry_evidence,
+                        try_dependent_h=False,
+                    )
+
+                try:
+                    prepared = prepare_branches(
+                        staged_result.structure, remaining, component_library, finish
+                    )
+                except BranchSearchFailure as error:
+                    staged_result = staged_result.with_appended_issues(
+                        (
+                            ValidationIssue(
+                                kind=ValidationIssueKind.GEOMETRY_PLACEMENT_SKIPPED,
+                                severity=IssueSeverity.WARNING,
+                                message=str(error),
+                            ),
+                        )
+                    )
+                else:
+                    if prepared is not None:
+                        return prepared
+
+            attempted_heavy.update(remaining)
             heavy_result = repair_heavy_atoms_core(
                 staged_result.structure,
                 component_library=component_library,
                 reference_structure=None,
                 augment_c_terminal_oxt=False,
-                target_residue_ids=frozenset(prerequisite_targets.heavy_residue_ids),
+                target_residue_ids=frozenset(remaining),
                 local_refinement=None,
             )
             staged_result = _merge_completion_stage_result(

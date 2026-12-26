@@ -21,11 +21,11 @@ REPRESENTATIVE_CASES: dict[str, RepresentativeCase] = {
         input_path=Path("tests/fixtures/pdb/1aho.pdb"),
         summary=StructureSummary(
             chain_ids=("A",),
-            chain_summaries=(ChainSummary("A", 64, 505),),
+            chain_summaries=(ChainSummary("A", 64, 912),),
             residue_count=64,
             ligand_count=0,
-            atom_count=505,
-            hydrogen_atom_count=0,
+            atom_count=912,
+            hydrogen_atom_count=407,
             component_counts=tuple(
                 sorted(
                     {
@@ -53,7 +53,7 @@ REPRESENTATIVE_CASES: dict[str, RepresentativeCase] = {
             ),
             first_residue="ATOM:VAL:A:1",
             last_residue="ATOM:HIS:A:64",
-            semantic_digest="659a2fa8b5a1945ddf4fd5526de86a1bc85f8f667aad99f1d4cf4bab58fc72c7",
+            semantic_digest="a15d0caaa77aa49811f7537886a2d0619bfc0a66939be0dbdeec9dafee436c24",
         ),
     ),
     "1aho-hydrogen-default": RepresentativeCase(

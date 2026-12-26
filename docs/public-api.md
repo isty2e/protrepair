@@ -472,6 +472,15 @@ Useful methods include `has_errors()`, `has_warnings()`, `repair_count()`,
 `requested_goal_completion_verdict()`, and
 `requested_goals_fully_satisfied()`.
 
+During local refinement, `HYDROGEN_REPOSITIONED` identifies a supplied
+zero-occupancy H, D or T placed while [restoring a branch](concepts.md).
+This can happen outside the movable atoms of the force field. Check
+`LOCAL_REFINEMENT_APPLIED` for adopted refinement moves. If the refined
+coordinates fail the checks on a restored branch or its surroundings,
+the workflow can keep the prepared structure and report
+`REFINEMENT_REJECTED`. The native return remains in
+`relaxation_executions`.
+
 If search reaches `max_speculative_nodes`, processing returns the preferred
 assessed candidate with a `WORKFLOW_SEARCH_EXHAUSTED` warning. Check the goal
 report and remaining diagnostics before using it: reaching the limit says

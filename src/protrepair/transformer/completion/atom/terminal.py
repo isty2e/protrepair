@@ -2,6 +2,8 @@
 
 from dataclasses import dataclass
 
+from protrepair.chemistry import ComponentLibrary
+from protrepair.chemistry.polar_contacts import PolarContactChemistry
 from protrepair.geometry import GeometryPlacementError
 from protrepair.structure.snapshot import ProteinStructureSnapshot
 from protrepair.transformer.base import DeterministicContextOperation
@@ -9,6 +11,9 @@ from protrepair.transformer.completion.atom.backbone import PeptideCarbonylFrame
 from protrepair.transformer.completion.atom.outcome import GeometryPlacementOutcome
 from protrepair.transformer.completion.shared.domain import ResidueCompletionSite
 from protrepair.transformer.completion.shared.patch import OrderedAtomPatch
+from protrepair.transformer.completion.shared.peptide_attachment import (
+    RetainedHydrogenConstraints,
+)
 from protrepair.transformer.context import ProteinTransformationContext
 
 
@@ -19,6 +24,7 @@ class TerminalAtomPlacementTransformer(
     """Deterministic transformer that places one terminal completion atom."""
 
     site: ResidueCompletionSite
+    component_library: ComponentLibrary
 
     def is_applicable(
         self,
@@ -83,6 +89,23 @@ class TerminalAtomPlacementTransformer(
                 oxt_position,
             ),
         )
-        return GeometryPlacementOutcome(
-            self.site.apply_patch(context.source_snapshot, patch)
-        )
+        placed = self.site.apply_patch(context.source_snapshot, patch)
+        if any(a.is_hydrogen() for a in payload.atom_sites):
+            residue = self.site.payload(placed)
+            assert residue is not None
+            chemistry = PolarContactChemistry(
+                placed.structure.constitution,
+                placed.structure.topology,
+                self.component_library,
+            )
+            constraints = RetainedHydrogenConstraints.bind(
+                self.site.template, payload, residue, chemistry, frozenset({"OXT"})
+            )
+            conflict = constraints.conflict(residue)
+            if conflict is not None:
+                return GeometryPlacementOutcome(
+                    context.source_snapshot,
+                    skipped_atom_names=("OXT",),
+                    failure_reason=conflict,
+                )
+        return GeometryPlacementOutcome(placed)
