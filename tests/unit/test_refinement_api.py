@@ -1446,8 +1446,8 @@ def test_refinement_distinguishes_a_different_severe_bond_from_a_deeper_one() ->
         ResidueRestraintTemplate(
             "ANG",
             (
-                BondRestraintTarget("A1", "A2", 1.4),
-                BondRestraintTarget("A2", "A3", 1.4),
+                BondRestraintTarget("A1", "A2", 1.4, esd_angstrom=0.01),
+                BondRestraintTarget("A2", "A3", 1.4, esd_angstrom=0.01),
             ),
             (),
         )

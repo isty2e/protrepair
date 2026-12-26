@@ -151,7 +151,10 @@ class BondedGeometryObservation:
                 continue
 
             qualified_terms = 0
+            ungraded = dict(residue.ungraded_measurements)
             for target in residue.measured_targets:
+                if ungraded and target in ungraded:
+                    continue
                 names: tuple[str, ...]
                 if isinstance(target, AngleRestraintTarget):
                     center, left, right = target.canonical_triplet()

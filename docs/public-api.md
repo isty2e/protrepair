@@ -109,6 +109,8 @@ for finding in report.sidechain_stereochemistry.violations:
 for row in report.reference_coverage:
     if missing := row.unmeasured_terms:
         print(row.residue_id, "unmeasured:", missing)
+    for target, observed in row.ungraded_measurements:
+        print(row.residue_id, "measured without an ESD:", target, observed)
 ```
 
 - `heavy_geometry.bond_length_outliers` and `heavy_geometry.bond_angle_outliers`
@@ -116,10 +118,14 @@ for row in report.reference_coverage:
   distinguishes dictionary targets from broader fallback checks. The
   corresponding warnings in `result.issues` group findings by residue.
 - `reference_coverage` records each residue's bound dictionary targets.
-  Compare `len(row.measured_targets)` with `row.expected_count`. In
-  `unmeasured_terms`, pairs name bonds and triples put the angle vertex in
-  the middle. `row.unresolved_atoms` identifies uncertainty about which
-  chemical reference applies. `report.residues_without_references` lists
+  Compare `len(row.measured_targets)` with `row.expected_count` to check
+  measurement coverage. For each measured target without an estimated
+  standard deviation (ESD), `row.ungraded_measurements` pairs the target
+  with its observed length in angstroms or angle in degrees. It contributes
+  neither an outlier nor evidence that the term is within tolerance.
+- In `row.unmeasured_terms`, pairs name bonds and triples put the angle
+  vertex in the middle. `row.unresolved_atoms` identifies uncertainty about
+  which chemical reference applies. `report.residues_without_references` lists
   polymer residues with no bound dictionary. This list includes
   `report.heavy_geometry.residues_without_templates`, which the length and
   angle checks skip entirely. For residues with a template but no dictionary,

@@ -6,11 +6,12 @@ from dataclasses import dataclass, replace
 from math import fsum, isfinite
 
 from protrepair.chemistry import ComponentLibrary
+from protrepair.chemistry.restraint.template import BondRestraintTarget
 from protrepair.diagnostics.clashes import (
     ClashPolicy,
     detect_clashes_involving_residues,
 )
-from protrepair.diagnostics.geometry import HeavyGeometryPolicy, detect_heavy_geometry
+from protrepair.diagnostics.geometry import HeavyGeometryPolicy, assess_heavy_geometry
 from protrepair.diagnostics.stereochemistry import (
     assess_residue_stereochemistry,
     assess_standard_alpha_carbon_chirality,
@@ -95,6 +96,35 @@ class _JoinFailure:
     reason: str
 
 
+def _check_length(
+    pair: tuple[str, str],
+    observed: float,
+    expected: float,
+    *,
+    fallback_outlier: bool = False,
+) -> _JoinFailure | None:
+    if not fallback_outlier and (
+        abs(observed - expected)
+        < SEVERE_RESTRAINT_BACKED_BOND_LENGTH_DEVIATION_ANGSTROM
+    ):
+        return None
+    return _JoinFailure(
+        pair, f"{'-'.join(pair)} would be {observed:.3f} A (expected {expected:.3f} A)"
+    )
+
+
+def _check_angle(
+    triplet: tuple[str, str, str], observed: float, policy: HeavyGeometryPolicy
+) -> _JoinFailure | None:
+    if (
+        policy.minimum_bond_angle_degrees
+        <= observed
+        <= policy.maximum_bond_angle_degrees
+    ):
+        return None
+    return _JoinFailure(triplet, f"{'-'.join(triplet)} would be {observed:.1f} degrees")
+
+
 def _assess_join(
     site: ResidueCompletionSite,
     proposal: GeometryPlacementOutcome,
@@ -112,41 +142,49 @@ def _assess_join(
     structure = proposal.snapshot.structure
     scope = (residue.residue_id,)
     policy = HeavyGeometryPolicy()
-    report = detect_heavy_geometry(
+    report, coverage = assess_heavy_geometry(
         structure, component_library=component_library, residue_ids=scope, policy=policy
     )
+    # Ungraded terms can rule out a broken join, but have no diagnostic excess to rank.
+    for entry in coverage:
+        for target, observed in entry.ungraded_measurements:
+            left, right = target.atom_name_1, target.atom_name_2
+            if isinstance(target, BondRestraintTarget):
+                failure = _check_length(
+                    (left, right), observed, target.target_distance_angstrom
+                )
+            else:
+                failure = _check_angle(
+                    (left, target.center_atom_name, right), observed, policy
+                )
+            if failure is not None and not trial_atoms.isdisjoint(failure.atom_names):
+                return failure
+
     length_excess = 0.0
     for bond in report.bond_length_outliers:
         pair = (bond.atom_name_1, bond.atom_name_2)
         if trial_atoms.isdisjoint(pair):
             continue
-        deviation = bond.deviation_angstrom()
-        if (
-            not bond.restraint_backed
-            or deviation >= SEVERE_RESTRAINT_BACKED_BOND_LENGTH_DEVIATION_ANGSTROM
-        ):
-            return _JoinFailure(
-                pair,
-                f"{bond.atom_name_1}-{bond.atom_name_2} would be "
-                f"{bond.observed_distance_angstrom:.3f} A "
-                f"(expected {bond.expected_distance_angstrom:.3f} A)",
-            )
-        length_excess = max(length_excess, deviation - bond.tolerance_angstrom)
+        failure = _check_length(
+            pair,
+            bond.observed_distance_angstrom,
+            bond.expected_distance_angstrom,
+            fallback_outlier=not bond.restraint_backed,
+        )
+        if failure is not None:
+            return failure
+        length_excess = max(
+            length_excess, bond.deviation_angstrom() - bond.tolerance_angstrom
+        )
 
     angle_excess = 0.0
     for angle in report.bond_angle_outliers:
         triplet = (angle.atom_name_1, angle.center_atom_name, angle.atom_name_2)
         if trial_atoms.isdisjoint(triplet):
             continue
-        if (
-            not policy.minimum_bond_angle_degrees
-            <= angle.observed_angle_degrees
-            <= policy.maximum_bond_angle_degrees
-        ):
-            return _JoinFailure(
-                triplet,
-                f"{'-'.join(triplet)} would be {angle.observed_angle_degrees:.1f} degrees",
-            )
+        failure = _check_angle(triplet, angle.observed_angle_degrees, policy)
+        if failure is not None:
+            return failure
         angle_excess = max(angle_excess, angle.deviation_degrees())
 
     violations = assess_residue_stereochemistry(

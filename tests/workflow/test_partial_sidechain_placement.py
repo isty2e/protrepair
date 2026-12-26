@@ -15,6 +15,7 @@ from protrepair.diagnostics.clashes import (
     detect_clashes_involving_residues,
 )
 from protrepair.diagnostics.kinds import RepairEventKind, ValidationIssueKind
+from protrepair.geometry import Vec3
 from protrepair.io import (
     FileFormat,
     read_structure,
@@ -187,6 +188,40 @@ def test_rigid_placement_cannot_bridge_incompatible_retained_atoms() -> None:
         and issue.atom_names == ("SE",)
         for issue in result.issues
     )
+
+
+@pytest.mark.parametrize(
+    ("position", "accepted"),
+    [
+        (Vec3(22.506, 20.220, 2.955), True),  # Deposited SE.
+        (Vec3(22.980, 20.220, 2.955), False),  # 2.25 and 1.60 A; angles intact.
+        (Vec3(22.500, 19.040, 1.120), False),  # 58-degree CB-CG-SE; lengths intact.
+    ],
+)
+def test_reference_join_without_esds_checks_lengths_and_angles(
+    position: Vec3, accepted: bool
+) -> None:
+    native = read_structure(_FIXTURES / "corpus/pdb1lnw.ent")
+    rid = ResidueId("A", 10)
+    source = _mask(native, AtomRef(rid, "SE"))
+    geometry = native.residue_geometry(native.constitution.residue_index(rid))
+    trial = geometry.with_atom_geometry(
+        "SE", geometry.atom_geometry("SE").with_position(position)
+    )
+    result = repair_heavy_atoms(
+        source,
+        reference_structure=native.with_updated_residue_geometries(((rid, trial),)),
+        target_residue_ids=frozenset({rid}),
+        orphan_fragment_policy=OrphanFragmentPolicy.SALVAGE_WHEN_SAFE,
+        augment_c_terminal_oxt=False,
+    )
+    after = result.structure.residue_geometry(
+        result.structure.constitution.residue_index(rid)
+    )
+    if accepted:
+        assert after.atom_geometry("SE").position == position
+    else:
+        assert after == source.residue_geometry(source.constitution.residue_index(rid))
 
 
 def test_incompatible_join_keeps_the_fragment_and_an_independent_repair() -> None:

@@ -1,8 +1,31 @@
 """Canonical geometry-restraint templates for residue-level diagnostics."""
 
 from dataclasses import dataclass, replace
+from math import isfinite
 
 from protrepair.chemistry.microstate.graph import MicrostateGraph
+
+
+def restraint_half_width(
+    esd: float | None, *, multiplier: float, minimum: float
+) -> float | None:
+    """Scale a reported uncertainty using the caller's window policy.
+
+    Parameters
+    ----------
+    esd : float or None
+        The target's estimated standard deviation, if supplied.
+    multiplier : float
+        Number of standard deviations on either side of the target.
+    minimum : float
+        Lower bound on the half-width in the same units as the ESD.
+
+    Returns
+    -------
+    float or None
+        The half-width, or None when the target has no uncertainty estimate.
+    """
+    return None if esd is None else max(minimum, multiplier * esd)
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,8 +46,12 @@ class BondRestraintTarget:
         if self.target_distance_angstrom <= 0.0:
             raise ValueError("bond-restraint distance must be positive")
 
-        if self.esd_angstrom is not None and self.esd_angstrom <= 0.0:
-            raise ValueError("bond-restraint esd must be positive when provided")
+        if self.esd_angstrom is not None and (
+            not isfinite(self.esd_angstrom) or self.esd_angstrom <= 0.0
+        ):
+            raise ValueError(
+                "bond-restraint esd must be finite and positive when provided"
+            )
 
         object.__setattr__(self, "atom_name_1", atom_name_1)
         object.__setattr__(self, "atom_name_2", atom_name_2)
@@ -60,8 +87,12 @@ class AngleRestraintTarget:
         if not 0.0 < self.target_angle_degrees <= 180.0:
             raise ValueError("angle-restraint target must be between 0 and 180")
 
-        if self.esd_degrees is not None and self.esd_degrees <= 0.0:
-            raise ValueError("angle-restraint esd must be positive when provided")
+        if self.esd_degrees is not None and (
+            not isfinite(self.esd_degrees) or self.esd_degrees <= 0.0
+        ):
+            raise ValueError(
+                "angle-restraint esd must be finite and positive when provided"
+            )
 
         object.__setattr__(self, "atom_name_1", atom_name_1)
         object.__setattr__(self, "center_atom_name", center_atom_name)

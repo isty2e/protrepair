@@ -33,7 +33,11 @@ those oxygens, even if FASPR placed them elsewhere.
 
 Completion checks bonds, angles and stereochemistry involving atoms it
 builds or reattaches, even if a fitted atom lands exactly at its input
-position.
+position. A dictionary target without an estimated standard deviation
+(ESD) still constrains the join: completion rejects a bond length that
+differs from its target by 0.20 A or more, or a bond angle outside 85 to
+145 degrees. These measurements carry no diagnostic grade and do not
+break ties between acceptable placements.
 
 Under `SALVAGE_WHEN_SAFE`, completion fits each disconnected multi-atom
 fragment as a rigid unit. If a join fails, it retries with rebuilt

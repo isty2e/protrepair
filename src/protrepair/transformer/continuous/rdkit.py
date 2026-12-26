@@ -21,6 +21,7 @@ from protrepair.chemistry.restraint.template import (
     AngleRestraintTarget,
     BondRestraintTarget,
     ResidueRestraintTemplate,
+    restraint_half_width,
 )
 from protrepair.diagnostics.events import ValidationIssue
 from protrepair.diagnostics.kinds import IssueSeverity, ValidationIssueKind
@@ -368,6 +369,8 @@ def catastrophic_bond_distortions(
             continue
 
         for target in restraint_template.bond_targets:
+            if target.esd_angstrom is None:
+                continue
             if not residue_site.has_atom_site(target.atom_name_1):
                 continue
             if not residue_site.has_atom_site(target.atom_name_2):
@@ -866,6 +869,10 @@ def add_residue_bond_constraints(
         if not residue_site.has_atom_site(target.atom_name_2):
             continue
 
+        tolerance = bond_constraint_tolerance_angstrom(target)
+        if tolerance is None:
+            continue
+
         atom_index_1 = constitution.atom_index_in_residue(
             residue_index,
             target.atom_name_1,
@@ -875,7 +882,6 @@ def add_residue_bond_constraints(
             target.atom_name_2,
         )
 
-        tolerance = bond_constraint_tolerance_angstrom(target)
         add_rdkit_distance_constraint(
             force_field,
             force_field_family=force_field_family,
@@ -924,6 +930,10 @@ def add_residue_angle_constraints(
         if not residue_site.has_atom_site(target.atom_name_2):
             continue
 
+        tolerance = angle_constraint_tolerance_degrees(target)
+        if tolerance is None:
+            continue
+
         atom_index_1 = constitution.atom_index_in_residue(
             residue_index,
             target.atom_name_1,
@@ -937,7 +947,6 @@ def add_residue_angle_constraints(
             target.atom_name_2,
         )
 
-        tolerance = angle_constraint_tolerance_degrees(target)
         add_rdkit_angle_constraint(
             force_field,
             force_field_family=force_field_family,
@@ -1161,27 +1170,43 @@ def add_rdkit_angle_constraint(
     )
 
 
-def bond_constraint_tolerance_angstrom(target: BondRestraintTarget) -> float:
-    """Return one conservative soft-window width for a bond target."""
+def bond_constraint_tolerance_angstrom(target: BondRestraintTarget) -> float | None:
+    """Return the soft distance window for a scaled target.
 
-    if target.esd_angstrom is None:
-        return BOND_CONSTRAINT_MIN_TOLERANCE_ANGSTROM
+    Parameters
+    ----------
+    target : BondRestraintTarget
+        Bond selected for this chemical state.
 
-    return max(
-        BOND_CONSTRAINT_MIN_TOLERANCE_ANGSTROM,
-        target.esd_angstrom * BOND_CONSTRAINT_ESD_MULTIPLIER,
+    Returns
+    -------
+    float or None
+        Half-width in angstroms, or None to omit the restraint.
+    """
+    return restraint_half_width(
+        target.esd_angstrom,
+        multiplier=BOND_CONSTRAINT_ESD_MULTIPLIER,
+        minimum=BOND_CONSTRAINT_MIN_TOLERANCE_ANGSTROM,
     )
 
 
-def angle_constraint_tolerance_degrees(target: AngleRestraintTarget) -> float:
-    """Return one conservative soft-window width for an angle target."""
+def angle_constraint_tolerance_degrees(target: AngleRestraintTarget) -> float | None:
+    """Return the soft angle window for a scaled target.
 
-    if target.esd_degrees is None:
-        return ANGLE_CONSTRAINT_MIN_TOLERANCE_DEGREES
+    Parameters
+    ----------
+    target : AngleRestraintTarget
+        Angle selected for this chemical state.
 
-    return max(
-        ANGLE_CONSTRAINT_MIN_TOLERANCE_DEGREES,
-        target.esd_degrees * ANGLE_CONSTRAINT_ESD_MULTIPLIER,
+    Returns
+    -------
+    float or None
+        Half-width in degrees, or None to omit the restraint.
+    """
+    return restraint_half_width(
+        target.esd_degrees,
+        multiplier=ANGLE_CONSTRAINT_ESD_MULTIPLIER,
+        minimum=ANGLE_CONSTRAINT_MIN_TOLERANCE_DEGREES,
     )
 
 

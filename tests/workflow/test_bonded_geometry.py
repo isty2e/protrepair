@@ -176,6 +176,34 @@ def test_alpha_chirality_can_change_without_a_geometry_warning(reflect: bool) ->
     assert alpha.consistent_centers == (() if reflect else (AtomRef(_LEU, "CA"),))
 
 
+def test_unscaled_dictionary_is_neither_a_warning_nor_a_satisfied_goal() -> None:
+    residue = ResidueId("A", 68)
+    goal = requested_process_goal(
+        scope=ResidueSetScope((residue,)), value=BondedGeometryState.WITHIN_TOLERANCE
+    )
+    source = read_structure(_FIXTURES / "refinement" / "4pep_sep68_local.pdb")
+    result = process_structure(source, requested_goals=(goal,))
+    assert not any(
+        issue.kind is ValidationIssueKind.INVALID_GEOMETRY
+        and residue in issue.scope.residue_ids
+        for issue in result.issues
+    )
+
+    report = result.validation_report
+    assert report is not None
+    row = next(r for r in report.reference_coverage if r.residue_id == residue)
+    assert row.unmeasured_terms and row.measured_targets
+    assert len(row.ungraded_measurements) == len(row.measured_targets)
+    (angle,) = row.reference.angle_targets_for_center("OG")
+    assert dict(row.ungraded_measurements)[angle] == pytest.approx(141.863, abs=0.001)
+
+    assert result.requested_goal_report is not None
+    outcome = result.requested_goal_report.outcome_for(goal)
+    assert outcome is not None and outcome.status is RequestedGoalStatus.UNMET
+    assert outcome.observed_state is None
+    assert not result.relaxation_executions
+
+
 def test_final_validation_keeps_findings_and_measurement_gaps_together() -> None:
     path = _FIXTURES / "span-reconstruction" / "1ubq.pdb"
     rows = []

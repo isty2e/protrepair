@@ -33,6 +33,7 @@ from protrepair.structure.provenance import FileFormat
 from protrepair.structure.topology import StructureTopology
 from protrepair.transformer.completion.hydrogen.repair import add_hydrogens
 from protrepair.transformer.continuous import rdkit as native
+from protrepair.transformer.continuous.settings import ContinuousRelaxationForceField
 from protrepair.transformer.local import LocalScopeSpec
 
 HIS = ResidueId("A", 42)
@@ -359,3 +360,47 @@ def test_catastrophic_guard_uses_selected_target_without_reselecting_from_coordi
     target = next(v for v in report if {v.atom_name_1, v.atom_name_2} == {"CE1", "NE2"})
     assert target.target_distance_angstrom == 1.335
     assert _restraints(source) == _restraints(distorted)
+
+
+@pytest.mark.parametrize("family", tuple(ContinuousRelaxationForceField))
+def test_native_restraints_ignore_unscaled_targets_but_keep_scaled_neighbors(family):
+    source = _prepared()
+    problem = build_continuous_relaxation_problem(
+        source,
+        LocalScopeSpec.from_residues((HIS,)),
+        component_library=build_default_component_library(),
+        force_field=family,
+    )
+    library = build_default_restraint_library()
+    bond = BondRestraintTarget("CE1", "NE2", 1.75)
+    angle = AngleRestraintTarget("ND1", "CE1", "NE2", 140.0)
+    scaled_bond = replace(bond, esd_angstrom=0.01)
+    scaled_angle = replace(angle, esd_degrees=1.0)
+
+    def energy(bonds, angles):
+        molecule, mapping = native.build_rdkit_molecule(problem)
+        field = native.build_rdkit_force_field(
+            molecule,
+            problem=problem,
+            restraint_library=library.with_template(
+                ResidueRestraintTemplate("HIS", bonds, angles)
+            ),
+            rdkit_atom_index_by_structure_atom_index=mapping,
+        )
+        field.Initialize()
+        return field.CalcEnergy()
+
+    baseline = energy((), ())
+    assert energy((bond,), (angle,)) == pytest.approx(baseline)
+    for bonds, angles in (((scaled_bond,), (angle,)), ((bond,), (scaled_angle,))):
+        assert energy(bonds, angles) > baseline
+
+    for target, expected in ((bond, False), (scaled_bond, True)):
+        distortions = native.catastrophic_bond_distortions(
+            problem,
+            refined_structure=source,
+            restraint_library=library.with_template(
+                ResidueRestraintTemplate("HIS", (target,), ())
+            ),
+        )
+        assert bool(distortions) is expected

@@ -21,6 +21,7 @@ from protrepair.chemistry.restraint.template import (
     AngleRestraintTarget,
     BondRestraintTarget,
     ResidueRestraintTemplate,
+    restraint_half_width,
 )
 from protrepair.diagnostics.events import ValidationIssue
 from protrepair.diagnostics.kinds import IssueSeverity, ValidationIssueKind
@@ -247,6 +248,9 @@ class SevereIntrinsicGeometryResidue:
     worst_bond_angle_deviation_degrees: float
 
 
+UngradedMeasurement = tuple[BondRestraintTarget | AngleRestraintTarget, float]
+
+
 @dataclass(frozen=True, slots=True)
 class ResidueReferenceCoverage:
     """Dictionary targets actually measured, including those within tolerance.
@@ -264,6 +268,9 @@ class ResidueReferenceCoverage:
     measured_targets : tuple of BondRestraintTarget or AngleRestraintTarget
         Targets with a defined measurement on the current branch. Topology
         and reference eligibility for repair are separate checks.
+    ungraded_measurements : tuple of (target, float)
+        Measured targets without an ESD and their observed lengths in
+        angstroms or angles in degrees, in measurement order.
     """
 
     residue_id: ResidueId
@@ -272,6 +279,9 @@ class ResidueReferenceCoverage:
     unresolved_atoms: frozenset[str]
     measured_targets: tuple[BondRestraintTarget | AngleRestraintTarget, ...] = field(
         repr=False
+    )
+    ungraded_measurements: tuple[UngradedMeasurement, ...] = field(
+        default=(), kw_only=True, repr=False
     )
 
     @property
@@ -401,12 +411,14 @@ def assess_heavy_geometry(
             residue = residue.without_atom_sites(unknown)
             residue_geometry = residue_geometry.without_atoms(unknown)
 
+        ungraded: list[UngradedMeasurement] = []
         lengths, bonds = _assess_bond_lengths(
             residue,
             residue_geometry=residue_geometry,
             template=template,
             restraint_template=restraint_template,
             policy=normalized_policy,
+            ungraded=ungraded,
         )
         bond_length_outliers.extend(lengths)
         if restraint_template is not None:
@@ -415,6 +427,7 @@ def assess_heavy_geometry(
                 residue_geometry=residue_geometry,
                 restraint_template=restraint_template,
                 policy=normalized_policy,
+                ungraded=ungraded,
             )
             bond_angle_outliers.extend(angles)
             coverage.append(
@@ -424,6 +437,7 @@ def assess_heavy_geometry(
                     reference=restraint_template,
                     unresolved_atoms=unresolved,
                     measured_targets=(*bonds, *triplets),
+                    ungraded_measurements=tuple(ungraded),
                 )
             )
         bond_angle_outliers.extend(
@@ -538,6 +552,7 @@ def _assess_bond_lengths(
     template: ResidueTemplate,
     restraint_template: ResidueRestraintTemplate | None,
     policy: HeavyGeometryPolicy,
+    ungraded: list[UngradedMeasurement],
 ) -> tuple[list[BondLengthOutlier], list[BondRestraintTarget]]:
     covalent_radius_lookup = _unrestrained_bond_covalent_radius_lookup(
         residue,
@@ -577,6 +592,9 @@ def _assess_bond_lengths(
                 policy=policy,
                 target=restraint_target,
             )
+            if tolerance is None:
+                ungraded.append((restraint_target, observed_distance))
+                continue
 
         if abs(observed_distance - expected_distance) <= tolerance:
             continue
@@ -688,6 +706,7 @@ def _assess_restraint_angles(
     residue_geometry: ResidueGeometry,
     restraint_template: ResidueRestraintTemplate,
     policy: HeavyGeometryPolicy,
+    ungraded: list[UngradedMeasurement],
 ) -> tuple[list[BondAngleOutlier], list[AngleRestraintTarget]]:
     outliers: list[BondAngleOutlier] = []
     measured: list[AngleRestraintTarget] = []
@@ -715,6 +734,10 @@ def _assess_restraint_angles(
             policy=policy,
             target=target,
         )
+        if tolerance is None:
+            ungraded.append((target, observed_angle))
+            continue
+
         minimum_angle_degrees = target.target_angle_degrees - tolerance
         maximum_angle_degrees = target.target_angle_degrees + tolerance
         if minimum_angle_degrees <= observed_angle <= maximum_angle_degrees:
@@ -799,15 +822,25 @@ def bond_length_tolerance_angstrom(
     *,
     policy: HeavyGeometryPolicy,
     target: BondRestraintTarget,
-) -> float:
-    """Return the allowed bond-length deviation for one restraint target."""
+) -> float | None:
+    """Return the diagnostic distance window for a scaled target.
 
-    if target.esd_angstrom is None:
-        return policy.restraint_bond_length_minimum_tolerance_angstrom
+    Parameters
+    ----------
+    policy : HeavyGeometryPolicy
+        Diagnostic floors and multipliers.
+    target : BondRestraintTarget
+        Bond selected for this chemical state.
 
-    return max(
-        policy.restraint_bond_length_minimum_tolerance_angstrom,
-        target.esd_angstrom * policy.restraint_bond_length_esd_multiplier,
+    Returns
+    -------
+    float or None
+        Half-width in angstroms, or None for an ungraded length.
+    """
+    return restraint_half_width(
+        target.esd_angstrom,
+        minimum=policy.restraint_bond_length_minimum_tolerance_angstrom,
+        multiplier=policy.restraint_bond_length_esd_multiplier,
     )
 
 
@@ -815,15 +848,25 @@ def bond_angle_tolerance_degrees(
     *,
     policy: HeavyGeometryPolicy,
     target: AngleRestraintTarget,
-) -> float:
-    """Return the allowed bond-angle deviation for one restraint target."""
+) -> float | None:
+    """Return the diagnostic angle window for a scaled target.
 
-    if target.esd_degrees is None:
-        return policy.restraint_bond_angle_minimum_tolerance_degrees
+    Parameters
+    ----------
+    policy : HeavyGeometryPolicy
+        Diagnostic floors and multipliers.
+    target : AngleRestraintTarget
+        Angle selected for this chemical state.
 
-    return max(
-        policy.restraint_bond_angle_minimum_tolerance_degrees,
-        target.esd_degrees * policy.restraint_bond_angle_esd_multiplier,
+    Returns
+    -------
+    float or None
+        Half-width in degrees, or None for an ungraded angle.
+    """
+    return restraint_half_width(
+        target.esd_degrees,
+        minimum=policy.restraint_bond_angle_minimum_tolerance_degrees,
+        multiplier=policy.restraint_bond_angle_esd_multiplier,
     )
 
 

@@ -20,16 +20,17 @@ from protrepair.transformer.continuous.settings import ContinuousRelaxationForce
 
 
 @pytest.mark.parametrize("family", tuple(ContinuousRelaxationForceField))
-@pytest.mark.parametrize("esd", (None, 0.005, 0.01, 0.03))
+@pytest.mark.parametrize("esd", (0.005, 0.01, 0.03))
 @pytest.mark.parametrize("side", (-1, 1))
 def test_native_bond_restraint_penalizes_deviation_beyond_default_window(
-    family: ContinuousRelaxationForceField, esd: float | None, side: int
+    family: ContinuousRelaxationForceField, esd: float, side: int
 ) -> None:
     target = BondRestraintTarget("C1", "C2", 1.5, esd)
     diagnostic_width = bond_length_tolerance_angstrom(
         target=target, policy=HeavyGeometryPolicy()
     )
     width = backend.bond_constraint_tolerance_angstrom(target)
+    assert diagnostic_width is not None and width is not None
     molecule = Chem.MolFromSmiles("CC")
     conformer = Chem.Conformer(2)
     conformer.SetAtomPosition(0, (0.0, 0.0, 0.0))
@@ -58,18 +59,17 @@ def test_native_bond_restraint_penalizes_deviation_beyond_default_window(
 
 
 @pytest.mark.parametrize("family", tuple(ContinuousRelaxationForceField))
-@pytest.mark.parametrize(
-    "esd, expected_width", ((None, 5.0), (0.5, 5.0), (1.25, 5.0), (2.0, 8.0))
-)
+@pytest.mark.parametrize("esd, expected_width", ((0.5, 5.0), (1.25, 5.0), (2.0, 8.0)))
 @pytest.mark.parametrize("side", (-1, 1))
 def test_native_angle_restraint_keeps_its_independently_calibrated_window(
     family: ContinuousRelaxationForceField,
-    esd: float | None,
+    esd: float,
     expected_width: float,
     side: int,
 ) -> None:
     target = AngleRestraintTarget("C1", "C2", "C3", 120.0, esd)
     width = backend.angle_constraint_tolerance_degrees(target)
+    assert width is not None
     molecule = Chem.MolFromSmiles("CCC")
     conformer = Chem.Conformer(3)
     conformer.SetAtomPosition(0, (1.5, 0.0, 0.0))

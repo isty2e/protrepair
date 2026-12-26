@@ -71,7 +71,11 @@ def _reference(component_id: str = "MSE") -> ComponentRestraintReference:
         atom_names=frozenset(component.heavy_atom_names()) - BACKBONE,
         boundary_atom_names=frozenset({"CA"}),
         bond_targets=(
-            replace(old, target_distance_angstrom=old.target_distance_angstrom + 0.02),
+            replace(
+                old,
+                target_distance_angstrom=old.target_distance_angstrom + 0.02,
+                esd_angstrom=0.01,
+            ),
         ),
         angle_targets=(),
         source="test:synthetic-target-on-bundled-graph",
@@ -684,6 +688,7 @@ def test_real_ingress_and_local_runtime_deliver_matched_native_constraint(monkey
             tolerance = bond_length_tolerance_angstrom(
                 policy=HeavyGeometryPolicy(), target=target
             )
+            assert tolerance is not None
             assert (
                 kwargs["minimum_distance"]
                 == target.target_distance_angstrom - tolerance

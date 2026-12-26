@@ -151,10 +151,18 @@ improve. The current allowance is the larger of 0.20 A and the initial deviation
 it is a coarse safeguard, not a universal H-geometry standard. It does not check
 every H direction or require native convergence before returning a candidate.
 
-Bond restraints use a soft window of at least 0.04 A or four reported standard
-deviations. Angle restraints retain their separate five-degree minimum. These
-are calibration choices for optimization, not exact validity bounds or promises
-that every reported geometry issue will disappear.
+An ideal coordinate can guide atom placement without telling us how far a
+bond length or angle may vary. When a dictionary target lacks an estimated
+standard deviation (ESD), ProtRepair [reports the measurement](public-api.md#final-geometry-checks)
+but does not grade it, add a soft restraint to the force field, or reject a
+refined bond based on that target. Even a large deviation from that ideal
+can go ungraded. The broad radius and angle checks still apply to terms
+with no dictionary target.
+
+For targets with an ESD, the soft window extends four standard deviations
+on either side of the target, with a minimum half-width of 0.04 A for bond
+lengths and five degrees for angles. These limits guide optimization.
+Diagnostics use their own tolerances.
 
 Component-state geometry references are read-only alternatives to a static
 dictionary. They apply only when the complete declared heavy scope, charge,
