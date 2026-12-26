@@ -421,6 +421,47 @@ def test_requested_reposition_cannot_promote_an_observed_zero(source, occupancy)
     )
 
 
+@pytest.mark.parametrize("changed", ("NZ", "CE", "CB", None))
+def test_missing_isotope_uses_only_the_current_attachment_frame(source, changed):
+    original, rid = _with_original_h(source, "LYS", "DZ1", "D", "NZ")
+    ref = AtomRef(rid, "DZ1")
+    before = original.geometry.atom_geometry(original.constitution.atom_index(ref))
+    missing = original.without_atom_refs((ref,))
+    index = missing.constitution.residue_index(rid)
+    geometry = missing.residue_geometry(index)
+    if changed is not None:
+        atom = geometry.atom_geometry(changed)
+        position = (
+            geometry.position("NZ").with_offset(1.49, 0, 0)
+            if changed == "CE"
+            else atom.position.with_offset(0, 2, 0)
+        )
+        geometry = geometry.with_atom_geometry(changed, atom.with_position(position))
+        missing = missing.with_updated_residue_facets(
+            missing.constitution.residue_site_at(index),
+            residue_geometry=geometry,
+            formal_charge_by_atom_name=missing.residue_formal_charge_by_atom_name(
+                index
+            ),
+        )
+
+    patch = _place(missing, "LYS")
+    result = apply_polymer_microstate_patches(missing, (patch,))
+    h = result.constitution.atom_index(ref)
+    after = result.geometry.atom_geometry(h)
+    assert result.constitution.atom_site_at(h).element == "D"
+    assert after == before.with_position(after.position)
+    assert (
+        result.provenance.ingress.observation is original.provenance.ingress.observation
+    )
+    if changed in ("NZ", "CE"):
+        assert 0.9 < after.position.distance_to(geometry.position("NZ")) < 1.2
+        assert after.position.distance_to(geometry.position("CE")) > 1.5
+        assert after.position != before.position
+    else:
+        assert after == before
+
+
 def test_rebuild_does_not_restore_stale_original_h_coordinates(source):
     original, residue_id = _with_original_h(source, "LYS", "DZ1", "D", "NZ")
     index = original.constitution.residue_index(residue_id)
