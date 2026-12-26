@@ -255,8 +255,9 @@ that candidate. Keep advisory findings available for comparison.
   edge says nothing about its resulting length.
 - Check the old and new contact neighborhoods, including H/D/T.
   Reconsider a pair if its donor geometry, availability or topology
-  changed even when neither endpoint moved. Missing H limits coverage;
-  compare again after H preparation.
+  changed even when neither endpoint moved. Missing H limits coverage.
+  Check [whether the required H fit](#can-the-required-hydrogens-fit)
+  and repeat the contact checks after H preparation.
 - Keep [ungraded measurements and gaps](structure-validation.md)
   distinct. A known bond can lack a length reference. If an alternative
   would change a required but ungradable junction term, it needs another
@@ -269,6 +270,49 @@ edit might disturb. A candidate that preserves every implicated boundary
 can proceed without resolving the declaration. Withhold a candidate that
 requires choosing an unsupported partner or treating the link as absent.
 Uncertainty grants neither a covalent restraint nor a clash exemption.
+
+### Can the required hydrogens fit?
+
+A heavy-atom fit is provisional. A new cysteine CB can have the right
+distances to CA and SG and still leave too little room for its two H.
+Fix the proposed heavy coordinates, the surrounding structure and the
+selected chemistry. Ask whether **all required H at the affected sites
+can coexist**. Include neighboring sites whose placement or contacts
+depend on the edit. Respect fixed H/D/T and their attachments.
+
+| Conclusion | Evidence for this fit |
+| --- | --- |
+| Feasible | One joint placement satisfies the required inventory, bonds, geometry and contact checks. Separate successes in different poses do not suffice. |
+| Infeasible | A contradiction rules out every permitted joint placement. State the constraints that make it impossible. |
+| Undetermined | Neither conclusion follows. Identify the missing chemistry, incomplete checks or search limit. |
+
+Distinguish a site known to require no H from one whose requirements
+are unknown. A contradiction at one site can rule out the joint fit
+even if another site lacks evidence. Report both findings. For heavy-only
+output, trial H can stay private. They confer no H coverage on the
+delivered structure.
+
+The [three-H search](../../src/protrepair/transformer/completion/hydrogen/group_orientation.py)
+implements one part of this check. It visits clashing groups in parent
+atom order and keeps the first clear turn about the single heavy bond.
+Each turn must preserve probable hydrogen bonds to other residues
+outside water, by H identity and acceptor. A search that finds no turn
+leaves the original pose subject to the usual diagnostics and water
+guard. It does not prove infeasibility.
+
+The [optional energy comparison](../how-to.md#choose-among-hydrogen-orientations)
+starts from that contact fit. Each comparison uses a single capped local
+model with a 6 angstrom context. Compare the proposed turn with its first
+clear turn again in the assembled structure. If either the model or the
+improvement disappears, restore that group's contact fit and recheck the
+remaining changes. Never add energies from overlapping models.
+
+If a pose fails, try other allowed H orientations. A clash can also
+prompt the planner to reconsider a side-chain pose within the existing
+motion limits and budget. Trying an alternative needs no proof that
+the first fit is impossible. Recheck the affected sites together after
+any change to the fit, chemistry or surroundings. Keep a pre-existing
+defect visible even if the repair did not worsen it.
 
 ### What if a crossing angle has no grade?
 
@@ -534,6 +578,16 @@ its exemption without a change in distance. Test placement separately:
 - In the [two-chain example](../../tests/unit/test_hydrogen_orientation_scoring.py),
   vary whether the rotor sees a generated amide H, a supplied D or a
   zero-occupancy D. Repeat without the backbone repair history.
+- To distinguish a missed orientation from an impossible fit, use
+  `nondegenerate_search(bond_length=1.0)` from the same file. Its H
+  traces a circle of radius 1 angstrom. Put six non-accepting carbon
+  markers on the six sampled rays at radius R from the donor. Test only
+  the 2 angstrom H-C cutoff. At R = 2.95, all six samples clash but
+  rotating the scan by 30 degrees clears all six. At R = 2.70, even
+  halfway between markers the nearest is only 1.901 angstroms away.
+  That midpoint maximizes the nearest distance,
+  `sqrt(R^2 + 1 - 2 R cos(30 degrees))`, so the entire circle is blocked.
+  The initial scan alone cannot distinguish the cases.
 - In the same file use `nondegenerate_search(bond_length=0.96)` and
   `minimal_environment(1, marker=1.0)`. Replace the single site with O
   at (1.30, 1.00, 2.66) angstroms and set its partial charge to -0.1.

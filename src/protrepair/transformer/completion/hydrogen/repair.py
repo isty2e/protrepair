@@ -40,6 +40,7 @@ def add_hydrogens(
     protonate_histidines: bool = False,
     local_refinement: RepairLocalRefinementDirective | None = None,
     preparation: AminoAcidPreparation | None = None,
+    prefer_mmff_hydrogen_orientations: bool = False,
 ) -> TransformationResult:
     """Add hydrogens to supported chains while preserving input ligands.
 
@@ -65,6 +66,9 @@ def add_hydrogens(
         Optional post-preparation refinement.
     preparation : AminoAcidPreparation or None
         Optional seed; every consuming stage rebinds after input changes.
+    prefer_mmff_hydrogen_orientations : bool
+        Compare contact-compatible turns of new three-H groups by local
+        MMFF94s energy. Keep the first clear turn if comparison fails.
 
     Returns
     -------
@@ -144,6 +148,7 @@ def add_hydrogens(
         target_residue_ids=target_residue_ids,
         histidine_protonation=histidine_protonation_request,
         preparation=preparation,
+        prefer_mmff_hydrogen_orientations=prefer_mmff_hydrogen_orientations,
     )
     staged_result = TransformationResult(
         structure=placement_result.structure,

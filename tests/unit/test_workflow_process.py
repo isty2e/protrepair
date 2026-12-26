@@ -653,9 +653,11 @@ def test_process_structure_threads_typed_histidine_request_to_hydrogen_completio
         target_residue_ids=None,
         orphan_fragment_policy: OrphanFragmentPolicy,
         histidine_protonation: PrasRatioHistidineProtonationRequest,
+        prefer_mmff_hydrogen_orientations: bool = False,
         local_refinement: RepairLocalRefinementDirective | None = None,
         preparation: AminoAcidPreparation | None = None,
     ) -> ProcessResult:
+        assert prefer_mmff_hydrogen_orientations is False
         assert preparation is not None
         assert preparation.context.source is structure
         assert preparation.component_library is component_library
@@ -1701,9 +1703,11 @@ def test_process_structure_applies_local_refinement_after_heavy_repair(
         target_residue_ids=None,
         orphan_fragment_policy: OrphanFragmentPolicy,
         histidine_protonation: DisabledHistidineProtonationRequest,
+        prefer_mmff_hydrogen_orientations: bool = False,
         local_refinement: RepairLocalRefinementDirective | None = None,
         preparation: AminoAcidPreparation | None = None,
     ) -> ProcessResult:
+        assert prefer_mmff_hydrogen_orientations is False
         assert preparation is not None
         assert preparation.context.source is structure
         assert preparation.component_library is component_library
@@ -3654,9 +3658,11 @@ def test_process_structure_applies_local_refinement_after_hydrogenation(
         target_residue_ids=None,
         orphan_fragment_policy: OrphanFragmentPolicy,
         histidine_protonation: DisabledHistidineProtonationRequest,
+        prefer_mmff_hydrogen_orientations: bool = False,
         local_refinement: RepairLocalRefinementDirective | None = None,
         preparation: AminoAcidPreparation | None = None,
     ) -> ProcessResult:
+        assert prefer_mmff_hydrogen_orientations is False
         assert preparation is not None
         assert preparation.context.source is structure
         assert preparation.component_library is component_library
@@ -3822,9 +3828,11 @@ def test_process_structure_applies_local_prerequisites_before_explicit_refinemen
         target_residue_ids=None,
         orphan_fragment_policy: OrphanFragmentPolicy,
         histidine_protonation: DisabledHistidineProtonationRequest,
+        prefer_mmff_hydrogen_orientations: bool = False,
         local_refinement: RepairLocalRefinementDirective | None = None,
         preparation: AminoAcidPreparation | None = None,
     ) -> ProcessResult:
+        assert prefer_mmff_hydrogen_orientations is False
         assert preparation is not None
         assert preparation.context.source is structure
         assert preparation.component_library is component_library
@@ -3938,9 +3946,11 @@ def test_process_structure_recommended_policy_defers_binding_until_hydrogens_exi
         target_residue_ids=None,
         orphan_fragment_policy: OrphanFragmentPolicy,
         histidine_protonation: DisabledHistidineProtonationRequest,
+        prefer_mmff_hydrogen_orientations: bool = False,
         local_refinement: RepairLocalRefinementDirective | None = None,
         preparation: AminoAcidPreparation | None = None,
     ) -> ProcessResult:
+        assert prefer_mmff_hydrogen_orientations is False
         assert preparation is not None
         assert preparation.context.source is structure
         assert preparation.component_library is component_library
@@ -4069,9 +4079,11 @@ def test_process_structure_does_not_hydrogenate_after_failed_heavy_completion(
         target_residue_ids=None,
         orphan_fragment_policy: OrphanFragmentPolicy,
         histidine_protonation: DisabledHistidineProtonationRequest,
+        prefer_mmff_hydrogen_orientations: bool = False,
         local_refinement: RepairLocalRefinementDirective | None = None,
         preparation: AminoAcidPreparation | None = None,
     ) -> ProcessResult:
+        assert prefer_mmff_hydrogen_orientations is False
         assert preparation is not None
         assert preparation.context.source is structure
         assert preparation.component_library is component_library
@@ -4143,9 +4155,11 @@ def test_process_structure_uses_partitioned_hydrogen_route_for_heterogeneous_inp
         target_residue_ids=None,
         orphan_fragment_policy: OrphanFragmentPolicy,
         histidine_protonation: DisabledHistidineProtonationRequest,
+        prefer_mmff_hydrogen_orientations: bool = False,
         local_refinement: RepairLocalRefinementDirective | None = None,
         preparation: AminoAcidPreparation | None = None,
     ) -> ProcessResult:
+        assert prefer_mmff_hydrogen_orientations is False
         assert preparation is not None
         assert preparation.context.source is structure
         assert preparation.component_library is component_library
@@ -4337,9 +4351,11 @@ def test_process_structure_recommended_policy_defers_binding_for_heavy_only_refi
         target_residue_ids=None,
         orphan_fragment_policy: OrphanFragmentPolicy,
         histidine_protonation: DisabledHistidineProtonationRequest,
+        prefer_mmff_hydrogen_orientations: bool = False,
         local_refinement: RepairLocalRefinementDirective | None = None,
         preparation: AminoAcidPreparation | None = None,
     ) -> ProcessResult:
+        assert prefer_mmff_hydrogen_orientations is False
         assert preparation is not None
         assert preparation.context.source is structure
         assert preparation.component_library is component_library

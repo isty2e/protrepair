@@ -64,6 +64,9 @@ from protrepair.transformer.completion.hydrogen.domain import (
     HydrogenCompletionEnvironment,
     HydrogenResidueSite,
 )
+from protrepair.transformer.completion.hydrogen.group_orientation import (
+    admit_hydrogen_trial,
+)
 from protrepair.transformer.completion.hydrogen.linked_caps import (
     place_linked_cap_hydrogens,
 )
@@ -103,6 +106,7 @@ def materialize_hydrogens_core(
     histidine_protonation: HistidineProtonationRequest = _NO_NEW_HISTIDINE_REQUEST,
     rebuild_existing: bool = False,
     preparation: AminoAcidPreparation | None = None,
+    prefer_mmff_hydrogen_orientations: bool = False,
 ) -> TransformationResult:
     """Place fixed-template H and atomically realize resolved polymer sites.
 
@@ -126,12 +130,15 @@ def materialize_hydrogens_core(
     preparation : AminoAcidPreparation or None
         Optional seed. Each stage rebinds it after any snapshot, library or
         request change; a count-compatible older snapshot is not reused.
+    prefer_mmff_hydrogen_orientations : bool
+        Compare clear turns of newly generated three-H groups by local
+        single-point MMFF94s energy, where available.
 
     Returns
     -------
     TransformationResult
         Complete site graph edits and local diagnostics. Unresolved sites remain
-        unchanged; unrelated successful sites are retained. No FF runs here.
+        unchanged; unrelated successful sites are retained.
 
     Raises
     ------
@@ -144,6 +151,8 @@ def materialize_hydrogens_core(
     target_residue_ids = eligible_geometry_targets(structure, target_residue_ids)
     if type(rebuild_existing) is not bool:
         raise TypeError("hydrogen rebuilding must be a bool")
+    if type(prefer_mmff_hydrogen_orientations) is not bool:
+        raise TypeError("MMFF hydrogen orientation preference must be a bool")
     if target_residue_ids == frozenset():
         return TransformationResult(structure=structure, repairs=(), issues=())
     library = component_library or build_default_component_library()
@@ -224,6 +233,7 @@ def materialize_hydrogens_core(
         or active_backbone_availability() is not None
     )
     settled_hydrogens: dict[AtomRef, MicrostateHydrogenPlacement] = {}
+    generated: set[AtomRef] = set()
     for carbonyls in (True, False):
         requests = histidine_microstate_requests(result.structure, request)
         prepared = (
@@ -274,6 +284,11 @@ def materialize_hydrogens_core(
                     ).has_atom_site(entry.atom.name)
                 )
                 if added:
+                    generated.update(
+                        AtomRef(residue_id, entry.atom.name)
+                        for entry in patch.hydrogens
+                        if entry.generated_position and entry.atom.name in added
+                    )
                     repairs.append(
                         RepairEvent.for_residue(
                             kind=RepairEventKind.HYDROGENS_ADDED,
@@ -320,7 +335,7 @@ def materialize_hydrogens_core(
         library,
         requests=histidine_microstate_requests(result.structure, request),
     )
-    fixed = _fixed_hydrogens(
+    fixed, new_fixed = _fixed_hydrogens(
         result.structure,
         library,
         prepared,
@@ -328,6 +343,7 @@ def materialize_hydrogens_core(
         rebuilding=rebuilding,
         settled_hydrogens=settled_hydrogens,
     )
+    generated.update(new_fixed)
     structure = fixed.structure
     repairs = [*result.repairs, *fixed.repairs]
     issues = [*result.issues, *fixed.issues]
@@ -342,11 +358,22 @@ def materialize_hydrogens_core(
         structure = placed.structure
         repairs.extend(placed.repairs)
         issues.extend(placed.issues)
-    return TransformationResult(
-        structure,
-        tuple(repairs),
-        tuple(issues),
-    ).checked_against_stationary_waters(water_baseline, library)
+    return admit_hydrogen_trial(
+        water_baseline,
+        TransformationResult(structure, tuple(repairs), tuple(issues)),
+        {
+            ref
+            for ref in generated
+            if water_baseline.constitution.resolve_atom_index(ref) is None
+            and (
+                source_isotope_structure is None
+                or source_isotope_structure.constitution.resolve_atom_index(ref) is None
+            )
+        },
+        library,
+        tuple(prepared.retained_selections.values()),
+        prefer_mmff=prefer_mmff_hydrogen_orientations,
+    )
 
 
 def _stationary_hydrogen_positions(
@@ -430,7 +457,7 @@ def _fixed_hydrogens(
     targets: frozenset[ResidueId],
     rebuilding: frozenset[ResidueId],
     settled_hydrogens: dict[AtomRef, MicrostateHydrogenPlacement],
-) -> TransformationResult:
+) -> tuple[TransformationResult, set[AtomRef]]:
     updates = []
     repairs = []
     issues = []
@@ -707,11 +734,12 @@ def _fixed_hydrogens(
         )
         is None
     )
-    provenance = result.provenance.with_generated_substitution_hydrogens(
+    generated = {
         hydrogen
         for _, hydrogen in fixed_bond_refs
         if structure.constitution.resolve_atom_index(hydrogen) is None
-    )
+    }
+    provenance = result.provenance.with_generated_substitution_hydrogens(generated)
     if added_bonds:
         result = ProteinStructure.from_payload(
             constitution=result.constitution,
@@ -726,7 +754,7 @@ def _fixed_hydrogens(
         )
     elif provenance is not result.provenance:
         result = result.with_provenance(provenance)
-    return TransformationResult(result, tuple(repairs), tuple(issues))
+    return TransformationResult(result, tuple(repairs), tuple(issues)), generated
 
 
 def _payload(

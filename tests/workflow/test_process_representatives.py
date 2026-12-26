@@ -66,7 +66,7 @@ WORKFLOW_RDKIT_COORDINATE_DIGESTS_2DP: dict[str, dict[str, frozenset[str]]] = {
     "1afc-hydrogen-his-protonated": {
         "2026.03.2": frozenset(
             {
-                "eed0e9cda8fab5da179ae8d66ed3932ac95dc45054ee7e8fa435333e8569f05f",
+                "c8738cf7e62489f8a47e1fb36d9d43fdff93e021034c70c7579c93f4c40e5fad",
             }
         ),
     },
