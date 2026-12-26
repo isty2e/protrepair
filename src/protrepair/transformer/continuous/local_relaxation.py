@@ -11,7 +11,10 @@ from protrepair.transformer.context import ProteinTransformationContext
 from protrepair.transformer.continuous.backend import ContinuousRelaxationBackend
 from protrepair.transformer.continuous.domain import ContinuousRelaxationProblem
 from protrepair.transformer.continuous.peptide_boundary import PeptideBoundaryPlan
-from protrepair.transformer.continuous.peptide_caps import PeptideCapTransformer
+from protrepair.transformer.continuous.peptide_caps import (
+    CappedRelaxationProblem,
+    PeptideCapTransformer,
+)
 from protrepair.transformer.continuous.readiness import (
     derive_atom_scope_continuous_relaxation_facts,
     require_atom_scope_continuous_relaxation_execution,
@@ -92,12 +95,30 @@ class ContinuousLocalRelaxationTransformer(
         RefinementError
             Boundary chemistry or backend output violates the calculation contract.
         """
-        plan = PeptideBoundaryPlan.from_region(
-            problem.region, problem.bonds, self.component_library
-        )
-        capped = PeptideCapTransformer().transform(problem, plan)
+        capped = prepare_calculation(problem)
         result = self.backend.relax(
             capped.problem,
             restraint_library=self.restraint_library,
         )
         return capped.project_result(result)
+
+
+def prepare_calculation(
+    problem: ContinuousRelaxationProblem,
+) -> CappedRelaxationProblem:
+    """Close the peptide boundaries of one already bound calculation.
+
+    Parameters
+    ----------
+    problem : ContinuousRelaxationProblem
+        Original source region, graph and chemistry.
+
+    Returns
+    -------
+    CappedRelaxationProblem
+        Calculation model with a checked projection onto the source graph.
+    """
+    plan = PeptideBoundaryPlan.from_region(
+        problem.region, problem.bonds, problem.component_library
+    )
+    return PeptideCapTransformer().transform(problem, plan)

@@ -255,7 +255,13 @@ def execute_local_refinement_pipeline_profiled(
         remaining = replace(remaining, evaluated_proposals=alternatives)
         selected_candidate = select_refinement_candidate(remaining)
     result = LocalRefinementResult.from_selection(
-        result, relaxation_executions=assessed_batch.relaxation_executions
+        result,
+        relaxation_executions=assessed_batch.relaxation_executions,
+        shortened_step=(
+            selected_candidate.require_candidate().evaluation.shortened_step
+            if result.delta.moved_atoms
+            else None
+        ),
     )
     materialization_runtime_ms = (perf_counter() - start) * 1000.0
 

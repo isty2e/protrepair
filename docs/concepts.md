@@ -132,8 +132,22 @@ An increase in the number of stereo violations or severe restraint-backed
 bond length outliers vetoes the candidate even if it ranks better. On
 rejection, the diagnostic also identifies an example of a severe bond
 with no matching severe finding in the parent or a larger deviation from
-the same target, if present. The checks apply to endpoints, not intermediate
-optimization frames.
+the same target, if present.
+
+If an RDKit endpoint passes the native geometry checks below but fails local
+comparison, ProtRepair tries shorter moves in the same direction. It tests
+1/2, 1/4 and 1/8 of the displacement from the prepared start, in that order.
+These are new coordinates, not frames from the optimizer. Scoring rebuilds
+the same UFF or MMFF94s model once, including restraints and fixed caps,
+without another minimization. The first eligible move replaces the rejected
+endpoint in candidate selection. If none qualifies, the rejection stands.
+
+A shorter move must lower the energy relative to its own start and pass
+the native checks and the usual comparison with its fallback. It must not
+fail the parser check, increase the local geometry outlier count, or create
+or deepen a clash involving the selected residues. This last check includes
+H-H pairs and retained ligands. An unavailable or nonfinite energy cannot
+qualify a move. Energies from different models never rank candidates.
 
 When preparation moves atoms but no assessed prepared or seeded endpoint strictly
 improves the parent under the common quality order, local refinement retries
@@ -206,6 +220,11 @@ These are in-memory return facts, not resumable solver state or accumulated
 whole-workflow history. A native status of zero means convergence, not chemical
 validity or adoption. An empty record after an exception does not establish that
 no native work ran.
+
+When local refinement selects a shorter move, `shortened_step` identifies
+the native execution, the fraction of its displacement and the energy change
+in kcal/mol. The workflow repair event reports the method, fraction and energy
+change. The convergence code still describes the native endpoint.
 
 ## Complete, Partial, And Unsupported Outcomes
 

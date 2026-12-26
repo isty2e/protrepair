@@ -78,6 +78,15 @@ class RefinementStageOutcome:
                 atom_site.name
             )
 
+        details = f"{stage.value} local refinement via {refinement_result.backend_name}"
+        if (
+            isinstance(refinement_result, LocalRefinementResult)
+            and (step := refinement_result.shortened_step) is not None
+        ):
+            details += (
+                f", shortened {step.execution.settings.force_field.value} step "
+                f"({step.fraction:g} of displacement, {step.energy_change:.4g} kcal/mol)"
+            )
         repairs: list[RepairEvent] = []
         for residue in refinement_result.refined_structure.iter_residue_sites(
             include_ligands=True
@@ -92,10 +101,7 @@ class RefinementStageOutcome:
                     residue_id=residue.residue_id,
                     component_id=residue.component_id,
                     atom_names=tuple(moved_atom_names),
-                    details=(
-                        f"{stage.value} local refinement via "
-                        f"{refinement_result.backend_name}"
-                    ),
+                    details=details,
                 )
             )
 

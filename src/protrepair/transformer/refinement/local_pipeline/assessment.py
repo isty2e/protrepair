@@ -1,13 +1,17 @@
 """Assessment, selection, and materialization for local refinement."""
 
+from dataclasses import replace
 from time import perf_counter
 
+from protrepair.diagnostics.clashes import ClashPolicy, prepare_clash_detection_basis
+from protrepair.diagnostics.junction_geometry import assess_focused_contacts
 from protrepair.errors import RefinementError
 from protrepair.transformer.artifacts import RegionTransformationResult
 from protrepair.transformer.dependent_hydrogen import (
     revalidate_dependent_hydrogens_after_refinement,
 )
 from protrepair.transformer.refinement.acceptance import (
+    AssessedRefinementResult,
     assess_refinement_result,
     refinement_acceptance_metrics,
     refinement_metrics_order_key,
@@ -22,12 +26,14 @@ from protrepair.transformer.refinement.local_pipeline.candidates import (
     BeforeMetricsCache,
     ExecutedRefinementBatch,
     ExecutedRefinementCandidate,
+    ExecutedRelaxation,
     RefinementExecutionBatch,
     SelectedRefinementCandidate,
 )
 from protrepair.transformer.refinement.local_pipeline.request import (
     LocalRefinementRequest,
 )
+from protrepair.transformer.refinement.observations import RefinementObservationQuery
 from protrepair.transformer.refinement.result import LocalRefinementResult
 from protrepair.transformer.refinement.speculative_planning import (
     EvaluatedSpeculativeProposal,
@@ -214,15 +220,73 @@ def assess_refinement_candidate(
     after_metrics = refinement_acceptance_metrics(
         query.observe(candidate.outcome.refined_structure)
     )
-    return EvaluatedSpeculativeProposal(
-        execution=candidate,
-        evaluation=assess_refinement_result(
-            selected_scope,
-            candidate.outcome,
-            before_metrics=before_metrics,
-            after_metrics=after_metrics,
-        ),
+    evaluation = assess_refinement_result(
+        selected_scope,
+        candidate.outcome,
+        before_metrics=before_metrics,
+        after_metrics=after_metrics,
     )
+    if not evaluation.is_accepted() and isinstance(candidate, ExecutedRelaxation):
+        evaluation = _try_shorter_steps(candidate, query, evaluation)
+    return EvaluatedSpeculativeProposal(execution=candidate, evaluation=evaluation)
+
+
+def _try_shorter_steps(
+    candidate: ExecutedRelaxation,
+    query: RefinementObservationQuery,
+    rejection: AssessedRefinementResult,
+) -> AssessedRefinementResult:
+    before = rejection.before_metrics
+    fallback = candidate.proposal.fallback_structure
+    baseline = None
+    for step, projected in candidate.shorter_steps():
+        after = refinement_acceptance_metrics(
+            query.observe(projected.refined_structure)
+        )
+        if (
+            after.whole_structure_rdkit_sanitize_readable is False
+            or after.focus_geometry_outlier_count > before.focus_geometry_outlier_count
+        ):
+            continue
+        assessed = assess_refinement_result(
+            candidate.proposal.context.atom_input.as_scope(),
+            projected,
+            before_metrics=before,
+            after_metrics=after,
+        )
+        if not assessed.is_accepted():
+            continue
+
+        # Aggregate ranking must not trade one colliding pair for another.
+        if baseline is None:
+            all_atoms = prepare_clash_detection_basis(
+                fallback,
+                component_library=query.component_library,
+                policy=ClashPolicy(
+                    include_hydrogen_hydrogen=True, include_ligands=True
+                ),
+            )
+            original = assess_focused_contacts(
+                fallback,
+                component_library=query.component_library,
+                focus_residue_ids=query.focus_residue_ids,
+                clash_basis=all_atoms,
+            ).steric
+            baseline = all_atoms, original.unavailable, original.overlaps_by_pair()
+        basis, unavailable, depths = baseline
+        final = assess_focused_contacts(
+            projected.refined_structure,
+            component_library=query.component_library,
+            focus_residue_ids=query.focus_residue_ids,
+            clash_basis=basis,
+        ).steric
+        if final.unavailable - unavailable or any(
+            depth > depths.get(pair, 0.0)
+            for pair, depth in final.overlaps_by_pair().items()
+        ):
+            continue
+        return replace(assessed, shortened_step=step)
+    return rejection
 
 
 def assess_refinement_candidate_batch(

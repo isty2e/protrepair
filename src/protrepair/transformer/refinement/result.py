@@ -1,6 +1,7 @@
 """Selected local outcomes and their observed continuous invocations."""
 
 from dataclasses import dataclass, field, replace
+from math import isfinite
 
 from typing_extensions import Self
 
@@ -97,6 +98,31 @@ class RefinementTransformationResult(TransformationResult):
 
 
 @dataclass(frozen=True, slots=True)
+class ShortenedStep:
+    """Selection along a native displacement, not a native trajectory frame.
+
+    Parameters
+    ----------
+    execution : ContinuousRelaxationExecution
+        The solve whose endpoint defined the direction.
+    fraction : float
+        Fraction of the displacement from that solve's prepared start.
+    energy_change : float
+        Change in kcal/mol relative to that start on the same restrained model.
+    """
+
+    execution: ContinuousRelaxationExecution
+    fraction: float
+    energy_change: float
+
+    def __post_init__(self) -> None:
+        if not 0 < self.fraction < 1:
+            raise ValueError("a shortened step must be strictly inside the segment")
+        if not isfinite(self.energy_change) or self.energy_change >= 0:
+            raise ValueError("a shortened step must lower the local energy")
+
+
+@dataclass(frozen=True, slots=True)
 class LocalRefinementResult(RegionTransformationResult):
     """A local selection with native facts independent of the selected geometry.
 
@@ -106,6 +132,9 @@ class LocalRefinementResult(RegionTransformationResult):
         All observed native returns, including rejected or unselected candidates.
         Discrete-only success has no native returns. Repeated transport preserves
         identity without adding duplicate invocations.
+    shortened_step : ShortenedStep or None
+        Selected shorter displacement, if any. Native status still describes
+        the optimizer's endpoint.
 
     Notes
     -----
@@ -116,6 +145,7 @@ class LocalRefinementResult(RegionTransformationResult):
     relaxation_executions: tuple[ContinuousRelaxationExecution, ...] = field(
         default=(), compare=False, repr=False, kw_only=True
     )
+    shortened_step: ShortenedStep | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         RegionTransformationResult.__post_init__(self)
@@ -124,6 +154,13 @@ class LocalRefinementResult(RegionTransformationResult):
             "relaxation_executions",
             ContinuousRelaxationExecution.deduplicated(self.relaxation_executions),
         )
+        if self.shortened_step is not None and (
+            self.shortened_step.execution not in self.relaxation_executions
+            or not self.delta.moved_atoms
+        ):
+            raise ValueError(
+                "a shortened step requires its native return and selected movement"
+            )
 
     @staticmethod
     def observed_executions(
@@ -154,6 +191,7 @@ class LocalRefinementResult(RegionTransformationResult):
         result: RegionTransformationResult,
         *,
         relaxation_executions: tuple[ContinuousRelaxationExecution, ...],
+        shortened_step: ShortenedStep | None = None,
     ) -> Self:
         """Project selected geometry while retaining all observed native returns.
 
@@ -163,6 +201,8 @@ class LocalRefinementResult(RegionTransformationResult):
             Selected structural outcome, possibly a discrete candidate or parent.
         relaxation_executions : tuple[ContinuousRelaxationExecution, ...]
             Observed invocations before selection.
+        shortened_step : ShortenedStep or None
+            Evidence for a shortened displacement selected on this pass.
 
         Returns
         -------
@@ -184,6 +224,9 @@ class LocalRefinementResult(RegionTransformationResult):
             backend_name=result.backend_name,
             backend_version=result.backend_version,
             relaxation_executions=relaxation_executions,
+            shortened_step=result.shortened_step
+            if isinstance(result, LocalRefinementResult)
+            else shortened_step,
         )
         required_executions = cls.observed_executions(result)
         if required_executions and not frozenset(required_executions).issubset(

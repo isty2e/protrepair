@@ -1,5 +1,6 @@
 """Execution candidates for local refinement."""
 
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, TypeAlias
@@ -14,11 +15,14 @@ from protrepair.transformer.continuous.domain import ContinuousRelaxationProblem
 from protrepair.transformer.continuous.execution import ContinuousRelaxationExecution
 from protrepair.transformer.continuous.local_relaxation import (
     ContinuousLocalRelaxationTransformer,
+    prepare_calculation,
 )
+from protrepair.transformer.continuous.rdkit import RdkitContinuousRelaxationBackend
 from protrepair.transformer.continuous.readiness import (
     derive_atom_scope_continuous_relaxation_facts,
     require_atom_scope_continuous_relaxation_execution,
 )
+from protrepair.transformer.continuous.result import ContinuousRelaxationResult
 from protrepair.transformer.refinement.acceptance import (
     AssessedRefinementResult,
     RefinementAcceptanceMetrics,
@@ -27,6 +31,7 @@ from protrepair.transformer.refinement.local_pipeline.lineage import (
     CandidateConstructionStageKind,
     RefinementCandidateLineage,
 )
+from protrepair.transformer.refinement.result import ShortenedStep
 from protrepair.transformer.refinement.speculative_planning import (
     EvaluatedSpeculativeProposal,
     SpeculativeAdoptionDecision,
@@ -119,14 +124,17 @@ class RefinementExecutionCandidate:
                 observation.hydrogen_expectation_model.retained_non_polymer_resolution_by_residue_id
             ),
         )
-        return SpeculativeExecution(
+        transformer = ContinuousLocalRelaxationTransformer(
+            spec=request.spec,
+            component_library=request.component_library,
+            restraint_library=request.restraint_library,
+            backend=request.backend,
+        )
+        return ExecutedRelaxation(
             proposal=self,
-            outcome=ContinuousLocalRelaxationTransformer(
-                spec=request.spec,
-                component_library=request.component_library,
-                restraint_library=request.restraint_library,
-                backend=request.backend,
-            ).relax_problem(problem),
+            problem=problem,
+            transformer=transformer,
+            outcome=transformer.relax_problem(problem),
         )
 
     def execute_discrete_only(self) -> "ExecutedRefinementCandidate":
@@ -271,6 +279,54 @@ ExecutedRefinementCandidate: TypeAlias = SpeculativeExecution[
     RefinementExecutionCandidate,
     RegionTransformationResult,
 ]
+
+
+@dataclass(frozen=True, slots=True)
+class ExecutedRelaxation(
+    SpeculativeExecution[RefinementExecutionCandidate, RegionTransformationResult]
+):
+    """A local solve with the bound problem needed to score shorter steps.
+
+    Parameters
+    ----------
+    proposal : RefinementExecutionCandidate
+        Prepared or original start and fallback.
+    outcome : RegionTransformationResult
+        Native outcome projected onto the source.
+    problem : ContinuousRelaxationProblem
+        Exact source shell, bonds and settings of this solve.
+    transformer : ContinuousLocalRelaxationTransformer
+        The backend and restraint library used for this invocation.
+    """
+
+    problem: ContinuousRelaxationProblem = field(repr=False)
+    transformer: ContinuousLocalRelaxationTransformer = field(repr=False)
+
+    def shorter_steps(
+        self,
+    ) -> Iterator[tuple[ShortenedStep, RegionTransformationResult]]:
+        """Yield downhill trials on the source carrier, longest first."""
+        backend = self.transformer.backend
+        endpoint = self.outcome
+        if (
+            not isinstance(backend, RdkitContinuousRelaxationBackend)
+            or not isinstance(endpoint, ContinuousRelaxationResult)
+            or not endpoint.delta.moved_atoms
+        ):
+            return
+
+        calculation = prepare_calculation(self.problem)
+        for fraction, change, trial in backend.downhill_steps(
+            calculation.problem,
+            endpoint,
+            fractions=(0.5, 0.25, 0.125),
+            restraint_library=self.transformer.restraint_library,
+        ):
+            projected = calculation.project_result(trial)
+            if projected.delta.moved_atoms:
+                yield ShortenedStep(endpoint.execution, fraction, change), projected
+
+
 ExecutedRefinementBatch: TypeAlias = SpeculativeExecutionBatch[
     RefinementExecutionCandidate,
     RegionTransformationResult,

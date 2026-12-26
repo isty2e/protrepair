@@ -16,6 +16,7 @@ from protrepair.transformer.refinement.observations import (
     RefinementObservations,
     refinement_focus_residue_ids,
 )
+from protrepair.transformer.refinement.result import ShortenedStep
 
 SEVERE_RESTRAINT_BACKED_BOND_LENGTH_DEVIATION_ANGSTROM = 0.20
 
@@ -177,13 +178,30 @@ class RefinementAcceptanceVerdict(str, Enum):
 
 @dataclass(frozen=True, slots=True)
 class AssessedRefinementResult:
-    """Executed refinement result plus assessment metrics and verdict."""
+    """A trial and the decision against its own fallback.
+
+    Parameters
+    ----------
+    executed_result : RegionTransformationResult
+        Pose measured for this verdict.
+    before_metrics : RefinementAcceptanceMetrics
+        Fallback observations.
+    after_metrics : RefinementAcceptanceMetrics
+        Trial observations in the same scope.
+    verdict : RefinementAcceptanceVerdict
+        Whether the trial is eligible for selection.
+    rejection_issue : ValidationIssue or None
+        Reason for retaining the fallback.
+    shortened_step : ShortenedStep or None
+        Origin of a shorter move that passed the checks.
+    """
 
     executed_result: RegionTransformationResult
     before_metrics: RefinementAcceptanceMetrics
     after_metrics: RefinementAcceptanceMetrics
     verdict: RefinementAcceptanceVerdict
     rejection_issue: ValidationIssue | None = None
+    shortened_step: ShortenedStep | None = None
 
     def accepted_metrics(self) -> RefinementAcceptanceMetrics:
         """Return the metrics of the final accepted materialized outcome."""

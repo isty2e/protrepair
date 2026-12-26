@@ -33,8 +33,9 @@ from protrepair.diagnostics.parser_readability import (
     rdkit_no_conect_parser_failing_residue_ids,
     rdkit_no_conect_parser_problem_witnesses,
 )
+from protrepair.io import read_structure
 from protrepair.state import HydrogenCoverageState
-from protrepair.structure.labels import ResidueId
+from protrepair.structure.labels import AtomRef, ResidueId
 from protrepair.transformer.completion.hydrogen import add_hydrogens
 from protrepair.transformer.completion.retained_non_polymer_hydrogen.repair import (
     add_retained_non_polymer_hydrogens,
@@ -303,6 +304,50 @@ def test_process_structure_repairs_1afc_to_no_conect_rdkit_readable_output(
     result = protonated_1afc_result
 
     assert measure_rdkit_no_conect_sanitize_readability(result.structure) is True
+
+
+@pytest.mark.parametrize(
+    ("number", "oxygen", "carbon"), [(34, "OE2", "CD"), (39, "OD2", "CG")]
+)
+def test_requested_uff_can_stop_short_of_a_stretched_carboxylate(
+    number: int, oxygen: str, carbon: str
+) -> None:
+    source = read_structure(
+        Path("tests/fixtures/pdb/span-reconstruction/1ubq.pdb")
+    ).without_waters()
+    rid = ResidueId("A", number)
+    target = AtomRef(rid, oxygen)
+    result = process_structure(
+        source,
+        transform_requests=transform_requests(
+            repair_refinement=RepairRefinementSpec(
+                scope_spec=LocalScopeSpec.from_atoms((target,)),
+                binding=ManualContinuousRelaxationBinding(
+                    ContinuousRelaxationForceField.UFF
+                ),
+            )
+        ),
+    )
+    applied = [
+        r for r in result.repairs if r.kind is RepairEventKind.LOCAL_REFINEMENT_APPLIED
+    ]
+    assert len(applied) == 1
+    assert applied[0].atom_names == (oxygen,)
+    assert "shortened" in (applied[0].details or "")
+    assert not any(
+        i.kind is ValidationIssueKind.REFINEMENT_REJECTED for i in result.issues
+    )
+    before = source.residue_geometry(source.constitution.residue_index(rid))
+    after = result.structure.residue_geometry(
+        result.structure.constitution.residue_index(rid)
+    )
+    assert after.position(oxygen) != before.position(oxygen)
+    assert after.position(carbon) == before.position(carbon)
+    assert result.validation_report is not None
+    geometry = result.validation_report.heavy_geometry
+    assert not any(bond.residue_id == rid for bond in geometry.bond_length_outliers)
+    assert not any(angle.residue_id == rid for angle in geometry.bond_angle_outliers)
+    assert measure_rdkit_no_conect_sanitize_readability(result.structure)
 
 
 @pytest.mark.representative_regression
