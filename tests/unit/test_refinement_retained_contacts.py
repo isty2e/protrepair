@@ -1,5 +1,7 @@
 """Local candidate selection observes retained contacts independently of FF mode."""
 
+from dataclasses import replace
+
 import numpy as np
 import pytest
 from tests.support.canonical_builders import (
@@ -33,7 +35,7 @@ from protrepair.diagnostics.clashes import (
     prepare_clash_detection_basis,
 )
 from protrepair.geometry import Vec3
-from protrepair.scope import ResidueSetScope
+from protrepair.scope import AtomSetScope, ResidueSetScope
 from protrepair.structure import ProteinStructure, StructureTopology
 from protrepair.structure.labels import AtomRef, ResidueId
 from protrepair.structure.provenance import FileFormat
@@ -65,9 +67,10 @@ from protrepair.transformer.local import (
 )
 from protrepair.transformer.refinement.acceptance import (
     assess_refinement_result,
-    measure_refinement_acceptance_metrics_for_scope,
+    refinement_acceptance_metrics,
 )
 from protrepair.transformer.refinement.local_pipeline.assessment import (
+    assess_refinement_candidate,
     execute_and_assess_refinement_candidate_batch,
     select_refinement_candidate,
 )
@@ -81,6 +84,10 @@ from protrepair.transformer.refinement.local_pipeline.lineage import (
 )
 from protrepair.transformer.refinement.local_pipeline.request import (
     LocalRefinementRequest,
+)
+from protrepair.transformer.refinement.observations import (
+    RefinementObservationQuery,
+    refinement_focus_residue_ids,
 )
 from protrepair.transformer.refinement.spec import RepairRefinementSpec
 from protrepair.transformer.refinement.speculative_planning import SpeculativeExecution
@@ -240,13 +247,20 @@ def test_standalone_acceptance_rejects_retained_contact_regression(
 ) -> None:
     source, library = contact_pair
     request = _request(source, library)
-    worse = _frame(source, -0.30)
-    assessment = assess_refinement_result(
-        ProteinStructureSnapshot.from_structure(source),
-        result=worse,
-        selected_scope=request.context.atom_input.selected_scope,
+    scope = request.context.atom_input.as_scope()
+    query = RefinementObservationQuery(
+        focus_residue_ids=frozenset(refinement_focus_residue_ids(scope)),
         component_library=library,
         restraint_library=RestraintLibrary(),
+    )
+    trial = _frame(source, -0.30)
+    assessment = assess_refinement_result(
+        scope,
+        trial,
+        before_metrics=refinement_acceptance_metrics(query.observe(source)),
+        after_metrics=refinement_acceptance_metrics(
+            query.observe(trial.refined_structure)
+        ),
     )
     assert assessment.before_metrics.whole_structure_rdkit_sanitize_readable is True
     assert assessment.after_metrics.whole_structure_rdkit_sanitize_readable is True
@@ -374,20 +388,11 @@ def test_bound_and_standalone_metrics_share_retained_hydrogen_coverage(
 ) -> None:
     source, library = _fragments(hydrogen_element=hydrogen_element)
     request = _request(source, library)
-    metrics = measure_refinement_acceptance_metrics_for_scope(
-        _frame(source, -0.30).refined_structure,
-        selected_scope=request.context.atom_input.selected_scope,
-        component_library=library,
-        restraint_library=RestraintLibrary(),
-    )
-    cached = measure_refinement_acceptance_metrics_for_scope(
-        _frame(source, -0.30).refined_structure,
-        selected_scope=request.context.atom_input.selected_scope,
-        component_library=library,
-        restraint_library=RestraintLibrary(),
-        clash_basis=request.clash_basis,
-        pdb_block_projector=request.pdb_block_projector,
-    )
+    pose = _frame(source, -0.30).refined_structure
+    bound = request.observation_query(request.context.atom_input.as_scope())
+    fresh = replace(bound, clash_basis=None, pdb_block_projector=None)
+    metrics = refinement_acceptance_metrics(fresh.observe(pose))
+    cached = refinement_acceptance_metrics(bound.observe(pose))
     assert metrics == cached
     assert metrics.focus_clash_count == 5
     heavy_basis = prepare_clash_detection_basis(
@@ -395,12 +400,8 @@ def test_bound_and_standalone_metrics_share_retained_hydrogen_coverage(
         component_library=library,
         policy=ClashPolicy(include_ligands=True, include_hydrogens=False),
     )
-    heavy = measure_refinement_acceptance_metrics_for_scope(
-        _frame(source, -0.30).refined_structure,
-        selected_scope=request.context.atom_input.selected_scope,
-        component_library=library,
-        restraint_library=RestraintLibrary(),
-        clash_basis=heavy_basis,
+    heavy = refinement_acceptance_metrics(
+        replace(fresh, clash_basis=heavy_basis).observe(pose)
     )
     assert heavy.focus_clash_count == 1
 
@@ -411,13 +412,21 @@ def test_explicit_contact_exclusion_remains_supported(contact_pair) -> None:
     basis = prepare_clash_detection_basis(
         source, component_library=library, policy=ClashPolicy(include_ligands=False)
     )
-    assessment = assess_refinement_result(
-        ProteinStructureSnapshot.from_structure(source),
-        result=_frame(source, -0.30),
-        selected_scope=request.context.atom_input.selected_scope,
+    scope = request.context.atom_input.as_scope()
+    query = RefinementObservationQuery(
+        focus_residue_ids=frozenset(refinement_focus_residue_ids(scope)),
         component_library=library,
         restraint_library=RestraintLibrary(),
         clash_basis=basis,
+    )
+    trial = _frame(source, -0.30)
+    assessment = assess_refinement_result(
+        scope,
+        trial,
+        before_metrics=refinement_acceptance_metrics(query.observe(source)),
+        after_metrics=refinement_acceptance_metrics(
+            query.observe(trial.refined_structure)
+        ),
     )
     assert assessment.before_metrics.focus_clash_count == 0
     assert assessment.after_metrics.focus_clash_count == 0
@@ -426,12 +435,12 @@ def test_explicit_contact_exclusion_remains_supported(contact_pair) -> None:
 
 def test_no_template_contacts_are_not_reported_as_zero() -> None:
     source, _ = _fragments()
-    metrics = measure_refinement_acceptance_metrics_for_scope(
-        source,
-        selected_scope=ResidueSetScope((ResidueId("L", 2),)),
+    query = RefinementObservationQuery(
+        focus_residue_ids=frozenset({ResidueId("L", 2)}),
         component_library=ComponentLibrary({}),
         restraint_library=RestraintLibrary(),
     )
+    metrics = refinement_acceptance_metrics(query.observe(source))
     assert metrics.focus_clash_count == 1
 
 
@@ -441,31 +450,88 @@ def test_retained_contacts_outside_selected_focus_do_not_add_local_burden() -> N
         source, component_library=library, policy=ClashPolicy(include_ligands=True)
     )
     assert not detect_clashes_from_context(basis.bind_context(source)).is_empty()
-    metrics = measure_refinement_acceptance_metrics_for_scope(
-        source,
-        selected_scope=ResidueSetScope((ResidueId("L", 3),)),
+    query = RefinementObservationQuery(
+        focus_residue_ids=frozenset({ResidueId("L", 3)}),
         component_library=library,
         restraint_library=RestraintLibrary(),
     )
+    metrics = refinement_acceptance_metrics(query.observe(source))
     assert metrics.focus_clash_count == 0
+
+
+def test_proposal_focus_does_not_narrow_the_parser_or_change_the_fallback() -> None:
+    source, library = _fragments(centers=(0, 2.65, 100))
+    request = _request(source, library)
+    damaged = _frame(source, -1.0).refined_structure
+    remote = AtomRef(ResidueId("L", 3), "X0")
+    remote_input = AtomInput(
+        (source.constitution.atom_index(remote),),
+        AtomInputBasis.ATOMWISE,
+        AtomSetScope((remote,)),
+    )
+    cache = {}
+
+    def assess(fallback, selection):
+        context = ProteinTransformationContext.from_snapshot_atom_input(
+            ProteinStructureSnapshot.from_structure(fallback), selection
+        )
+        proposal = RefinementExecutionCandidate(
+            context, RefinementCandidateLineage(), fallback
+        )
+        unchanged = RegionTransformationResult(
+            fallback,
+            StructureDelta(fallback.constitution, fallback.constitution),
+            (),
+            "unchanged",
+        )
+        return assess_refinement_candidate(
+            SpeculativeExecution(proposal, unchanged),
+            request=request,
+            before_metrics_cache=cache,
+        ).evaluation
+
+    local = assess(source, request.context.atom_input)
+    far = assess(source, remote_input)
+    different_parent = assess(damaged, remote_input)
+    repeat = assess(source, remote_input)
+
+    assert local.before_metrics.focus_clash_count == 1
+    assert far.before_metrics.focus_clash_count == 0
+    assert far.before_metrics.whole_structure_rdkit_sanitize_readable is True
+    assert different_parent.before_metrics.focus_clash_count == 0
+    assert (
+        different_parent.before_metrics.whole_structure_rdkit_sanitize_readable is False
+    )
+    assert repeat.before_metrics is far.before_metrics
+    for assessment in (local, far, different_parent, repeat):
+        assert assessment.before_metrics == assessment.after_metrics
+
+
+def test_missing_proximity_search_cannot_score_as_an_empty_search() -> None:
+    source, library = _fragments(centers=(0, 100))
+    request = _request(source, library)
+    query = request.observation_query(request.context.atom_input.as_scope())
+    observed = query.observe(source)
+    assert (
+        refinement_acceptance_metrics(observed).focus_near_covalent_contact_count == 0
+    )
+    omitted = replace(observed.contacts, near_covalent=None)
+    with pytest.raises(ValueError, match="near-covalent"):
+        refinement_acceptance_metrics(replace(observed, contacts=omitted))
 
 
 def test_polymer_only_assessment_keeps_existing_contact_results() -> None:
     source, library = _fragments(polymer_count=2)
     scope = ResidueSetScope((ResidueId("A", 2),))
     original_basis = prepare_clash_detection_basis(source, component_library=library)
-    actual = measure_refinement_acceptance_metrics_for_scope(
-        source,
-        selected_scope=scope,
+    query = RefinementObservationQuery(
+        focus_residue_ids=frozenset(refinement_focus_residue_ids(scope)),
         component_library=library,
         restraint_library=RestraintLibrary(),
     )
-    original = measure_refinement_acceptance_metrics_for_scope(
-        source,
-        selected_scope=scope,
-        component_library=library,
-        restraint_library=RestraintLibrary(),
-        clash_basis=original_basis,
+    actual = refinement_acceptance_metrics(query.observe(source))
+    original = refinement_acceptance_metrics(
+        replace(query, clash_basis=original_basis).observe(source)
     )
     assert actual == original
     assert actual.focus_clash_count == 1
@@ -533,12 +599,11 @@ def test_candidate_batch_keeps_healthy_endpoint_over_a_later_adverse_one(
 def test_unknown_retained_radius_is_not_silently_zero_coverage() -> None:
     source, library = _fragments(element="X")
     with pytest.raises(UnknownElementRadiusError):
-        measure_refinement_acceptance_metrics_for_scope(
-            source,
-            selected_scope=ResidueSetScope((ResidueId("L", 2),)),
+        RefinementObservationQuery(
+            focus_residue_ids=frozenset({ResidueId("L", 2)}),
             component_library=library,
             restraint_library=RestraintLibrary(),
-        )
+        ).observe(source)
 
 
 def test_assessment_rejects_a_basis_for_different_chemistry() -> None:
@@ -549,24 +614,19 @@ def test_assessment_rejects_a_basis_for_different_chemistry() -> None:
         other, component_library=other_library, policy=ClashPolicy(include_ligands=True)
     )
     with pytest.raises(ValueError, match="clash.*basis"):
-        measure_refinement_acceptance_metrics_for_scope(
-            source,
-            selected_scope=request.context.atom_input.selected_scope,
-            component_library=library,
-            restraint_library=RestraintLibrary(),
-            clash_basis=basis,
-        )
+        query = request.observation_query(request.context.atom_input.as_scope())
+        replace(query, clash_basis=basis).observe(source)
 
 
 @pytest.mark.parametrize("reverse", [False, True])
 def test_retained_contact_metrics_do_not_depend_on_ligand_slot_order(reverse) -> None:
     source, library = _fragments(reverse_ligands=reverse)
-    metrics = measure_refinement_acceptance_metrics_for_scope(
-        source,
-        selected_scope=ResidueSetScope((ResidueId("L", 2),)),
+    query = RefinementObservationQuery(
+        focus_residue_ids=frozenset({ResidueId("L", 2)}),
         component_library=library,
         restraint_library=RestraintLibrary(),
     )
+    metrics = refinement_acceptance_metrics(query.observe(source))
     assert metrics.focus_clash_count == 1
     assert metrics.focus_clash_overlap_sum_angstrom == pytest.approx(0.75)
 
@@ -584,20 +644,9 @@ def test_rigid_motion_preserves_retained_contact_assessment() -> None:
             for point in (source.geometry.position(index),)
         },
     )
-    expected = measure_refinement_acceptance_metrics_for_scope(
-        source,
-        selected_scope=request.context.atom_input.selected_scope,
-        component_library=library,
-        restraint_library=RestraintLibrary(),
-        clash_basis=request.clash_basis,
-    )
-    actual = measure_refinement_acceptance_metrics_for_scope(
-        transformed,
-        selected_scope=request.context.atom_input.selected_scope,
-        component_library=library,
-        restraint_library=RestraintLibrary(),
-        clash_basis=request.clash_basis,
-    )
+    query = request.observation_query(request.context.atom_input.as_scope())
+    expected = refinement_acceptance_metrics(query.observe(source))
+    actual = refinement_acceptance_metrics(query.observe(transformed))
     assert actual.focus_clash_count == expected.focus_clash_count == 1
     assert actual.focus_clash_overlap_sum_angstrom == pytest.approx(
         expected.focus_clash_overlap_sum_angstrom
@@ -613,11 +662,11 @@ def test_supplied_heavy_policy_keeps_its_contact_boundary(offset, expected) -> N
     )
     threshold = basis.bind_context(source).allowed_distance_by_element_pair[("C", "C")]
     candidate = _frame(source, threshold - 2.65 + offset)
-    metrics = measure_refinement_acceptance_metrics_for_scope(
-        candidate.refined_structure,
-        selected_scope=ResidueSetScope((ResidueId("L", 2),)),
+    query = RefinementObservationQuery(
+        focus_residue_ids=frozenset({ResidueId("L", 2)}),
         component_library=library,
         restraint_library=RestraintLibrary(),
         clash_basis=basis,
     )
+    metrics = refinement_acceptance_metrics(query.observe(candidate.refined_structure))
     assert metrics.focus_clash_count == expected

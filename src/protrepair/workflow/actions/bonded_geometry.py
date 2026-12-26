@@ -7,7 +7,7 @@ from protrepair.diagnostics.kinds import IssueSeverity, ValidationIssueKind
 from protrepair.diagnostics.water_contacts import stationary_water_refusal
 from protrepair.errors import RefinementError
 from protrepair.scope import AtomSetScope
-from protrepair.state.bonded_geometry import BondedGeometryObservation, BondedTerm
+from protrepair.state.bonded_geometry import BondedTerm, FocusedBondedGeometry
 from protrepair.state.chemistry_observation import StructureChemistryObservation
 from protrepair.structure.aggregate import ProteinStructure
 from protrepair.structure.labels import AtomRef
@@ -24,7 +24,7 @@ from protrepair.transformer.continuous.rdkit import (
     PEPTIDE_CN_TARGET_DISTANCE_ANGSTROM,
 )
 from protrepair.transformer.refinement.acceptance import (
-    measure_refinement_with_contacts,
+    refinement_acceptance_metrics,
     refinement_metrics_rejected,
     refinement_rejected_issue,
 )
@@ -108,11 +108,12 @@ class BondedGeometryRepairTransformer(WorkflowStructureTransformer):
             retained_non_polymer_chemistry_evidence=context.retained_non_polymer_chemistry_evidence,
         )
         focus_residue_ids = frozenset(ref.residue_id for ref in self.scope.atom_refs)
-        before = BondedGeometryObservation.from_structure(
+        initial_geometry = FocusedBondedGeometry(
             parent,
             component_library=context.component_library,
             residue_ids=focus_residue_ids,
         )
+        before = initial_geometry.observation
         focus_excess = dict(before.residual_excesses).get(self.focus)
         motion = BondedGeometryMotion(parent, before.qualified_residue_ids)
         if focus_excess is None or not motion.allows(self.scope):
@@ -177,11 +178,12 @@ class BondedGeometryRepairTransformer(WorkflowStructureTransformer):
                 ),
             )
 
-        after = BondedGeometryObservation.from_structure(
+        trial_geometry = FocusedBondedGeometry(
             endpoint,
             component_library=request.component_library,
             residue_ids=focus_residue_ids,
         )
+        after = trial_geometry.observation
         if before.assessed_references != after.assessed_references:
             return _TrialCodomain(
                 scope=self.scope,
@@ -192,17 +194,12 @@ class BondedGeometryRepairTransformer(WorkflowStructureTransformer):
                 ),
             )
 
-        (before_metrics, initial), (after_metrics, final) = (
-            measure_refinement_with_contacts(
-                pose,
-                focus_residue_ids=focus_residue_ids,
-                component_library=request.component_library,
-                restraint_library=request.restraint_library,
-                clash_basis=request.clash_basis,
-                pdb_block_projector=request.pdb_block_projector,
-            )
-            for pose in (parent, endpoint)
+        query = request.observation_query(self.scope)
+        baseline, candidate = (
+            query.observe(geometry.structure, bonded_geometry=geometry)
+            for geometry in (initial_geometry, trial_geometry)
         )
+        initial, final = baseline.contacts, candidate.contacts
         lost = final.steric.unavailable - initial.steric.unavailable
         if lost:
             return _TrialCodomain(
@@ -231,6 +228,8 @@ class BondedGeometryRepairTransformer(WorkflowStructureTransformer):
             if ref not in moved
         }
 
+        before_metrics = refinement_acceptance_metrics(baseline)
+        after_metrics = refinement_acceptance_metrics(candidate)
         rejected = refinement_metrics_rejected(before_metrics, after_metrics)
         if rejected or focus_after > 0.0:
             outside.update(

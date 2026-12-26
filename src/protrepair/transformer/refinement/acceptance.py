@@ -4,48 +4,20 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 
-from protrepair.chemistry.component.library import ComponentLibrary
-from protrepair.chemistry.restraint.library import RestraintLibrary
-from protrepair.diagnostics.clashes import (
-    ClashDetectionBasis,
-    ClashPolicy,
-    StericClash,
-    prepare_clash_detection_basis,
-)
+from protrepair.diagnostics.clashes import StericClash
 from protrepair.diagnostics.events import ValidationIssue
-from protrepair.diagnostics.geometry import BondLengthOutlier, detect_heavy_geometry
-from protrepair.diagnostics.junction_geometry import (
-    FocusedContacts,
-    assess_focused_contacts,
-)
-from protrepair.diagnostics.kinds import (
-    IssueSeverity,
-    ValidationIssueKind,
-)
-from protrepair.diagnostics.near_covalent import (
-    NearCovalentContact,
-    NearCovalentContactPolicy,
-)
-from protrepair.diagnostics.parser_readability import (
-    measure_rdkit_no_conect_sanitize_readability_metrics,
-)
-from protrepair.diagnostics.stereochemistry import detect_sidechain_stereochemistry
-from protrepair.io.pdb_projection import RDKitNoConectPDBBlockProjector
-from protrepair.scope import (
-    AtomSetScope,
-    ResidueSetScope,
-    Scope,
-    coarsen_atom_scope_to_residue_scope,
-)
-from protrepair.structure.aggregate import ProteinStructure
+from protrepair.diagnostics.geometry import BondLengthOutlier
+from protrepair.diagnostics.kinds import IssueSeverity, ValidationIssueKind
+from protrepair.diagnostics.near_covalent import NearCovalentContact
+from protrepair.scope import Scope
 from protrepair.structure.labels import ResidueId
-from protrepair.structure.snapshot import ProteinStructureSnapshot
 from protrepair.transformer.artifacts import RegionTransformationResult
+from protrepair.transformer.refinement.observations import (
+    RefinementObservations,
+    refinement_focus_residue_ids,
+)
 
 SEVERE_RESTRAINT_BACKED_BOND_LENGTH_DEVIATION_ANGSTROM = 0.20
-
-# Contact coverage is independent of the executing force-field model.
-DEFAULT_REFINEMENT_CLASH_POLICY = ClashPolicy(include_ligands=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -228,54 +200,30 @@ class AssessedRefinementResult:
 
 
 def assess_refinement_result(
-    snapshot: ProteinStructureSnapshot,
     selected_scope: Scope,
-    component_library: ComponentLibrary,
-    restraint_library: RestraintLibrary,
-    result: RegionTransformationResult,
-    *,
-    clash_basis: ClashDetectionBasis | None = None,
-) -> AssessedRefinementResult:
-    """Return assessed execution output without materializing fallback structure."""
-
-    before_metrics = measure_refinement_acceptance_metrics_for_scope(
-        snapshot.structure,
-        selected_scope=selected_scope,
-        component_library=component_library,
-        restraint_library=restraint_library,
-        clash_basis=clash_basis,
-    )
-    return assess_refinement_result_with_before_metrics(
-        selected_scope,
-        component_library,
-        restraint_library,
-        result,
-        before_metrics=before_metrics,
-        clash_basis=clash_basis,
-    )
-
-
-def assess_refinement_result_with_before_metrics(
-    selected_scope: Scope,
-    component_library: ComponentLibrary,
-    restraint_library: RestraintLibrary,
     result: RegionTransformationResult,
     *,
     before_metrics: RefinementAcceptanceMetrics,
-    clash_basis: ClashDetectionBasis | None = None,
-    pdb_block_projector: RDKitNoConectPDBBlockProjector | None = None,
+    after_metrics: RefinementAcceptanceMetrics,
 ) -> AssessedRefinementResult:
-    """Return assessed execution output using precomputed fallback metrics."""
+    """Decide whether to adopt a trial using the supplied comparison.
 
-    focus_residue_ids = frozenset(_focus_residue_ids(selected_scope))
-    after_metrics = measure_refinement_acceptance_metrics(
-        result.refined_structure,
-        focus_residue_ids=focus_residue_ids,
-        component_library=component_library,
-        restraint_library=restraint_library,
-        clash_basis=clash_basis,
-        pdb_block_projector=pdb_block_projector,
-    )
+    Parameters
+    ----------
+    selected_scope : Scope
+        Proposal scope for attributing a rejection.
+    result : RegionTransformationResult
+        Executed trial to retain alongside the verdict.
+    before_metrics : RefinementAcceptanceMetrics
+        Fallback metrics for the proposal.
+    after_metrics : RefinementAcceptanceMetrics
+        Trial metrics under the same observation query.
+
+    Returns
+    -------
+    AssessedRefinementResult
+        Verdict, both sets of metrics and any rejection issue.
+    """
     if not refinement_metrics_rejected(before_metrics, after_metrics):
         return AssessedRefinementResult(
             executed_result=result,
@@ -297,94 +245,36 @@ def assess_refinement_result_with_before_metrics(
     )
 
 
-def measure_refinement_acceptance_metrics(
-    structure: ProteinStructure,
-    *,
-    focus_residue_ids: frozenset[ResidueId],
-    component_library: ComponentLibrary,
-    restraint_library: RestraintLibrary,
-    clash_basis: ClashDetectionBasis | None = None,
-    pdb_block_projector: RDKitNoConectPDBBlockProjector | None = None,
+def refinement_acceptance_metrics(
+    observations: RefinementObservations,
 ) -> RefinementAcceptanceMetrics:
-    """Return clash and geometry metrics over one selected residue region."""
-
-    metrics, _ = measure_refinement_with_contacts(
-        structure,
-        focus_residue_ids=focus_residue_ids,
-        component_library=component_library,
-        restraint_library=restraint_library,
-        clash_basis=clash_basis,
-        pdb_block_projector=pdb_block_projector,
-    )
-    return metrics
-
-
-def measure_refinement_with_contacts(
-    structure: ProteinStructure,
-    *,
-    focus_residue_ids: frozenset[ResidueId],
-    component_library: ComponentLibrary,
-    restraint_library: RestraintLibrary,
-    clash_basis: ClashDetectionBasis | None = None,
-    pdb_block_projector: RDKitNoConectPDBBlockProjector | None = None,
-) -> tuple[RefinementAcceptanceMetrics, FocusedContacts]:
-    """Measure a pose once and keep the focused evidence alongside the score.
+    """Project a pose's observations onto the current acceptance criteria.
 
     Parameters
     ----------
-    structure : ProteinStructure
-        Current trial or parent pose.
-    focus_residue_ids : frozenset of ResidueId
-        Score contacts touching these residues against the full pocket.
-    component_library : ComponentLibrary
-        Chemistry for the contact and geometry checks.
-    restraint_library : RestraintLibrary
-        Reference values for bonded geometry.
-    clash_basis : ClashDetectionBasis or None
-        Reuse compatible chemistry and pair policy, or prepare the default.
-    pdb_block_projector : RDKitNoConectPDBBlockProjector or None
-        Optional reusable projection for the whole-structure parser check.
+    observations : RefinementObservations
+        Local diagnostics and whole-structure parser evidence for one pose.
 
     Returns
     -------
-    tuple[RefinementAcceptanceMetrics, FocusedContacts]
-        Score inputs and the corresponding steric, near-covalent and junction
-        observations, including bonds outside the contact search radius.
+    RefinementAcceptanceMetrics
+        Comparable quantities and the severe bond findings used in rejections.
+
+    Raises
+    ------
+    ValueError
+        The near-covalent search was omitted.
     """
-    if clash_basis is None:
-        clash_basis = prepare_clash_detection_basis(
-            structure,
-            component_library=component_library,
-            policy=DEFAULT_REFINEMENT_CLASH_POLICY,
-        )
-    observed = assess_focused_contacts(
-        structure,
-        component_library=component_library,
-        focus_residue_ids=focus_residue_ids,
-        clash_basis=clash_basis,
-        proximity=NearCovalentContactPolicy(),
-    )
+    observed = observations.contacts
+    if observed.near_covalent is None:
+        raise ValueError("refinement requires a near-covalent search")
+
+    geometry_report = observations.geometry
+    rdkit_readability_metrics = observations.parser
     focus_clashes = observed.steric.raw_report().clashes
-    assert observed.near_covalent is not None
     near_covalent_contacts = observed.near_covalent.contacts
 
-    geometry_report = detect_heavy_geometry(
-        structure,
-        component_library=component_library,
-        restraint_library=restraint_library,
-        residue_ids=focus_residue_ids,
-    )
-    stereochemistry_report = detect_sidechain_stereochemistry(
-        structure,
-        component_library=component_library,
-        residue_ids=focus_residue_ids,
-    )
-    rdkit_readability_metrics = measure_rdkit_no_conect_sanitize_readability_metrics(
-        structure.without_waters(),
-        component_library=component_library,
-        pdb_block_projector=pdb_block_projector,
-    )
-    metrics = RefinementAcceptanceMetrics(
+    return RefinementAcceptanceMetrics(
         focus_quality=FocusRefinementQualityMetrics(
             clash_count=len(focus_clashes),
             geometry_outlier_count=(
@@ -412,7 +302,9 @@ def measure_refinement_with_contacts(
             total_near_covalent_overlap_angstrom=(
                 _total_contact_overlap_angstrom(near_covalent_contacts)
             ),
-            stereochemistry_violation_count=len(stereochemistry_report.violations),
+            stereochemistry_violation_count=len(
+                observations.stereochemistry.violations
+            ),
         ),
         parser_compatibility=WholeStructureParserCompatibilityMetrics(
             rdkit_sanitize_readable=rdkit_readability_metrics.sanitize_readable,
@@ -424,7 +316,6 @@ def measure_refinement_with_contacts(
             ),
         ),
     )
-    return metrics, observed
 
 
 def _worst_contact_overlap_angstrom(
@@ -619,7 +510,7 @@ def refinement_rejected_issue(
 ) -> ValidationIssue:
     """Return one structured issue describing a rejected refinement result."""
 
-    referenced_residue_ids = _focus_residue_ids(selected_scope)
+    referenced_residue_ids = refinement_focus_residue_ids(selected_scope)
     residue_id = referenced_residue_ids[0] if len(referenced_residue_ids) == 1 else None
     before_focus = before_metrics.focus_quality
     after_focus = after_metrics.focus_quality
@@ -712,40 +603,4 @@ def refinement_rejected_issue(
         severity=IssueSeverity.INFO,
         residue_id=residue_id,
         message=message,
-    )
-
-
-def measure_refinement_acceptance_metrics_for_scope(
-    structure: ProteinStructure,
-    *,
-    selected_scope: Scope,
-    component_library: ComponentLibrary,
-    restraint_library: RestraintLibrary,
-    clash_basis: ClashDetectionBasis | None = None,
-    pdb_block_projector: RDKitNoConectPDBBlockProjector | None = None,
-) -> RefinementAcceptanceMetrics:
-    """Return acceptance metrics over one semantic refinement scope."""
-
-    return measure_refinement_acceptance_metrics(
-        structure,
-        focus_residue_ids=frozenset(_focus_residue_ids(selected_scope)),
-        component_library=component_library,
-        restraint_library=restraint_library,
-        clash_basis=clash_basis,
-        pdb_block_projector=pdb_block_projector,
-    )
-
-
-def _focus_residue_ids(selected_scope: Scope) -> tuple[ResidueId, ...]:
-    """Return focus residues implied by one local refinement selection scope."""
-
-    if isinstance(selected_scope, ResidueSetScope):
-        return selected_scope.residue_ids
-
-    if isinstance(selected_scope, AtomSetScope):
-        return coarsen_atom_scope_to_residue_scope(selected_scope).residue_ids
-
-    raise TypeError(
-        "refinement acceptance requires one residue- or atom-set scope, "
-        f"got {selected_scope.kind.value}"
     )

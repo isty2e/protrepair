@@ -3,21 +3,19 @@
 from dataclasses import replace
 from typing import TypeVar
 
-from protrepair.chemistry import ComponentLibrary, RestraintLibrary
+from protrepair.chemistry import ComponentLibrary
 from protrepair.chemistry.microstate.context import PolymerMicrostateContext
 from protrepair.chemistry.microstate.preparation import AminoAcidPreparation
 from protrepair.chemistry.retained_non_polymer.evidence import (
     SelectedRetainedChemistry,
     evidence_by_residue_id,
 )
-from protrepair.diagnostics.clashes import ClashDetectionBasis
 from protrepair.diagnostics.events import ValidationIssue
 from protrepair.diagnostics.kinds import IssueSeverity
 from protrepair.diagnostics.parser_readability import (
     rdkit_no_conect_parser_failing_residue_ids,
 )
 from protrepair.io.pdb_projection import RDKitNoConectPDBBlockProjector
-from protrepair.scope import Scope
 from protrepair.structure.aggregate import ProteinStructure
 from protrepair.structure.labels import ResidueId
 from protrepair.structure.slots import AtomIndex
@@ -28,9 +26,10 @@ from protrepair.transformer.artifacts import (
 )
 from protrepair.transformer.refinement.acceptance import (
     RefinementAcceptanceMetrics,
-    measure_refinement_acceptance_metrics_for_scope,
+    refinement_acceptance_metrics,
     refinement_metrics_rejected,
 )
+from protrepair.transformer.refinement.observations import RefinementObservationQuery
 
 ResultT = TypeVar("ResultT", bound=RegionTransformationResult)
 
@@ -38,42 +37,39 @@ ResultT = TypeVar("ResultT", bound=RegionTransformationResult)
 def revalidate_dependent_hydrogens_after_refinement(
     result: ResultT,
     *,
-    selected_scope: Scope,
-    component_library: ComponentLibrary,
-    restraint_library: RestraintLibrary,
-    current_metrics: RefinementAcceptanceMetrics | None = None,
-    clash_basis: ClashDetectionBasis | None = None,
-    pdb_block_projector: RDKitNoConectPDBBlockProjector | None = None,
+    query: RefinementObservationQuery,
+    current_metrics: RefinementAcceptanceMetrics,
     retained_non_polymer_chemistry_evidence: tuple[
         SelectedRetainedChemistry,
         ...,
     ] = (),
 ) -> ResultT:
-    """Re-materialize stale dependent hydrogens only behind validation gates."""
+    """Try a coordinate-only H refresh after an H-only parser failure.
 
-    active_current_metrics = current_metrics
-    if active_current_metrics is None:
-        active_current_metrics = measure_refinement_acceptance_metrics_for_scope(
-            result.refined_structure,
-            selected_scope=selected_scope,
-            component_library=component_library,
-            restraint_library=restraint_library,
-            clash_basis=clash_basis,
-            pdb_block_projector=pdb_block_projector,
-        )
-    if active_current_metrics.parser_compatibility.rdkit_sanitize_readable is not False:
+    Parameters
+    ----------
+    result : ResultT
+        Materialized result of the accepted refinement.
+    query : RefinementObservationQuery
+        Checks used for the selected proposal.
+    current_metrics : RefinementAcceptanceMetrics
+        Already measured metrics of the accepted pose.
+    retained_non_polymer_chemistry_evidence : tuple of SelectedRetainedChemistry
+        Retained chemistry for hydrogen preparation.
+
+    Returns
+    -------
+    ResultT
+        The refreshed result if eligible and accepted, otherwise the input.
+    """
+    if not _has_hydrogen_only_parser_visibility_failure(current_metrics):
         return result
 
-    hydrogen_only_failure = _has_hydrogen_only_parser_visibility_failure(
-        active_current_metrics
-    )
-    if not hydrogen_only_failure:
-        return result
-
+    component_library = query.component_library
     target_residue_ids = _dependent_hydrogen_revalidation_residue_ids(
         result,
         component_library=component_library,
-        pdb_block_projector=pdb_block_projector,
+        pdb_block_projector=query.pdb_block_projector,
     )
     if not target_residue_ids:
         return result
@@ -117,15 +113,10 @@ def revalidate_dependent_hydrogens_after_refinement(
     if not moved_hydrogen_atom_indices:
         return result
 
-    candidate_metrics = measure_refinement_acceptance_metrics_for_scope(
-        candidate_structure,
-        selected_scope=selected_scope,
-        component_library=component_library,
-        restraint_library=restraint_library,
-        clash_basis=clash_basis,
-        pdb_block_projector=pdb_block_projector,
+    candidate_metrics = refinement_acceptance_metrics(
+        query.observe(candidate_structure)
     )
-    if refinement_metrics_rejected(active_current_metrics, candidate_metrics):
+    if refinement_metrics_rejected(current_metrics, candidate_metrics):
         return result
 
     return _with_refreshed_hydrogen_coordinates(

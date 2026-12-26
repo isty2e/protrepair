@@ -63,7 +63,6 @@ from protrepair.transformer.refinement.local_pipeline.request import (
 )
 from protrepair.transformer.refinement.result import LocalRefinementResult
 from protrepair.transformer.refinement.speculative_planning import (
-    EvaluatedSpeculativeProposal,
     SpeculativeExecution,
 )
 
@@ -272,7 +271,7 @@ def test_original_start_uses_common_selection_and_its_own_delta(
     )
     visited: list[str] = []
     records: list[ContinuousRelaxationExecution] = []
-    before_reads: list[ProteinStructure] = []
+    projections: list[RefinementAcceptanceMetrics] = []
 
     def execute_continuous(self, *, request):
         name = "parent" if self.context is original.context else "prepared"
@@ -305,8 +304,10 @@ def test_original_start_uses_common_selection_and_its_own_delta(
             ),
         )
 
-    def assess(candidate, *, request, before_metrics):
-        name = candidate.outcome.backend_name
+    def assess(selected_scope, result, *, before_metrics, after_metrics):
+        assert before_metrics is projections[0]
+        assert after_metrics is projections[-1]
+        name = result.backend_name
         rejected = True
         clashes = 6
         if name == "discrete_preconditioning":
@@ -321,28 +322,25 @@ def test_original_start_uses_common_selection_and_its_own_delta(
                 rejected, clashes = False, 5
         elif case != "all-rejected":
             rejected, clashes = False, 5 if case == "parent-equal" else 1
-        return EvaluatedSpeculativeProposal(
-            candidate,
-            AssessedRefinementResult(
-                candidate.outcome,
-                before_metrics,
-                _metrics(clashes),
-                RefinementAcceptanceVerdict.REJECTED
-                if rejected
-                else RefinementAcceptanceVerdict.ACCEPTED,
-                rejection_issue=ValidationIssue(
-                    kind=ValidationIssueKind.REFINEMENT_REJECTED,
-                    severity=IssueSeverity.INFO,
-                    message=f"rejected {name}",
-                )
-                if rejected
-                else None,
-            ),
+        return AssessedRefinementResult(
+            result,
+            before_metrics,
+            _metrics(clashes),
+            RefinementAcceptanceVerdict.REJECTED
+            if rejected
+            else RefinementAcceptanceVerdict.ACCEPTED,
+            rejection_issue=ValidationIssue(
+                kind=ValidationIssueKind.REFINEMENT_REJECTED,
+                severity=IssueSeverity.INFO,
+                message=f"rejected {name}",
+            )
+            if rejected
+            else None,
         )
 
-    def before_metrics(source: ProteinStructure, **kwargs):
-        before_reads.append(source)
-        return _metrics(5)
+    def project(observations):
+        projections.append(_metrics(5))
+        return projections[-1]
 
     monkeypatch.setattr(
         construction, "prepare_refinement_candidate_base", lambda *a, **k: prepared
@@ -355,11 +353,11 @@ def test_original_start_uses_common_selection_and_its_own_delta(
     monkeypatch.setattr(
         RefinementExecutionCandidate, "execute_continuous", execute_continuous
     )
-    monkeypatch.setattr(assessment, "assess_refinement_candidate", assess)
+    monkeypatch.setattr(assessment, "assess_refinement_result", assess)
     monkeypatch.setattr(
         assessment,
-        "measure_refinement_acceptance_metrics_for_scope",
-        before_metrics,
+        "refinement_acceptance_metrics",
+        project,
     )
     monkeypatch.setattr(
         assessment,
@@ -370,7 +368,7 @@ def test_original_start_uses_common_selection_and_its_own_delta(
     result, profile = runtime.execute_local_refinement_pipeline_profiled(request)
     suppressed = case in {"prepared-improves", "discrete-improves"}
     assert visited == (["prepared"] if suppressed else ["prepared", "parent"])
-    assert len(before_reads) == 1
+    assert len(projections) == 2 + len(records)  # Parent, discrete, native returns.
     assert result.backend_name == selected_backend
     assert result.relaxation_executions == tuple(records)
     assert len(records) == (
@@ -413,24 +411,21 @@ def test_equal_quality_accepted_parser_shortcut_still_skips_rescue(
         ),
     )
 
-    def assess(candidate, *, request, before_metrics):
-        return EvaluatedSpeculativeProposal(
-            candidate,
-            AssessedRefinementResult(
-                candidate.outcome,
-                before_metrics,
-                metrics,
-                RefinementAcceptanceVerdict.ACCEPTED,
-            ),
+    def assess(selected_scope, result, *, before_metrics, after_metrics):
+        return AssessedRefinementResult(
+            result,
+            before_metrics,
+            metrics,
+            RefinementAcceptanceVerdict.ACCEPTED,
         )
 
     def unexpected_native(*args, **kwargs):
         pytest.fail("accepted parser shortcut must not run any native candidate")
 
-    monkeypatch.setattr(assessment, "assess_refinement_candidate", assess)
+    monkeypatch.setattr(assessment, "assess_refinement_result", assess)
     monkeypatch.setattr(
         assessment,
-        "measure_refinement_acceptance_metrics_for_scope",
+        "refinement_acceptance_metrics",
         lambda *a, **k: metrics,
     )
     monkeypatch.setattr(
@@ -519,7 +514,7 @@ def test_local_selection_retains_unselected_and_rejected_native_returns(
             )
         return SpeculativeExecution(self, outcome)
 
-    def assess(candidate, *, request, before_metrics):
+    def assess(selected_scope, result, *, before_metrics, after_metrics):
         rejection = (
             None
             if accepted
@@ -529,25 +524,22 @@ def test_local_selection_retains_unselected_and_rejected_native_returns(
                 message="controlled rejection after native return",
             )
         )
-        return EvaluatedSpeculativeProposal(
-            candidate,
-            AssessedRefinementResult(
-                candidate.outcome,
-                before_metrics,
-                _metrics(1 if candidate.proposal is first else 2),
-                RefinementAcceptanceVerdict.ACCEPTED
-                if accepted
-                else RefinementAcceptanceVerdict.REJECTED,
-                rejection_issue=rejection,
-            ),
+        return AssessedRefinementResult(
+            result,
+            before_metrics,
+            _metrics(1 if result.backend_name == "0" else 2),
+            RefinementAcceptanceVerdict.ACCEPTED
+            if accepted
+            else RefinementAcceptanceVerdict.REJECTED,
+            rejection_issue=rejection,
         )
 
     candidates = (first, failing, second) if failed_sibling else (first, second)
     monkeypatch.setattr(RefinementExecutionCandidate, "execute", execute)
-    monkeypatch.setattr(assessment, "assess_refinement_candidate", assess)
+    monkeypatch.setattr(assessment, "assess_refinement_result", assess)
     monkeypatch.setattr(
         assessment,
-        "measure_refinement_acceptance_metrics_for_scope",
+        "refinement_acceptance_metrics",
         lambda *a, **k: _metrics(5),
     )
     monkeypatch.setattr(
@@ -624,15 +616,12 @@ def test_water_admission_runs_after_dependent_h_materialization(
         )
         return SpeculativeExecution(self, result)
 
-    def assess(candidate, *, request, before_metrics):
-        return EvaluatedSpeculativeProposal(
-            candidate,
-            AssessedRefinementResult(
-                candidate.outcome,
-                before_metrics,
-                _metrics(1 if candidate.proposal is first else 2),
-                RefinementAcceptanceVerdict.ACCEPTED,
-            ),
+    def assess(selected_scope, result, *, before_metrics, after_metrics):
+        return AssessedRefinementResult(
+            result,
+            before_metrics,
+            _metrics(1 if result.backend_name == "first" else 2),
+            RefinementAcceptanceVerdict.ACCEPTED,
         )
 
     seen = []
@@ -650,10 +639,10 @@ def test_water_admission_runs_after_dependent_h_materialization(
         )
 
     monkeypatch.setattr(RefinementExecutionCandidate, "execute", execute)
-    monkeypatch.setattr(assessment, "assess_refinement_candidate", assess)
+    monkeypatch.setattr(assessment, "assess_refinement_result", assess)
     monkeypatch.setattr(
         assessment,
-        "measure_refinement_acceptance_metrics_for_scope",
+        "refinement_acceptance_metrics",
         lambda *a, **k: _metrics(5),
     )
     monkeypatch.setattr(

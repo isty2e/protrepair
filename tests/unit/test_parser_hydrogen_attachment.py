@@ -29,9 +29,10 @@ from protrepair.structure.topology import (
     TopologyBond,
 )
 from protrepair.transformer.refinement.acceptance import (
-    measure_refinement_acceptance_metrics,
+    refinement_acceptance_metrics,
     refinement_metrics_rejected,
 )
+from protrepair.transformer.refinement.observations import RefinementObservationQuery
 from protrepair.transformer.result import TransformationResult
 from protrepair.workflow.contracts import RequestedGoalReport, WorkflowPlanningContext
 from protrepair.workflow.engine.reporting import evaluate_workflow_branch_quality_score
@@ -226,18 +227,13 @@ def test_measured_refinement_rejects_wrong_h_parent_without_changing_structure()
     healthy, damaged = _structure(displaced=False), _structure()
     library = prepare_rdkit_no_conect_known_bond_lookup(healthy).component_library
     restraints = build_default_restraint_library()
-    parent = measure_refinement_acceptance_metrics(
-        healthy,
+    query = RefinementObservationQuery(
         focus_residue_ids=frozenset((ResidueId("L", 1),)),
         component_library=library,
         restraint_library=restraints,
     )
-    candidate = measure_refinement_acceptance_metrics(
-        damaged,
-        focus_residue_ids=frozenset((ResidueId("L", 1),)),
-        component_library=library,
-        restraint_library=restraints,
-    )
+    parent = refinement_acceptance_metrics(query.observe(healthy))
+    candidate = refinement_acceptance_metrics(query.observe(damaged))
     assert parent.parser_compatibility.rdkit_sanitize_readable is True
     assert candidate.parser_compatibility.rdkit_sanitize_readable is True
     assert refinement_metrics_rejected(parent, candidate)

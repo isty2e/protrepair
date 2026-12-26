@@ -2,14 +2,14 @@
 
 from time import perf_counter
 
+from protrepair.errors import RefinementError
 from protrepair.transformer.artifacts import RegionTransformationResult
 from protrepair.transformer.dependent_hydrogen import (
     revalidate_dependent_hydrogens_after_refinement,
 )
 from protrepair.transformer.refinement.acceptance import (
-    RefinementAcceptanceMetrics,
-    assess_refinement_result_with_before_metrics,
-    measure_refinement_acceptance_metrics_for_scope,
+    assess_refinement_result,
+    refinement_acceptance_metrics,
     refinement_metrics_order_key,
 )
 from protrepair.transformer.refinement.candidate_selection import (
@@ -118,15 +118,10 @@ def _execute_and_assess_primary_candidates(
     backend_execution_runtime_ms += (perf_counter() - start) * 1000.0
 
     start = perf_counter()
-    before_metrics = cached_before_acceptance_metrics(
-        discrete_execution,
-        request=request,
-        cache=before_metrics_cache,
-    )
     discrete_assessment = assess_refinement_candidate(
         discrete_execution,
         request=request,
-        before_metrics=before_metrics,
+        before_metrics_cache=before_metrics_cache,
     )
     assessment_runtime_ms += (perf_counter() - start) * 1000.0
     if (
@@ -189,20 +184,43 @@ def assess_refinement_candidate(
     candidate: ExecutedRefinementCandidate,
     *,
     request: LocalRefinementRequest,
-    before_metrics: RefinementAcceptanceMetrics,
+    before_metrics_cache: BeforeMetricsCache,
 ) -> AssessedRefinementCandidate:
-    """Assess one executed candidate without performing final materialization."""
+    """Compare one executed pose with its own fallback.
 
+    Parameters
+    ----------
+    candidate : ExecutedRefinementCandidate
+        Trial, proposal scope and fallback structure.
+    request : LocalRefinementRequest
+        Libraries and prepared diagnostics for the batch.
+    before_metrics_cache : BeforeMetricsCache
+        Fallback metrics shared only within this request and assessment run.
+
+    Returns
+    -------
+    AssessedRefinementCandidate
+        Execution and adoption verdict before materialization.
+    """
+    selected_scope = candidate.proposal.context.atom_input.as_scope()
+    query = request.observation_query(selected_scope)
+    fallback = candidate.proposal.fallback_structure
+    cache_key = (id(fallback), selected_scope)
+    before_metrics = before_metrics_cache.get(cache_key)
+    if before_metrics is None:
+        before_metrics = refinement_acceptance_metrics(query.observe(fallback))
+        before_metrics_cache[cache_key] = before_metrics
+
+    after_metrics = refinement_acceptance_metrics(
+        query.observe(candidate.outcome.refined_structure)
+    )
     return EvaluatedSpeculativeProposal(
         execution=candidate,
-        evaluation=assess_refinement_result_with_before_metrics(
-            candidate.proposal.context.atom_input.as_scope(),
-            request.component_library,
-            request.restraint_library,
+        evaluation=assess_refinement_result(
+            selected_scope,
             candidate.outcome,
             before_metrics=before_metrics,
-            clash_basis=request.clash_basis,
-            pdb_block_projector=request.pdb_block_projector,
+            after_metrics=after_metrics,
         ),
     )
 
@@ -224,11 +242,7 @@ def assess_refinement_candidate_batch(
             assess_refinement_candidate(
                 candidate,
                 request=request,
-                before_metrics=cached_before_acceptance_metrics(
-                    candidate,
-                    request=request,
-                    cache=active_before_metrics_cache,
-                ),
+                before_metrics_cache=active_before_metrics_cache,
             )
             for candidate in batch.executions
         ),
@@ -241,32 +255,6 @@ def assess_refinement_candidate_batch(
             )
         ),
     )
-
-
-def cached_before_acceptance_metrics(
-    candidate: ExecutedRefinementCandidate,
-    *,
-    request: LocalRefinementRequest,
-    cache: BeforeMetricsCache,
-) -> RefinementAcceptanceMetrics:
-    """Return cached fallback acceptance metrics for one candidate source/scope."""
-
-    selected_scope = candidate.proposal.context.atom_input.as_scope()
-    cache_key = (id(candidate.proposal.fallback_structure), selected_scope)
-    cached_metrics = cache.get(cache_key)
-    if cached_metrics is not None:
-        return cached_metrics
-
-    measured_metrics = measure_refinement_acceptance_metrics_for_scope(
-        candidate.proposal.fallback_structure,
-        selected_scope=selected_scope,
-        component_library=request.component_library,
-        restraint_library=request.restraint_library,
-        clash_basis=request.clash_basis,
-        pdb_block_projector=request.pdb_block_projector,
-    )
-    cache[cache_key] = measured_metrics
-    return measured_metrics
 
 
 def _has_parent_improvement(batch: AssessedRefinementBatch) -> bool:
@@ -283,8 +271,6 @@ def select_refinement_candidate(
     batch: AssessedRefinementBatch,
 ) -> SelectedRefinementCandidate:
     """Return the best assessed candidate or raise the first execution error."""
-
-    from protrepair.errors import RefinementError
 
     if not batch.evaluated_proposals:
         if batch.execution_errors:
@@ -321,12 +307,10 @@ def materialize_selected_refinement_candidate(
 
     return revalidate_dependent_hydrogens_after_refinement(
         materialized_result,
-        selected_scope=candidate.execution.proposal.context.atom_input.as_scope(),
-        component_library=request.component_library,
-        restraint_library=request.restraint_library,
+        query=request.observation_query(
+            candidate.execution.proposal.context.atom_input.as_scope()
+        ),
         current_metrics=candidate.evaluation.after_metrics,
-        clash_basis=request.clash_basis,
-        pdb_block_projector=request.pdb_block_projector,
         retained_non_polymer_chemistry_evidence=(
             request.retained_non_polymer_chemistry_evidence
         ),

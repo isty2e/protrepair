@@ -218,6 +218,20 @@ search. The other two retain its cutoff policy and hits, even when the
 search finds no pairs. Only parser-witness scoring shares a spatial index
 between the two searches. Each new pose needs a new index or a fresh scan.
 
+For local refinement, the [observation query](../../src/protrepair/transformer/refinement/observations.py)
+uses the proposal's selected residues for geometry and stereochemistry.
+It checks contacts touching those residues against the full pocket and
+runs the no-CONECT parser on the entire structure except water. A distant
+parser failure can therefore coexist with zero local clashes.
+
+The [transformer](../../src/protrepair/transformer/refinement/local_pipeline/assessment.py)
+applies the same query to the fallback and trial. Within one request it
+can reuse fallback metrics for the same structure and selection. It
+measures each trial and any subsequent change to hydrogen coordinates
+afresh. The [acceptance policy](../../src/protrepair/transformer/refinement/acceptance.py)
+derives metrics from these reports and compares them without running
+diagnostics again.
+
 - **Term checks:** bind expected terms to the current branch once. Derive
   outliers and goal coverage from the same measurements and gaps. A fallback
   diagnostic can warn without qualifying a term for the goal.
@@ -245,9 +259,9 @@ focus on Ser207. Translate both sugars together along OG-C1 by 3 and 4
 angstrom from the original pose. For a third control, remove the OG-C1
 edge from the topology of the first translation. All three have identical
 [refinement metrics and steric assessments](../../src/protrepair/transformer/refinement/acceptance.py).
-`measure_refinement_with_contacts` returns the full `FocusedContacts`
-alongside the metrics. Its junctions give OG-C1 lengths of 4.453 and
-5.453 angstrom in the first two poses. The third has no such bond to compare.
+The junctions in `RefinementObservations.contacts` give OG-C1 lengths
+of 4.453 and 5.453 angstrom in the first two poses. The third has no
+such bond to compare.
 
 **How much did a known outlier worsen?** In the
 [1UBQ fragment](../../tests/workflow/test_partial_backbone_placement.py)

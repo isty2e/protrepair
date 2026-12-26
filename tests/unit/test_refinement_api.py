@@ -101,6 +101,7 @@ from protrepair.transformer.refinement.local_pipeline.lineage import (
     CandidateConstructionStageKind,
     RefinementCandidateLineage,
 )
+from protrepair.transformer.refinement.observations import RefinementObservationQuery
 from protrepair.workflow.contracts.result import ProcessResult
 
 
@@ -498,7 +499,7 @@ def test_refine_local_region_rejects_unresolved_full_structure_sanitize_failure(
         )
 
     monkeypatch.setattr(
-        "protrepair.transformer.refinement.acceptance.measure_rdkit_no_conect_sanitize_readability_metrics",
+        "protrepair.transformer.refinement.observations.measure_rdkit_no_conect_sanitize_readability_metrics",
         _measure_sanitize_readability_metrics,
     )
 
@@ -597,19 +598,12 @@ def test_refine_local_region_can_adopt_discrete_preconditioning_candidate(
 
     def fake_assess_refinement_result(
         selected_scope: Scope,
-        component_library: ComponentLibrary,
-        restraint_library: RestraintLibrary,
         result: RegionTransformationResult,
         *,
         before_metrics: RefinementAcceptanceMetrics,
-        clash_basis: ClashDetectionBasis | None = None,
-        pdb_block_projector: RDKitNoConectPDBBlockProjector | None = None,
+        after_metrics: RefinementAcceptanceMetrics,
     ) -> AssessedRefinementResult:
-        del selected_scope
-        del component_library
-        del restraint_library
-        del clash_basis
-        del pdb_block_projector
+        del selected_scope, after_metrics
         assessed_backend_names.append(result.backend_name)
         if result.backend_name == "discrete_preconditioning":
             return AssessedRefinementResult(
@@ -646,15 +640,15 @@ def test_refine_local_region_can_adopt_discrete_preconditioning_candidate(
         lambda backend_name: FakeBackend(),
     )
     monkeypatch.setattr(
-        "protrepair.transformer.refinement.local_pipeline.assessment.measure_refinement_acceptance_metrics_for_scope",
-        lambda structure, **kwargs: _refinement_metrics(
+        "protrepair.transformer.refinement.local_pipeline.assessment.refinement_acceptance_metrics",
+        lambda observations: _refinement_metrics(
             rdkit_readable=False,
             extra_proximity_bonds=1,
             extra_heavy_proximity_bonds=1,
         ),
     )
     monkeypatch.setattr(
-        "protrepair.transformer.refinement.local_pipeline.assessment.assess_refinement_result_with_before_metrics",
+        "protrepair.transformer.refinement.local_pipeline.assessment.assess_refinement_result",
         fake_assess_refinement_result,
     )
     monkeypatch.setattr(
@@ -743,31 +737,29 @@ def test_refine_local_region_revalidates_dependent_h_after_h_only_parser_failure
         lambda backend_name: FakeBackend(),
     )
     monkeypatch.setattr(
-        "protrepair.transformer.refinement.local_pipeline.assessment.measure_refinement_acceptance_metrics_for_scope",
-        lambda structure, **kwargs: _refinement_metrics(rdkit_readable=True),
+        "protrepair.transformer.refinement.local_pipeline.assessment.refinement_acceptance_metrics",
+        lambda observations: _refinement_metrics(rdkit_readable=True),
     )
     monkeypatch.setattr(
-        "protrepair.transformer.refinement.local_pipeline.assessment.assess_refinement_result_with_before_metrics",
+        "protrepair.transformer.refinement.local_pipeline.assessment.assess_refinement_result",
         _accepted_h_only_parser_failure,
     )
     revalidation_projectors: list[RDKitNoConectPDBBlockProjector | None] = []
 
-    def _measure_revalidated_metrics(
+    def _measure_parser(
         structure: ProteinStructure,
         *,
-        selected_scope: Scope,
-        component_library: ComponentLibrary,
-        restraint_library: RestraintLibrary,
-        clash_basis: ClashDetectionBasis | None = None,
+        component_library: ComponentLibrary | None = None,
         pdb_block_projector: RDKitNoConectPDBBlockProjector | None = None,
-    ) -> RefinementAcceptanceMetrics:
-        del structure
-        del selected_scope
+    ) -> RDKitNoConectSanitizeReadabilityMetrics:
         del component_library
-        del restraint_library
-        del clash_basis
-        revalidation_projectors.append(pdb_block_projector)
-        return _refinement_metrics(rdkit_readable=True)
+        if _atom_position(structure, residue_id, "H1") == refreshed_hydrogen_position:
+            revalidation_projectors.append(pdb_block_projector)
+        return RDKitNoConectSanitizeReadabilityMetrics(
+            sanitize_readable=True,
+            extra_proximity_bond_count=0,
+            extra_heavy_proximity_bond_count=0,
+        )
 
     def _failing_revalidation_residue_ids(
         structure: ProteinStructure,
@@ -780,8 +772,14 @@ def test_refine_local_region_revalidates_dependent_h_after_h_only_parser_failure
         return (residue_id,)
 
     monkeypatch.setattr(
-        "protrepair.transformer.dependent_hydrogen.measure_refinement_acceptance_metrics_for_scope",
-        _measure_revalidated_metrics,
+        "protrepair.transformer.refinement.observations.measure_rdkit_no_conect_sanitize_readability_metrics",
+        _measure_parser,
+    )
+    monkeypatch.setattr(
+        "protrepair.transformer.dependent_hydrogen.refinement_acceptance_metrics",
+        lambda observations: _refinement_metrics(
+            rdkit_readable=observations.parser.sanitize_readable
+        ),
     )
     monkeypatch.setattr(
         "protrepair.transformer.dependent_hydrogen.rdkit_no_conect_parser_failing_residue_ids",
@@ -891,11 +889,11 @@ def test_refine_local_region_skips_dependent_h_with_heavy_parser_blockers(
         lambda backend_name: FakeBackend(),
     )
     monkeypatch.setattr(
-        "protrepair.transformer.refinement.local_pipeline.assessment.measure_refinement_acceptance_metrics_for_scope",
-        lambda structure, **kwargs: _refinement_metrics(rdkit_readable=True),
+        "protrepair.transformer.refinement.local_pipeline.assessment.refinement_acceptance_metrics",
+        lambda observations: _refinement_metrics(rdkit_readable=True),
     )
     monkeypatch.setattr(
-        "protrepair.transformer.refinement.local_pipeline.assessment.assess_refinement_result_with_before_metrics",
+        "protrepair.transformer.refinement.local_pipeline.assessment.assess_refinement_result",
         _accepted_mixed_parser_failure,
     )
 
@@ -985,16 +983,16 @@ def test_refine_local_region_rejects_dependent_hydrogen_revalidation_regression(
         lambda backend_name: FakeBackend(),
     )
     monkeypatch.setattr(
-        "protrepair.transformer.refinement.local_pipeline.assessment.measure_refinement_acceptance_metrics_for_scope",
-        lambda structure, **kwargs: _refinement_metrics(rdkit_readable=True),
+        "protrepair.transformer.refinement.local_pipeline.assessment.refinement_acceptance_metrics",
+        lambda observations: _refinement_metrics(rdkit_readable=True),
     )
     monkeypatch.setattr(
-        "protrepair.transformer.refinement.local_pipeline.assessment.assess_refinement_result_with_before_metrics",
+        "protrepair.transformer.refinement.local_pipeline.assessment.assess_refinement_result",
         _accepted_h_only_parser_failure,
     )
     monkeypatch.setattr(
-        "protrepair.transformer.dependent_hydrogen.measure_refinement_acceptance_metrics_for_scope",
-        lambda structure, **kwargs: _refinement_metrics(
+        "protrepair.transformer.dependent_hydrogen.refinement_acceptance_metrics",
+        lambda observations: _refinement_metrics(
             rdkit_readable=False,
             extra_proximity_bonds=2,
         ),
@@ -1464,12 +1462,12 @@ def test_refinement_distinguishes_a_different_severe_bond_from_a_deeper_one() ->
                 "A3": Vec3(2.1 + last / 2, 1.2 + last * 6 / 7, 0),
             },
         )
-        return acceptance.measure_refinement_acceptance_metrics(
-            pose,
+        query = RefinementObservationQuery(
             focus_residue_ids=frozenset({rid}),
             component_library=library,
             restraint_library=restraints,
         )
+        return acceptance.refinement_acceptance_metrics(query.observe(pose))
 
     parent = measure(0.3, 0)
     moved = measure(0, 0.3)
@@ -1514,21 +1512,14 @@ def _refinement_metrics(
 
 def _accepted_h_only_parser_failure(
     selected_scope: Scope,
-    component_library: ComponentLibrary,
-    restraint_library: RestraintLibrary,
     result: RegionTransformationResult,
     *,
     before_metrics: RefinementAcceptanceMetrics,
-    clash_basis: ClashDetectionBasis | None = None,
-    pdb_block_projector: RDKitNoConectPDBBlockProjector | None = None,
+    after_metrics: RefinementAcceptanceMetrics,
 ) -> AssessedRefinementResult:
     """Return an accepted assessment carrying an H-only parser failure."""
 
-    del selected_scope
-    del component_library
-    del restraint_library
-    del clash_basis
-    del pdb_block_projector
+    del selected_scope, after_metrics
     return AssessedRefinementResult(
         executed_result=result,
         before_metrics=before_metrics,
@@ -1542,21 +1533,14 @@ def _accepted_h_only_parser_failure(
 
 def _accepted_mixed_parser_failure(
     selected_scope: Scope,
-    component_library: ComponentLibrary,
-    restraint_library: RestraintLibrary,
     result: RegionTransformationResult,
     *,
     before_metrics: RefinementAcceptanceMetrics,
-    clash_basis: ClashDetectionBasis | None = None,
-    pdb_block_projector: RDKitNoConectPDBBlockProjector | None = None,
+    after_metrics: RefinementAcceptanceMetrics,
 ) -> AssessedRefinementResult:
     """Return an accepted assessment carrying mixed heavy and H parser failures."""
 
-    del selected_scope
-    del component_library
-    del restraint_library
-    del clash_basis
-    del pdb_block_projector
+    del selected_scope, after_metrics
     return AssessedRefinementResult(
         executed_result=result,
         before_metrics=before_metrics,

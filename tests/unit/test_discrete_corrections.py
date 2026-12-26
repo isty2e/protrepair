@@ -15,10 +15,8 @@ from tests.support.refinement_contract import build_refinement_inputs
 
 from protrepair.chemistry import build_default_component_library
 from protrepair.chemistry.microstate.context import PolymerMicrostateContext
-from protrepair.diagnostics.clashes import ClashDetectionBasis
 from protrepair.errors import RefinementError
 from protrepair.geometry import Vec3
-from protrepair.io.pdb_projection import RDKitNoConectPDBBlockProjector
 from protrepair.structure import ProteinStructure
 from protrepair.structure.labels import (
     AtomRef,
@@ -649,20 +647,13 @@ def test_refine_local_region_keeps_seed_candidates_when_baseline_candidate_fails
 
     def assess_without_rejection(
         selected_scope,
-        component_library,
-        restraint_library,
         result: RegionTransformationResult,
         *,
         before_metrics: RefinementAcceptanceMetrics,
-        clash_basis: ClashDetectionBasis | None = None,
-        pdb_block_projector: RDKitNoConectPDBBlockProjector | None = None,
+        after_metrics: RefinementAcceptanceMetrics,
     ) -> AssessedRefinementResult:
-        del selected_scope
-        del component_library
-        del restraint_library
+        del selected_scope, after_metrics
         del before_metrics
-        del clash_basis
-        del pdb_block_projector
         zero_metrics = RefinementAcceptanceMetrics(
             focus_quality=FocusRefinementQualityMetrics(
                 clash_count=0,
@@ -678,7 +669,7 @@ def test_refine_local_region_keeps_seed_candidates_when_baseline_candidate_fails
         )
 
     monkeypatch.setattr(
-        "protrepair.transformer.refinement.local_pipeline.assessment.assess_refinement_result_with_before_metrics",
+        "protrepair.transformer.refinement.local_pipeline.assessment.assess_refinement_result",
         assess_without_rejection,
     )
 

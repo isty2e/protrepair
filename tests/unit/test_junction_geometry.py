@@ -74,8 +74,9 @@ from protrepair.transformer.completion.backbone_rebuild import (
     rebuild_selected_backbones,
 )
 from protrepair.transformer.refinement.acceptance import (
-    measure_refinement_with_contacts,
+    refinement_acceptance_metrics,
 )
+from protrepair.transformer.refinement.observations import RefinementObservationQuery
 from protrepair.workflow.contracts import RequestedGoalStatus
 
 _LIBRARY = build_default_component_library()
@@ -653,16 +654,16 @@ def test_refinement_retains_link_evidence_beyond_the_contact_cutoff() -> None:
     assert edge is not None
     detached = with_bonds(first, tuple(b for b in first.topology.bonds if b != edge))
 
-    (initial, short), (later, long), (disconnected, absent) = (
-        measure_refinement_with_contacts(
-            pose,
-            component_library=_LIBRARY,
-            restraint_library=build_default_restraint_library(),
-            focus_residue_ids=frozenset({SER.residue_id}),
-        )
-        for pose in (first, second, detached)
+    query = RefinementObservationQuery(
+        component_library=_LIBRARY,
+        restraint_library=build_default_restraint_library(),
+        focus_residue_ids=frozenset({SER.residue_id}),
     )
+    reports = tuple(query.observe(pose) for pose in (first, second, detached))
+    short, long, absent = (report.contacts for report in reports)
+    initial, later, disconnected = map(refinement_acceptance_metrics, reports)
     assert initial == later == disconnected
+    assert initial.whole_structure_rdkit_sanitize_readable is None
     assert short.steric == long.steric == absent.steric
     assert not short.steric.contacts
     for view, expected in ((short, 4.453), (long, 5.453)):

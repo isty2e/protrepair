@@ -39,11 +39,12 @@ from protrepair.transformer.local import (
 )
 from protrepair.transformer.refinement.acceptance import (
     RefinementAcceptanceMetrics,
-    measure_refinement_acceptance_metrics,
+    refinement_acceptance_metrics,
 )
 from protrepair.transformer.refinement.local_pipeline.backend import (
     resolve_continuous_relaxation_backend,
 )
+from protrepair.transformer.refinement.observations import RefinementObservationQuery
 from protrepair.workflow.contracts import LigandPolicy
 from tests.support.refinement_cases import (
     ALL_REFINEMENT_BENCHMARK_CASES,
@@ -773,12 +774,12 @@ def compute_refinement_metrics(
 ) -> RefinementBenchmarkQualityMetrics:
     """Return focus-region diagnostics for one benchmark structure."""
 
-    acceptance_metrics = measure_refinement_acceptance_metrics(
-        structure,
+    query = RefinementObservationQuery(
         component_library=component_library,
         restraint_library=restraint_library,
         focus_residue_ids=frozenset(case.focus_residue_ids),
     )
+    acceptance_metrics = refinement_acceptance_metrics(query.observe(structure))
     return benchmark_quality_metrics_from_acceptance(
         acceptance_metrics,
         reference_aligned_focus_atom_rmsd_angstrom=focus_atom_rmsd_angstrom(
