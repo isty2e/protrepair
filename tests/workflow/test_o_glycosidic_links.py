@@ -57,6 +57,7 @@ from protrepair.chemistry.retained_non_polymer.evidence import (
     RefusedSmiles,
 )
 from protrepair.diagnostics.kinds import ValidationIssueKind
+from protrepair.geometry import Vec3
 from protrepair.io import (
     read_retained_component_definitions,
     read_structure_string,
@@ -632,12 +633,16 @@ def test_charged_oxygen_contradicts_the_link() -> None:
 def _with_generated_hydroxyl_hydrogen(deposit: Deposit) -> ProteinStructure:
     """Hydrate the free alcohol, then declare its link on that structure."""
     linked = deposit.read()
-    link = _bond(linked, SER.ref, AtomRef(ROOT, "C1"))
-    assert link is not None
     library = build_default_component_library()
     free = materialize_hydrogens_core(
         _edit_link(linked, lambda _: None), library
     ).structure
+    return _restore_link(linked, free)
+
+
+def _restore_link(linked: ProteinStructure, free: ProteinStructure) -> ProteinStructure:
+    link = _bond(linked, SER.ref, AtomRef(ROOT, "C1"))
+    assert link is not None
     assert _hydrogens(free, SER.residue_id)["OG"] == 1
     ends = tuple(
         free.constitution.atom_index(ref) for ref in (SER.ref, AtomRef(ROOT, "C1"))
@@ -652,6 +657,71 @@ def test_generated_hydroxyl_hydrogen_is_replaced_by_the_link() -> None:
     result = _prepare(current)
     _assert_outcome(deposit.read(), result, SER, set())
     assert not _prepare(result.structure).repairs
+
+
+def _pending_link_with_neighbor() -> ProteinStructure:
+    deposit = _deposit(SER)
+    neighbor = ResidueId("B", 207)
+    # A second hydroxyl can turn into the space vacated by A:207.HG.
+    for serial, (name, xyz) in enumerate(
+        (
+            ("N", (3.321, 11.953, 8.003)),
+            ("CA", (3.440, 11.467, 9.374)),
+            ("C", (3.224, 12.656, 10.303)),
+            ("O", (3.875, 13.697, 10.153)),
+            ("CB", (4.802, 10.820, 9.614)),
+            ("OG", (4.922, 9.621, 8.873)),
+        ),
+        start=5008,
+    ):
+        ref = AtomRef(neighbor, name)
+        row = deposit.atoms[AtomRef(SER.residue_id, name)]
+        deposit.atoms[ref] = f"{row[:6]}{serial:5d}{row[11:21]}B{row[22:]}"
+        deposit.move(ref, np.array(xyz))
+
+    linked = deposit.read()
+    free = add_hydrogens(
+        _edit_link(linked, lambda _: None),
+        target_residue_ids=frozenset(ResidueId("A", i) for i in (206, 207, 208)),
+    ).structure
+    return _restore_link(linked, free)
+
+
+def _neighbor_hg(structure: ProteinStructure) -> Vec3:
+    other = AtomRef(ResidueId("B", 207), "HG")
+    return structure.geometry.position(structure.constitution.atom_index(other))
+
+
+def test_removed_hydroxyl_h_does_not_steer_another_chain() -> None:
+    pending = _pending_link_with_neighbor()
+    removed = AtomRef(SER.residue_id, "HG")
+    actual = _prepare(pending)
+    control = _prepare(pending.without_atom_refs({removed}))
+    assert actual.requested_goals_fully_satisfied()
+    assert control.requested_goals_fully_satisfied()
+    assert actual.structure.constitution.resolve_atom_index(removed) is None
+    assert _neighbor_hg(actual.structure) == _neighbor_hg(control.structure)
+
+
+def test_failed_rebuild_keeps_the_old_hydroxyl_h_as_an_obstacle() -> None:
+    pending = _pending_link_with_neighbor().without_atom_refs(
+        {AtomRef(SER.residue_id, "N")}
+    )
+    held = AtomRef(SER.residue_id, "HG")
+    position = pending.geometry.position(pending.constitution.atom_index(held))
+    actual = materialize_hydrogens_core(pending, rebuild_existing=True)
+    control = materialize_hydrogens_core(
+        pending.without_atom_refs({held}), rebuild_existing=True
+    )
+    assert (
+        actual.structure.geometry.position(
+            actual.structure.constitution.atom_index(held)
+        )
+        == position
+    )
+    assert _neighbor_hg(actual.structure).distance_to(position) > _neighbor_hg(
+        control.structure
+    ).distance_to(position)
 
 
 def test_topology_only_request_does_not_remove_a_generated_hydrogen() -> None:

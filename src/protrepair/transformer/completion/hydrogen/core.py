@@ -45,7 +45,6 @@ from protrepair.structure.backbone_availability import (
 )
 from protrepair.structure.disulfide import disulfide_bonded_cysteine_residue_ids
 from protrepair.structure.labels import AtomRef, ResidueId
-from protrepair.structure.slots import ResidueIndex
 from protrepair.structure.topology import (
     BondProvenance,
     BondRelationshipType,
@@ -60,7 +59,6 @@ from protrepair.transformer.completion.hydrogen.component_patch import (
 )
 from protrepair.transformer.completion.hydrogen.domain import (
     HydrogenCompletionEnvironment,
-    HydrogenResidueSite,
 )
 from protrepair.transformer.completion.hydrogen.group_orientation import (
     admit_hydrogen_trial,
@@ -77,8 +75,11 @@ from protrepair.transformer.completion.hydrogen.protonation import (
     histidine_microstate_requests,
     normalize_histidine_protonation_request,
 )
+from protrepair.transformer.completion.hydrogen.scoring import (
+    RotatableHydrogenSearch,
+)
 from protrepair.transformer.completion.hydrogen.static_patch import (
-    generate_hydrogen_patch,
+    generate_hydrogen_seed,
 )
 from protrepair.transformer.completion.hydrogen.stationary import stationary_hydrogens
 from protrepair.transformer.completion.hydrogen.topology import (
@@ -377,16 +378,16 @@ def _fixed_hydrogens(
     rebuilding: frozenset[ResidueId],
     settled_hydrogens: dict[AtomRef, MicrostateHydrogenPlacement],
 ) -> tuple[TransformationResult, set[AtomRef]]:
-    updates = []
+    updates = {}
+    displaced: set[AtomRef] = set()
+    scans: dict[ResidueId, tuple[str, RotatableHydrogenSearch]] = {}
+    scaffolds = []
     repairs = []
     issues = []
     fixed_bond_refs = []
     disulfides = disulfide_bonded_cysteine_residue_ids(structure)
     polar_chemistry = PolarContactChemistry(
         structure.constitution, structure.topology, library
-    )
-    positions = stationary_hydrogens(
-        structure, polar_chemistry, targets, rebuilding, settled_hydrogens
     )
     for chain in structure.constitution.chains:
         if not any(residue.residue_id in targets for residue in chain.residues):
@@ -402,15 +403,7 @@ def _fixed_hydrogens(
             for payload in payloads
         )
         templates = tuple(library.get(payload.component_id) for payload in payloads)
-        environment = HydrogenCompletionEnvironment.from_payloads(
-            heavy,
-            templates=templates,
-            polar_chemistry=polar_chemistry,
-            fixed_hydrogens=positions,
-            disulfide_bonded_residue_ids=disulfides.intersection(
-                payload.residue_id for payload in payloads
-            ),
-        )
+        scaffolds.append((heavy, templates))
         for offset, (payload, template) in enumerate(
             zip(payloads, templates, strict=True)
         ):
@@ -481,6 +474,7 @@ def _fixed_hydrogens(
                         isolated_template, PolymerChemicalSite.SIDECHAIN
                     ),
                 )
+                rotor = None
                 if isinstance(semantics, IdealGeometryHydrogenSemantics):
                     generated = generate_component_hydrogen_patch(
                         residue=heavy[offset],
@@ -491,11 +485,8 @@ def _fixed_hydrogens(
                     if generated is None:
                         raise GeometryPlacementError("insufficient heavy-atom anchors")
                 else:
-                    generated = generate_hydrogen_patch(
-                        site=HydrogenResidueSite(
-                            residue_index=ResidueIndex(offset),
-                            environment=environment,
-                        ),
+                    generated, rotor = generate_hydrogen_seed(
+                        is_disulfide_bonded=payload.residue_id in disulfides,
                         patch=patch,
                         semantics=semantics,
                         selected_hydrogen_names=static_names,
@@ -562,6 +553,7 @@ def _fixed_hydrogens(
                 if parent in fixed_parents and name not in selected_names
             } | set(removable_alcohol_names)
             updated = payload.without_atom_sites(removed)
+            displaced.update(AtomRef(payload.residue_id, name) for name in removed)
             added = []
             for atom, parent in fixed_identities:
                 generated_names = generated_by_parent.get(parent, [])
@@ -582,6 +574,7 @@ def _fixed_hydrogens(
                     if not original_atom.is_hydrogen():
                         continue
                     atom = original_atom
+                    displaced.add(AtomRef(payload.residue_id, atom.name))
                     geometry = payload.atom_geometry(atom.name).with_position(
                         candidate.position(generated_name)
                     )
@@ -599,18 +592,18 @@ def _fixed_hydrogens(
                                 source_index
                             ).with_position(geometry.position)
                     added.append(atom.name)
+                if rotor is not None and generated_name == rotor[0]:
+                    scans[payload.residue_id] = (atom.name, rotor[1])
                 updated = updated.with_atom_payload(
                     atom,
                     atom_geometry=geometry,
                     formal_charge=payload.formal_charge(atom.name),
                 )
-            if updated != payload:
-                updates.append(
-                    (
-                        updated.residue_site,
-                        updated.residue_geometry,
-                        updated.formal_charge_by_atom_name,
-                    )
+            if updated != payload or payload.residue_id in scans:
+                updates[payload.residue_id] = (
+                    updated.residue_site,
+                    updated.residue_geometry,
+                    updated.formal_charge_by_atom_name,
                 )
             if added:
                 repairs.append(
@@ -634,8 +627,36 @@ def _fixed_hydrogens(
                         ),
                     )
                 )
+
+    # A later chain can remove an obstacle or refuse a rebuild. Rank only
+    # after every patch has declared its writes, against the same fixed set.
+    positions = stationary_hydrogens(
+        structure, polar_chemistry, displaced, settled_hydrogens
+    )
+    for heavy, templates in scaffolds:
+        environment = HydrogenCompletionEnvironment.from_payloads(
+            heavy,
+            templates=templates,
+            polar_chemistry=polar_chemistry,
+            fixed_hydrogens=positions,
+            disulfide_bonded_residue_ids=disulfides.intersection(
+                payload.residue_id for payload in heavy
+            ),
+        )
+        for local in environment.rotatable_environments:
+            rid = local.residue_id
+            if rid not in scans:
+                continue
+            name, search = scans[rid]
+            site, geometry, charges = updates[rid]
+            point = geometry.atom_geometry(name).with_position(
+                search.optimized_coordinate(local)
+            )
+            updates[rid] = site, geometry.with_atom_geometry(name, point), charges
     result = (
-        structure.with_updated_residue_facets_batch(updates) if updates else structure
+        structure.with_updated_residue_facets_batch(updates.values())
+        if updates
+        else structure
     )
     added_bonds = tuple(
         TopologyBond(

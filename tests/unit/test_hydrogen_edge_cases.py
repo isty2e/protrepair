@@ -47,6 +47,9 @@ from protrepair.structure.topology import (
 from protrepair.transformer.completion.hydrogen import add_hydrogens
 from protrepair.transformer.completion.hydrogen import core as hydrogen_core
 from protrepair.transformer.completion.hydrogen.core import materialize_hydrogens_core
+from protrepair.transformer.completion.hydrogen.domain import (
+    HydrogenCompletionEnvironment,
+)
 from protrepair.transformer.completion.shared import OrderedAtomPatch
 from protrepair.workflow.contracts import (
     LigandPolicy,
@@ -95,7 +98,7 @@ def test_polymer_hydrogen_geometry_failure_reports_skipped_atoms(
 
     monkeypatch.setattr(
         hydrogen_core,
-        "generate_hydrogen_patch",
+        "generate_hydrogen_seed",
         fail_hydrogen_patch,
     )
 
@@ -149,21 +152,14 @@ def test_targeted_hydrogen_materialization_processes_only_target_chain(
         source_name="targeted-hydrogen-materialization",
     )
     processed_chain_ids: list[str] = []
-    original_generate = hydrogen_core.generate_hydrogen_patch
+    build_environment = HydrogenCompletionEnvironment.from_payloads
 
-    def counted_generate(*args, **kwargs):
-        site = kwargs["site"]
-        processed_chain_ids.append(
-            site.environment.rotatable_environments[
-                site.residue_index.value
-            ].residue_id.chain_id
-        )
-        return original_generate(*args, **kwargs)
+    def counted_environment(residues, **kwargs):
+        processed_chain_ids.extend(residue.residue_id.chain_id for residue in residues)
+        return build_environment(residues, **kwargs)
 
     monkeypatch.setattr(
-        hydrogen_core,
-        "generate_hydrogen_patch",
-        counted_generate,
+        HydrogenCompletionEnvironment, "from_payloads", counted_environment
     )
 
     result = materialize_hydrogens_core(

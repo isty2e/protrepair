@@ -458,7 +458,7 @@ def test_direct_h_completion_records_source_bonds_even_if_placement_fails(monkey
         raise GeometryPlacementError("deliberate placement failure")
 
     monkeypatch.setattr(
-        "protrepair.transformer.completion.hydrogen.core.generate_hydrogen_patch", fail
+        "protrepair.transformer.completion.hydrogen.core.generate_hydrogen_seed", fail
     )
     source = _proline()
     result = materialize_hydrogens_core(source)

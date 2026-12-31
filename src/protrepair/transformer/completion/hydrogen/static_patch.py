@@ -1,7 +1,7 @@
 """Static hydrogen-patch construction over declarative residue semantics."""
 
 from collections.abc import Mapping
-from copy import deepcopy
+from dataclasses import replace
 
 from protrepair.chemistry import HydrogenSemantics, RotatableHydrogenKind
 from protrepair.chemistry.hydrogen_plans import DISULFIDE_CYSTEINE_PLAN
@@ -19,7 +19,10 @@ from protrepair.transformer.completion.hydrogen.geometry import (
     tyrosine_hydroxyl,
 )
 from protrepair.transformer.completion.hydrogen.rotatable import (
-    ROTATABLE_HYDROGEN_SPECS,
+    rotatable_hydrogen_placement_spec,
+)
+from protrepair.transformer.completion.hydrogen.scoring import (
+    RotatableHydrogenSearch,
 )
 from protrepair.transformer.completion.shared.patch import OrderedAtomPatch
 
@@ -63,29 +66,78 @@ def generate_hydrogen_patch(
         Required geometry is degenerate or non-finite.
     """
 
+    seed, rotor = generate_hydrogen_seed(
+        patch=patch,
+        semantics=semantics,
+        is_disulfide_bonded=site.is_disulfide_bonded(),
+        selected_hydrogen_names=selected_hydrogen_names,
+    )
+    if rotor is None:
+        return seed
+    name, search = rotor
+    position = search.optimized_coordinate(site.rotatable_environment)
+    return OrderedAtomPatch(
+        tuple(
+            replace(atom, position=position) if atom.atom_name == name else atom
+            for atom in seed.placements
+        )
+    )
+
+
+def generate_hydrogen_seed(
+    *,
+    patch: OrderedAtomPatch,
+    semantics: HydrogenSemantics,
+    is_disulfide_bonded: bool,
+    selected_hydrogen_names: frozenset[str] | None,
+) -> tuple[OrderedAtomPatch, tuple[str, RotatableHydrogenSearch] | None]:
+    """Build a patch and its optional torsion scan before selecting obstacles.
+
+    Parameters
+    ----------
+    patch : OrderedAtomPatch
+        Heavy coordinates to extend.
+    semantics : HydrogenSemantics
+        Component placement program.
+    is_disulfide_bonded : bool
+        Suppress the cysteine thiol at a disulfide.
+    selected_hydrogen_names : frozenset[str] or None
+        Static program selection, or the whole program.
+
+    Returns
+    -------
+    tuple
+        The seed patch and, for a rotatable H, its template name and scan.
+
+    Raises
+    ------
+    KeyError
+        A selected operation lacks a required anchor.
+    ValueError
+        The placement plan or torsion is invalid.
+    GeometryPlacementError
+        Required geometry is degenerate or non-finite.
+    """
     sidechain_atom_names: list[str]
     sidechain_coordinates: CoordinateBlock
 
     if semantics.rotatable_kind is RotatableHydrogenKind.CYS:
         sidechain_atom_names, sidechain_coordinates = cysteine_sidechain_hydrogens(
             patch=patch,
-            site=site,
+            is_disulfide_bonded=is_disulfide_bonded,
             selected_hydrogen_names=selected_hydrogen_names,
         )
     elif semantics.rotatable_kind is RotatableHydrogenKind.SER:
         sidechain_atom_names, sidechain_coordinates = serine_sidechain_hydrogens(
-            patch=patch,
-            site=site,
+            patch=patch
         )
     elif semantics.rotatable_kind is RotatableHydrogenKind.THR:
         sidechain_atom_names, sidechain_coordinates = threonine_sidechain_hydrogens(
-            patch=patch,
-            site=site,
+            patch=patch
         )
     elif semantics.rotatable_kind is RotatableHydrogenKind.TYR:
         sidechain_atom_names, sidechain_coordinates = tyrosine_sidechain_hydrogens(
-            patch=patch,
-            site=site,
+            patch=patch
         )
     else:
         sidechain_atom_names, sidechain_coordinates = standard_sidechain_hydrogens(
@@ -94,15 +146,19 @@ def generate_hydrogen_patch(
             selected_hydrogen_names=selected_hydrogen_names,
         )
 
-    atom_names = list(deepcopy(patch.atom_names))
-    atom_coordinates = [list(position) for position in patch.atom_coordinates]
-    atom_names.extend(sidechain_atom_names)
-    atom_coordinates.extend(list(coordinates) for coordinates in sidechain_coordinates)
-
-    return OrderedAtomPatch.from_atom_coordinates(
-        atom_names=atom_names,
-        atom_coordinates=atom_coordinates,
+    seed = patch.append_atoms(sidechain_atom_names, sidechain_coordinates)
+    spec = rotatable_hydrogen_placement_spec(semantics)
+    if spec is None or spec.hydrogen_atom_name not in sidechain_atom_names:
+        return seed, None
+    search = spec.search(
+        outer_anchor=patch.position(spec.outer_anchor_atom_name),
+        inner_anchor=patch.position(spec.inner_anchor_atom_name),
+        donor=patch.position(spec.donor_atom_name),
+        hydrogen=sidechain_coordinates[
+            sidechain_atom_names.index(spec.hydrogen_atom_name)
+        ],
     )
+    return seed, (spec.hydrogen_atom_name, search)
 
 
 def standard_sidechain_hydrogens(
@@ -166,13 +222,13 @@ def standard_sidechain_hydrogens(
 def cysteine_sidechain_hydrogens(
     *,
     patch: OrderedAtomPatch,
-    site: HydrogenResidueSite,
+    is_disulfide_bonded: bool,
     selected_hydrogen_names: frozenset[str] | None = None,
 ) -> tuple[list[str], CoordinateBlock]:
     """Return ordered sidechain hydrogens for a cysteine residue."""
 
     atom_coordinates = patch.position_map()
-    if site.is_disulfide_bonded() or (
+    if is_disulfide_bonded or (
         selected_hydrogen_names is not None and "HG" not in selected_hydrogen_names
     ):
         return evaluate_plan(DISULFIDE_CYSTEINE_PLAN, atom_coordinates)
@@ -182,13 +238,6 @@ def cysteine_sidechain_hydrogens(
         atom_coordinates["CB"],
         atom_coordinates["CA"],
     )
-    search = ROTATABLE_HYDROGEN_SPECS[RotatableHydrogenKind.CYS].search(
-        outer_anchor=atom_coordinates["CA"],
-        inner_anchor=atom_coordinates["CB"],
-        donor=atom_coordinates["SG"],
-        hydrogen=hydrogen,
-    )
-    optimized = search.optimized_coordinate(site.rotatable_environment)
     return ["HA", "HB1", "HB2", "HG"], [
         TetrahedralCenter(
             atom_coordinates["CB"],
@@ -200,14 +249,13 @@ def cysteine_sidechain_hydrogens(
             atom_coordinates["SG"],
             atom_coordinates["CB"],
         ).pair(),
-        optimized,
+        hydrogen,
     ]
 
 
 def serine_sidechain_hydrogens(
     *,
     patch: OrderedAtomPatch,
-    site: HydrogenResidueSite,
 ) -> tuple[list[str], CoordinateBlock]:
     """Return ordered sidechain hydrogens for serine."""
 
@@ -217,13 +265,6 @@ def serine_sidechain_hydrogens(
         atom_coordinates["CB"],
         atom_coordinates["CA"],
     )
-    search = ROTATABLE_HYDROGEN_SPECS[RotatableHydrogenKind.SER].search(
-        outer_anchor=atom_coordinates["CA"],
-        inner_anchor=atom_coordinates["CB"],
-        donor=atom_coordinates["OG"],
-        hydrogen=initial_hydrogen,
-    )
-    optimized = search.optimized_coordinate(site.rotatable_environment)
     hb1, hb2 = TetrahedralCenter(
         atom_coordinates["CA"],
         atom_coordinates["OG"],
@@ -237,14 +278,13 @@ def serine_sidechain_hydrogens(
         ).remaining(),
         hb1,
         hb2,
-        optimized,
+        initial_hydrogen,
     ]
 
 
 def threonine_sidechain_hydrogens(
     *,
     patch: OrderedAtomPatch,
-    site: HydrogenResidueSite,
 ) -> tuple[list[str], CoordinateBlock]:
     """Return ordered sidechain hydrogens for threonine."""
 
@@ -254,15 +294,8 @@ def threonine_sidechain_hydrogens(
         atom_coordinates["CB"],
         atom_coordinates["CG2"],
     )
-    search = ROTATABLE_HYDROGEN_SPECS[RotatableHydrogenKind.THR].search(
-        outer_anchor=atom_coordinates["CA"],
-        inner_anchor=atom_coordinates["CB"],
-        donor=atom_coordinates["OG1"],
-        hydrogen=initial_hydrogen,
-    )
-    optimized = search.optimized_coordinate(site.rotatable_environment)
     return ["HG1", "HA", "HB", "1HG2", "2HG2", "3HG2"], [
-        optimized,
+        initial_hydrogen,
         TetrahedralCenter(
             atom_coordinates["CB"],
             atom_coordinates["N"],
@@ -306,7 +339,6 @@ def threonine_sidechain_hydrogens(
 def tyrosine_sidechain_hydrogens(
     *,
     patch: OrderedAtomPatch,
-    site: HydrogenResidueSite,
 ) -> tuple[list[str], CoordinateBlock]:
     """Return ordered sidechain hydrogens for tyrosine."""
 
@@ -316,13 +348,6 @@ def tyrosine_sidechain_hydrogens(
         atom_coordinates["CZ"],
         atom_coordinates["CE2"],
     )
-    search = ROTATABLE_HYDROGEN_SPECS[RotatableHydrogenKind.TYR].search(
-        outer_anchor=atom_coordinates["CE2"],
-        inner_anchor=atom_coordinates["CZ"],
-        donor=atom_coordinates["OH"],
-        hydrogen=initial_hydrogen,
-    )
-    optimized = search.optimized_coordinate(site.rotatable_environment)
     hb1, hb2 = TetrahedralCenter(
         atom_coordinates["CA"],
         atom_coordinates["CG"],
@@ -364,7 +389,7 @@ def tyrosine_sidechain_hydrogens(
         ).projected(
             bond_length=1.08,
         ),
-        optimized,
+        initial_hydrogen,
     ]
 
 

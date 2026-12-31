@@ -555,7 +555,6 @@ def test_stationary_h_is_not_an_observed_direction_by_default(
         held = stationary_hydrogens(
             s,
             PolarContactChemistry(s.constitution, s.topology, lib),
-            frozenset((db.residue_id,)),
             frozenset(),
             {},
         )

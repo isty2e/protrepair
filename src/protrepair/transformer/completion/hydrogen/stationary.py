@@ -1,12 +1,12 @@
 """Stationary H inputs to fixed-template placement on the current scaffold."""
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 
 from protrepair.chemistry.polar_contacts import PolarContactChemistry
 from protrepair.geometry import Vec3
 from protrepair.structure.aggregate import ProteinStructure
 from protrepair.structure.backbone_availability import current_positions
-from protrepair.structure.labels import AtomRef, ResidueId
+from protrepair.structure.labels import AtomRef
 from protrepair.structure.positions import PositionEvidence
 from protrepair.transformer.polymer_microstate import MicrostateHydrogenPlacement
 
@@ -27,11 +27,10 @@ def _confirmed(
 def stationary_hydrogens(
     structure: ProteinStructure,
     chemistry: PolarContactChemistry,
-    targets: frozenset[ResidueId],
-    rebuilding: frozenset[ResidueId],
+    displaced: Collection[AtomRef],
     settled: Mapping[AtomRef, MicrostateHydrogenPlacement],
 ) -> tuple[Vec3, ...]:
-    """Select obstacles before the fixed-template H pass.
+    """Select retained obstacles after the fixed-template writes are known.
 
     Parameters
     ----------
@@ -39,8 +38,8 @@ def stationary_hydrogens(
         Current scaffold after both microstate passes.
     chemistry : PolarContactChemistry
         Resolved H attachments on this scaffold, including other chains.
-    targets, rebuilding : frozenset[ResidueId]
-        Actual H targets and the subset whose fixed H will be replaced.
+    displaced : Collection[AtomRef]
+        Existing sites removed or repositioned by successful patches.
     settled : Mapping
         Microstate placements from this call only.
 
@@ -58,8 +57,7 @@ def stationary_hydrogens(
         held = current_positions(structure, rid)
         for name, parent in anchors.items():
             ref = AtomRef(rid, name)
-            entry = settled.get(ref)
-            if entry is None and rid in targets and rid in rebuilding:
+            if ref in displaced:
                 continue
             point = held.read(name)
             anchor = held.read(parent)
@@ -70,6 +68,6 @@ def stationary_hydrogens(
                 or not anchor.finite_point()
             ):
                 continue
-            if _confirmed(point, entry):
+            if _confirmed(point, settled.get(ref)):
                 sites.append(point.geometry.position)
     return tuple(sites)
