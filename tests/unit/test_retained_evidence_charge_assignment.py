@@ -21,7 +21,7 @@ from protrepair.chemistry import (
     ComponentLibrary,
     ResidueTemplate,
 )
-from protrepair.diagnostics.kinds import ValidationIssueKind
+from protrepair.diagnostics.kinds import IssueSeverity, ValidationIssueKind
 from protrepair.geometry import Vec3
 from protrepair.io import read_structure_string, write_structure_string
 from protrepair.sources.chemistry import RetainedNonPolymerChemistryOverride
@@ -376,6 +376,46 @@ def test_public_workflow_realizes_selected_neutrality_independent_of_smiles_orde
     for name in ("C1", "O1"):
         index = result.structure.constitution.atom_index(AtomRef(LIGAND_ID, name))
         assert result.structure.topology.formal_charge(index) == 0
+
+
+@pytest.mark.parametrize(("smiles", "expected"), (("CO", 0), ("C[O-]", -1)))
+def test_workflow_reports_only_new_assignments_on_ambiguous_atoms(
+    smiles: str, expected: int
+) -> None:
+    pdb = write_structure_string(_methanol(), FileFormat.PDB)
+    oxygen = next(row for row in pdb.splitlines() if row[12:16].strip() == "O1")
+    neutral = oxygen[:6] + "    3" + oxygen[11:78] + "0+"
+    source = read_structure_string(
+        pdb.replace(oxygen, oxygen + "\n" + neutral), FileFormat.PDB
+    )
+    ingress = ingress_options(
+        ligand_policy=LigandPolicy.KEEP,
+        retained_non_polymer_chemistry_overrides=(
+            RetainedNonPolymerChemistryOverride(LIGAND_ID, smiles, ("C1", "O1")),
+        ),
+    )
+    goals = heavy_atom_completion_goals(HydrogenCoverageState.COMPLETE)
+    result = process_structure(source, ingress=ingress, requested_goals=goals)
+    assert result.requested_goals_fully_satisfied()
+    ref = AtomRef(LIGAND_ID, "O1")
+    index = result.structure.constitution.atom_index(ref)
+    assert result.structure.topology.formal_charge(index) == expected
+    observation = result.structure.provenance.ingress.observation
+    assert observation is not None and observation.ambiguous_formal_charges == {ref}
+    assert observation.formal_charge(ref) is None
+
+    kind = ValidationIssueKind.AMBIGUOUS_SOURCE_CHARGE_ASSIGNED
+    (notice,) = (issue for issue in result.issues if issue.kind is kind)
+    assert notice.severity is IssueSeverity.INFO
+    assert notice.residue_id == LIGAND_ID and notice.atom_names == ("O1",)
+    assert result.branch_report is not None
+    assert (
+        result.branch_report.preferred_outcome().branch_quality_score.issue_count == 0
+    )
+    repeated = process_structure(
+        result.structure, ingress=ingress, requested_goals=goals
+    )
+    assert not any(issue.kind is kind for issue in repeated.issues)
 
 
 def test_neutral_template_accepts_unknown_but_not_conflicting_charge() -> None:

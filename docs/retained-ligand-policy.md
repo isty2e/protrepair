@@ -654,7 +654,8 @@ Selected chemistry includes formal-charge requirements as well as bonds and H
 inventory. Preparation checks those requirements before publishing a residue's
 changes. A known input charge that disagrees with the selected chemistry leaves
 the residue unchanged with a diagnostic; an unspecified charge is not evidence
-of neutrality.
+of neutrality. If matching input rows disagree on whether zero was
+declared, the workflow [reports any new assignment](ingress-policy.md#original-chemistry-observations).
 
 An explicit mapped SMILES supplies the heavy atoms' formal charges, including
 zero. Successful preparation writes missing assignments into canonical topology,

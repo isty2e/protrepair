@@ -271,6 +271,13 @@ selected atom. The topology leaves its charge unset and the source
 observation lists it in `ambiguous_formal_charges`. Two blank charges
 leave it off that list; two explicit zeros establish neutrality.
 
+When a run fills an unset charge at one of these ambiguous sites,
+`process_structure` adds an `AMBIGUOUS_SOURCE_CHARGE_ASSIGNED` info
+issue to the final result. It names the atom and reports the assigned
+charge, including zero. The notice does not affect branch ranking.
+Passing the result back in with that charge still assigned does not
+repeat the notice.
+
 Missing source hydrogens do not show that a residue is neutral or
 deprotonated. Connections and their reported semantics are evidence,
 not a guarantee that the source chemistry is valid.

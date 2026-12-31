@@ -459,7 +459,7 @@ Such requests report `UNSUPPORTED`; use a whole-structure H goal instead.
 | --- | --- |
 | `structure` | Preferred final canonical structure |
 | `repairs` | Ordered repair events applied to the selected result |
-| `issues` | Structured warnings and errors |
+| `issues` | Informational notices, warnings and errors |
 | `validation_report` | [Final polymer geometry checks](#final-geometry-checks), including measurement gaps |
 | `analyses` | Optional `AnalysisBundle` |
 | `requested_goal_report` | Per-goal outcomes; `process_structure()` returns an empty report when no goals were requested |
@@ -471,6 +471,10 @@ Useful methods include `has_errors()`, `has_warnings()`, `repair_count()`,
 `error_count()`, `warning_count()`, `issue_count()`,
 `requested_goal_completion_verdict()`, and
 `requested_goals_fully_satisfied()`.
+
+`issue_count()` includes informational notices such as an
+[assignment at a site with ambiguous input charge](ingress-policy.md#original-chemistry-observations).
+Use `has_warnings()` and `has_errors()` to check those severities separately.
 
 During local refinement, `HYDROGEN_REPOSITIONED` identifies a supplied
 zero-occupancy H, D or T placed while [restoring a branch](concepts.md).

@@ -89,6 +89,31 @@ def test_site_only_request_needs_no_global_goal_or_terminal_oxygen():
     assert again is not None and again.outcomes[0].status.value == "already_satisfied"
 
 
+def test_ambiguous_source_charge_notice_follows_the_selected_site_outcome():
+    pdb = write_structure_string(_asp(), FileFormat.PDB)
+    oxygen = next(
+        row
+        for row in pdb.splitlines()
+        if row[12:16].strip() == "OD2" and int(row[22:26]) == ASP.seq_num
+    )
+    neutral = oxygen[:6] + "99999" + oxygen[11:78] + "0+"
+    source = read_structure_string(
+        pdb.replace(oxygen, oxygen + "\n" + neutral), FileFormat.PDB
+    )
+    kind = ValidationIssueKind.AMBIGUOUS_SOURCE_CHARGE_ASSIGNED
+    ref = AtomRef(ASP, "OD2")
+    refused = _process(source, SiteProtonation(ASP, SIDE, site_charge=0))
+    index = refused.structure.constitution.atom_index(ref)
+    assert refused.structure.topology.formal_charge(index) is None
+    assert not any(issue.kind is kind for issue in refused.issues)
+
+    applied = _process(source, SiteProtonation(ASP, SIDE, site_charge=-1))
+    index = applied.structure.constitution.atom_index(ref)
+    assert applied.structure.topology.formal_charge(index) == -1
+    (notice,) = (issue for issue in applied.issues if issue.kind is kind)
+    assert notice.residue_id == ASP and notice.atom_names == ("OD2",)
+
+
 def test_ambiguous_charge_stays_unmet_and_absent_sibling_does_not_abort():
     source = _asp()
     requests = (

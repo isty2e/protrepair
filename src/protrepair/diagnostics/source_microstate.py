@@ -15,9 +15,14 @@ from protrepair.diagnostics.events import ValidationIssue
 from protrepair.diagnostics.kinds import IssueSeverity, ValidationIssueKind
 from protrepair.errors import RdkitUnavailableError
 from protrepair.structure.aggregate import ProteinStructure
-from protrepair.structure.constitution import ResidueSite
+from protrepair.structure.constitution import (
+    AtomSite,
+    ResidueRole,
+    ResidueSite,
+    StructureConstitution,
+)
 from protrepair.structure.geometry import ResidueGeometry
-from protrepair.structure.slots import ResidueIndex
+from protrepair.structure.slots import AtomIndex, ResidueIndex
 
 
 class MicrostateStructuralRole(str, Enum):
@@ -757,4 +762,77 @@ def diagnose_source_microstate_contradictions(
         )
         if issue is not None:
             issues.append(issue)
+    return tuple(issues)
+
+
+def _charge_site(
+    constitution: StructureConstitution, index: AtomIndex
+) -> tuple[str, ResidueRole, AtomSite]:
+    """Compare the chemistry at one atom reference across different slot layouts."""
+    residue = constitution.residue_index_for_atom_index(index)
+    return (
+        constitution.residue_site_at(residue).component_id,
+        constitution.role_at(residue),
+        constitution.atom_site_at(index),
+    )
+
+
+def diagnose_ambiguous_charge_assignments(
+    run_input: ProteinStructure, selected: ProteinStructure
+) -> tuple[ValidationIssue, ...]:
+    """Report new formal charges where source rows disagree on declaration.
+
+    Parameters
+    ----------
+    run_input : ProteinStructure
+        Normalized input, possibly carrying charges assigned by an earlier run.
+    selected : ProteinStructure
+        Final product after branch selection.
+
+    Returns
+    -------
+    tuple[ValidationIssue, ...]
+        One notice per matching site whose charge went from unset to assigned.
+    """
+    observation = run_input.provenance.ingress.observation
+    if observation is None or not observation.ambiguous_formal_charges:
+        return ()
+
+    issues = []
+    for ref in sorted(observation.ambiguous_formal_charges):
+        if any(
+            pose.provenance.local_chemistry_observation(ref.residue_id)
+            is not observation
+            for pose in (run_input, selected)
+        ):
+            continue
+        before = run_input.constitution.resolve_atom_index(ref)
+        after = selected.constitution.resolve_atom_index(ref)
+        if before is None or after is None:
+            continue
+        charge = selected.topology.formal_charge(after)
+        if charge is None or run_input.topology.formal_charge(before) is not None:
+            continue
+
+        source = observation.constitution
+        site = _charge_site(source, source.atom_index(ref))
+        if not (
+            _charge_site(run_input.constitution, before)
+            == site
+            == _charge_site(selected.constitution, after)
+        ):
+            continue
+        issues.append(
+            ValidationIssue.for_residue(
+                kind=ValidationIssueKind.AMBIGUOUS_SOURCE_CHARGE_ASSIGNED,
+                severity=IssueSeverity.INFO,
+                residue_id=ref.residue_id,
+                component_id=site[0],
+                atom_names=(ref.atom_name,),
+                message=(
+                    f"{ref.display_token()}: matching input rows mix explicit zero "
+                    f"and unspecified charge; the workflow assigned formal charge {charge}"
+                ),
+            )
+        )
     return tuple(issues)
