@@ -22,7 +22,7 @@ from protrepair.scope import WholeStructureScope
 from protrepair.state import ClashObservationMode, HydrogenCoverageState
 from protrepair.state.chemistry_observation import StructureChemistryObservation
 from protrepair.structure.labels import AtomRef, ResidueId
-from protrepair.structure.provenance import FileFormat
+from protrepair.structure.provenance import FileFormat, PolymerComponentChange
 from protrepair.transformer.completion.hydrogen.protonation import (
     histidine_microstate_requests,
 )
@@ -273,6 +273,42 @@ def test_site_request_changes_the_hydrogen_inventory_used_for_contacts():
         assert charged == StructureChemistryObservation(source).interaction_facts
 
     assert observation.interaction_facts == before
+
+
+@pytest.mark.parametrize("reverse", (False, True))
+def test_h_coverage_rechecks_each_bound_site_after_equal_substitutions(reverse):
+    second = ResidueId("A", 44)
+    source = _his(two=True)
+
+    def restored():
+        # Two independent substitutions away from HIS and back to HIS.
+        change = PolymerComponentChange(second, "HIS", "HIS", replaced_chemistry=True)
+        provenance = replace(source.provenance, polymer_component_changes=(change,))
+        return process_structure(
+            source.with_provenance(provenance), requested_goals=H_GOAL
+        ).structure
+
+    bound, other = restored(), restored()
+    assert bound == other
+    requests = (
+        SiteProtonation(HIS, SIDE, site_charge=0, parent_hydrogens={"NE2": 1}),
+        SiteProtonation(second, SIDE, site_charge=1),
+    )
+    first, last = (other, bound) if reverse else (bound, other)
+
+    def coverage(observation):
+        return observation.whole_structure_facts()[1].hydrogen_coverage_state
+
+    with site_protonation_run(BoundSiteProtonations.bind(bound, requests)):
+        observed = StructureChemistryObservation(first)
+        cold = observed.for_structure(last)
+        expected = coverage(StructureChemistryObservation(last))
+        assert expected is (
+            HydrogenCoverageState.PARTIAL if reverse else HydrogenCoverageState.COMPLETE
+        )
+        assert coverage(cold) is expected
+        assert coverage(observed) is not expected
+        assert coverage(observed.for_structure(last)) is expected
 
 
 @pytest.mark.parametrize("whole_structure", (True, False), ids=("goal", "prerequisite"))
