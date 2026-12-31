@@ -44,7 +44,7 @@ versions of one object.
 | Diagnostics | Identify the affected terms, explain findings and retain the supporting observations and gaps | A bonded path explains a close pair. Its length remains measurable even when the pair leaves the search radius. |
 | Observed state | The answer on **one axis at one scope**, under the axis's stated criteria | Polymer-local terms can be within tolerance while the junction is ungraded. |
 | Workflow | Establish authority from the request, supply evidence to policy and carry out its decisions | A request to complete H does not authorize moving the sugar. |
-| Execution | Attempt an authorized operation and return a candidate or a failure | A minimizer can converge on a candidate the workflow rejects. |
+| Execution | Report proposals, screening evidence and why execution stopped | A solver can offer a pose before a later step fails. |
 | Reporting | Present selected evidence, attempts and decisions | The report can explain the rejection without returning the candidate's coordinates. |
 
 ### Who decides?
@@ -66,12 +66,15 @@ when a rule changes:
   same finding might warrant a warning in a report and prevent a proposed
   edit. Neither response changes the finding.
 
-This applies before selection too. Search policy determines which
-alternatives to spend trials on, when to retry and when to stop.
-Admission policy decides which results can compete. Preference policy
-orders those results and settles ties. Admitting a candidate need not
-end the search. These rules can be separate functions. Each caller
-needs only the rules for its decisions.
+This applies before selection too. Search policy chooses targets and
+alternatives and decides when to retry or stop. Edit policy determines
+whether to grant a [scope](atom-completion-transitions.md#operation-and-scope)
+for those targets. A blocked request can guide search without starting a trial.
+[Checkpoint policy](#checks-on-a-candidate) determines whether a trial
+can proceed to its next step. Admission policy decides which finished
+results can compete. Preference policy orders those results and settles
+ties. Admitting a candidate need not end the search. Each caller needs
+only the rules for its decisions.
 
 Execution enforces the authorized edits and reports what it could
 compute. A solver that cannot evaluate a step reports that limitation.
@@ -242,8 +245,10 @@ implementation need not store a row for every atom pair.
 
 ```text
 Snapshot   = { atoms: Constitution, bonds: Topology[atoms], pose: Geometry[atoms],
-               provenance: Provenance, blueprint: Optional Blueprint }
-Transition = { input: Snapshot, parent: Snapshot, candidate: Snapshot, authority: EditScope }
+               atomEvidence: AtomEvidence[atoms], provenance: Provenance,
+               blueprint: Optional Blueprint }
+Transition = { scope: EditScope, candidate: Snapshot,
+               edits: EditAccount[scope, candidate] }
 Readback   = { source: Snapshot, profile: FileProfile, observed: Graph, mapping: Correspondence }
 
 Binding[v]     = Subject[v] * Context[v] * Profile[v]
@@ -260,12 +265,34 @@ Slot[v]        = Pending | Result[v]
 Assessment     = product of Result[v] once every requested check has a result
 ```
 
-The constitution fixes the address space for both topology and coordinates.
+The constitution fixes the address space for topology, coordinates and
+[current atom evidence](atom-completion-transitions.md#python-representation).
+The transition is the assembled candidate for one trial. Its
+[scope](atom-completion-transitions.md#operation-and-scope) identifies
+the operation, so `input`, `parent` and their correspondence have one
+owner. Its [account](atom-completion-transitions.md#the-edit-account)
+binds the selected writes to that parent and candidate. Two transitions
+can end at the same coordinates with different writes.
+
+The observation in provenance has its own address space.
+[Record ownership](atom-completion-transitions.md#which-record-supplied-this-atom)
+connects its slots to input declarations. Enumerating all selected
+atoms does not establish coverage of discarded alternatives.
+[Filtering the observation](atom-completion-transitions.md#when-source-rows-change)
+can reindex evidence without replacing the atoms it describes.
+The [atom completion model](atom-completion-transitions.md#occupancy-b-factor-and-altloc)
+distinguishes a field carried by a snapshot from its source evidence
+and from a value chosen for a particular use. Checking a file by reading
+it back leaves the snapshot unchanged. Starting a new run from the file
+loses the previous run's local creation evidence. A number in the file
+alone cannot tell the reader whether the writer supplied a default.
+
 The context binds the evidence available to this evaluation, including
 branch-specific coordinate availability and the selected chemistry. The
-profile identifies the query and any assessment rule. An evaluation can
-hold the binding once for its reports. Equal readings do not make two
-bindings interchangeable. If a prerequisite is missing, keep the request
+profile identifies the query, [operand roles](atom-completion-transitions.md#what-can-a-position-establish)
+and any assessment rule. An evaluation can share one binding across
+reports. Equal readings do not make two bindings interchangeable.
+If a prerequisite is missing, keep the request
 and the cause instead of fabricating a binding. An exception that
 propagates out of the check is a failed attempt, not an empty examination.
 
@@ -282,7 +309,7 @@ an examination:
 check          subject      profile       key          evidence
 length         Snapshot     BondProfile   BondKey      Distance
 steric         Snapshot     VdwProfile    PairKey      SeparationAndOverlap
-waterChange    Transition   WaterPolicy   WaterKey     ChangeEvidence
+waterChange    Interval     WaterPolicy   WaterKey     ChangeEvidence
 readability    Snapshot     FileProfile   ModelKey     ReaderOutcome
 edgeFidelity   Readback     EdgeSpec      MappedPair   EdgeComparison
 ```
@@ -299,9 +326,10 @@ for its subject. An unrequested check has no slot. Derive the private
 | `Unavailable(cause)` | `UNAVAILABLE` | The check could not run for these inputs. The cause identifies the unmet prerequisite. |
 | `Examined(...)` | `EXAMINED` | The check ran. Its coverage and item results determine what can be concluded. |
 
-`Pending` belongs to the workflow, never to a completed diagnostic result.
-If the workflow stops early, distinguish the checks still pending from
-those that returned `Unavailable`. Keep the stop reason with the workflow.
+`Pending` means **no answer**, not **never called**. The workflow
+records [which calls ran](#checks-on-a-candidate) separately. A failed
+call supplies no diagnostic result.
+
 A reader that rejects a file has examined it. A request for edge fidelity
 can then return `Unavailable` before a `Readback` subject can be built.
 A missing reader prevents both checks.
@@ -354,6 +382,116 @@ To distinguish those cases, the consumer also needs the selected domain
 and evidence that some pair was eligible. A claim about a fully
 hydrogenated structure also needs independent H inventory evidence.
 
+### Checks on a candidate
+
+Specify **when** to check a subject separately from **whether** the
+result blocks a repair. For example, a water comparison after H
+orientation needs the scaffold at the start of that H pass. A final
+comparison after cleanup needs the parent of the entire operation.
+Neither comparison uses the unturned H positions as its baseline.
+
+```text
+CheckRequest = { check: v, subject: SubjectSpec[v], profile: Profile[v] }
+SubjectSpec  = At(point) | Change(i,j) | ReadAt(point, file_profile)
+Point        = RunInput | After(batch count on this path)
+Interval     = { scope: EditScope, prefix: Prefix through j, start: i,
+                 entry: Snapshot, exit: Snapshot }
+Evaluation[X] = { owner: X, requests: Set CheckRequest,
+                  obligations: (use of an applicable requirement) -> Bound(nonempty requests) | Unreached,
+                  work: Sequence CheckWork }
+CheckWork    = Call(r in requests, Returned(Result[r.check]) | Halt)
+             | Prepare(prerequisite, dependents: nonempty subset of requests, Ready | Missing(cause) | Halt)
+             | Reuse(r in requests, earlier returned call)
+Halt         = Failed(error) | Stopped(reason)
+Checkpoint   = { phase: Phase, evaluation: Evaluation[Trial], rule: CheckpointPolicy,
+                 result: Proceed | Stop(nonempty reasons) }
+Admission    = { evaluation: Evaluation[Transition], rule: AdmissionPolicy,
+                 decision: Decision }
+Decision     = Admit | Refuse(nonempty reasons) | Withhold(nonempty gaps)
+Selection    = KeepParent(operation) | Choose(admission with decision Admit)
+```
+
+The owner fixes the [path](atom-completion-transitions.md#the-edit-account).
+A trial describes the steps taken so far, even if it stops early.
+A transition closes one such path with outcomes for every target.
+For n batches, `After(0)` is S and `After(n)` is the trial's current
+snapshot or the transition's T.
+`At` selects a snapshot. `ReadAt` needs its readback under the file
+profile. `Change(i,j)` binds an interval with `0 <= i <= j <= n`.
+Bind the actual snapshots after i and j batches while both are live.
+Compare them using just the intervening matches. Recover I and its
+matches to the entry from the operation and the prefix through i.
+An interval has no separate edit authority.
+
+Both ends of `Change` must lie on one path. The
+[contact fit and a competing H orientation](atom-completion-transitions.md#alternative-turns-from-one-parent)
+share the unturned scaffold. Neither follows the other. Check each
+against its own required baselines. A [turn comparison](atom-completion-transitions.md#alternative-turns-from-one-parent)
+scores alternatives in one pocket. It is neither an interval between
+siblings nor a check authorizing the winning turn.
+
+The phase says which stage the operation reached. For example, H
+orientation can finish without a turn, at the same batch count as H
+addition. Stopping before orientation supplies no such checkpoint.
+On reaching the stage, resolve its requirements and diagnostics to
+requests before inspecting the results. A report and a guard can
+interpret the same answer differently. Allocate a slot even if a
+prerequisite is missing.
+
+The evaluator records work in execution order. Within one evaluation
+each request has at most one `Call` or `Reuse`, never both. Derive its
+slot from a returned or reused answer; otherwise it stays `Pending`.
+Retrying an interrupted call starts another evaluation, even on the
+same path.
+
+Record shared preparation once with its actual dependents. Work
+inside a single call belongs to that call. `Prepare` alone fills no
+slots. For example, a reader lookup can establish `Missing` without
+raising. A `Call` to the check evaluator can then return `Unavailable`
+without invoking the reader. If search stops before evaluating a
+second request, that slot stays pending even if it needs the same reader.
+
+For example, request heavy-only and H-inclusive steric checks. If the
+first call raises on an unknown radius, record which profile ran. Neither
+slot has an answer. If preparing a shared radius table raised instead,
+record the preparation once with both dependents. Neither check ran.
+If both returned answers before a decision rule failed, keep both
+answers. The rule failed, not either check.
+
+`Proceed` requires the proofs specified by the checkpoint policy.
+It lets this path continue without granting permission to publish.
+`Stop` ends this attempt before `finish`. Retain its
+[feedback](atom-completion-transitions.md#feedback-to-search) before
+releasing the trial. A failed H check on a discarded extension can
+explain an incomplete target on the retained scaffold. It cannot
+serve as a result on that scaffold.
+
+At a checkpoint, bind only the requirements due there. At completion,
+account for every requirement that applies to the selected scope,
+writes and outcomes. For each use, `Bound` refers to requests in this
+evaluation. If a required stage never ran on this path, `Unreached`
+records a missing proof. A check on identical XYZ cannot supply it.
+An advisory diagnostic can have a slot without serving any obligation.
+
+Carry a check's answer forward only for the same request on a shared
+prefix with the same scope, context, prerequisites and profile. Cite
+the original return, even after several uses. This requires the full
+answer while it is live. A reuse incurs no new check call. The checkpoint
+decision itself never carries over. Check the endpoint on T. Release
+intermediate snapshots after their last dependent calculation or report.
+
+Admission policy reads the actual write permissions, the obligations
+for this scope and the assessment. A known violation of a required
+condition refuses the candidate. Otherwise a missing required proof
+withholds it. Retain **both** findings and gaps in the assessment even
+when one decides the outcome. An advisory finding alone does neither.
+A pending required check cannot support admission. Keep a stopped
+evaluation or an execution failure distinct from a completed assessment.
+Preference policy compares only admitted alternatives and can keep
+the parent. Search policy can use a refusal or a gap when deciding
+what to try next. Each retained branch has its own selection. Neither
+selection nor a repair event follows from `Admit` alone.
+
 ### Repeated evaluations
 
 Diagnostics observe a subject and assess the evidence. The
@@ -367,6 +505,10 @@ to do next. A missing verdict alone cannot tell it which step to repeat.
 | A query domain, chemistry binding or usable site set | Recheck eligibility and coverage. Reuse only evidence sufficient for the new question. A wider cutoff can require a new search. |
 | A missing prerequisite became available | Evaluate the affected check with the new evidence. Retain the previous result on its original inputs. |
 | A repair changed the structure | Evaluate the new candidate on its own snapshot. Recompute affected paths, measurements and grades. |
+
+In particular, a [shared rigid motion](atom-completion-transitions.md#coordinate-changes)
+establishes how coordinates were obtained. Recheck the stored positions
+even for an internal distance. Rounding can change its grade.
 
 The workflow has its own state. A [rejected bonded repair](../../src/protrepair/workflow/engine/runtime.py)
 can keep the parent structure and consume a search node. The planner
@@ -386,6 +528,79 @@ from that branch's parent and assess its own candidate.
 
 See [workflow observations](workflow-observations.md) for how the planner
 checks orientation and when a new measurement is necessary.
+
+### Which equality does the caller need?
+
+| Question | Compare | What agreement establishes |
+| --- | --- | --- |
+| Can the next batch read this result? | The trial's scope, selected prefix and **same intermediate snapshot** | The edits join on the same occurrences, including their evidence. |
+| Did reversing independent contributions change the product? | Match the selected roles. Compare the atom inventory, isotope, XYZ, carried fields, field bindings, pose bases, creation evidence and charges by atom. Compare edges by mapped endpoints and attributes, plus the relevant sequence and chemical decisions. | These observations agree regardless of slot order. This says nothing about the path taken or a consumer that observes order. |
+| Should the planner suppress an action? | The proposed action and the [attempt](../../src/protrepair/workflow/planning/action/attempt.py) under the action's reapplication rule | This particular proposal is blocked or remains available on this branch. |
+
+Resolve a source handle in its own declaration table before comparing
+evidence across reads. Use the established site correspondence and the
+declarations it exposes. An equal ordinal proves nothing. Preserve
+unresolved comparisons rather than pairing by row order.
+
+For example, [applying lysine patches](../../src/protrepair/transformer/polymer_microstate.py)
+for the side chain and backbone N in opposite orders can place `H`
+before or after `HZ1`, `HZ2`, `HZ3` in the atom array. The current
+[H action](../../src/protrepair/workflow/actions/hydrogen_completion.py)
+uses the ordered structure as its reapplication context.
+
+To test whether order matters, use ATOM rows A:3-13 of
+[1UBQ](../../tests/fixtures/pdb/span-reconstruction/1ubq.pdb), request
+complete H coverage and apply terminal augmentation first. Prepare
+two inputs with equal atoms and bonds by name. Record an H attempt
+on one, then ask the planner about each. Reverse the roles. In both
+controls below, the attempt blocks only its own order. Execute the
+same proposed H action separately on both inputs without suppression:
+
+- Reverse the two patches at LYS A:6. The resulting atom fields and
+  bonds still agree by name, as do the repair events and issues.
+- Instead, set occupancies to 1 and B factors to 10 before ingress,
+  except for ILE A:3 CG2 with occupancy 0.43. After terminal augmentation,
+  move CG2 to the first residue-local slot in just one copy. Ten new H
+  atoms take different occupancies at identical XYZ. Repeating with
+  THR A:7 OG1 instead of ILE A:3 CG2 changes six.
+  Varying just the B factor (17 instead of 10) changes that field on
+  the same sites. With uniform fields neither difference occurs.
+
+The second control exposes the [first-atom copy](../../src/protrepair/transformer/completion/shared/patch.py).
+Ignoring slot order in the retry key now would hide an observable
+difference. In [refinement preparation](atom-completion-transitions.md#what-does-a-reader-need-at-the-point-of-use)
+the copy can even change which atoms survive. These paired attempts
+test the decision directly; they do not establish that a workflow
+normally visits both orders.
+
+Keep the [run bindings](../../src/protrepair/workflow/engine/processing.py)
+fixed for a retry. Switching the backbone binding can change the
+[stationary H list](atom-completion-transitions.md#what-does-a-reader-need-at-the-point-of-use),
+but each [workflow run](../../src/protrepair/workflow/engine/runtime.py)
+starts with new planner memory. Carrying an attempt across runs would
+test a different lifetime.
+
+The [planner](../../src/protrepair/workflow/planning/planner.py)
+records an attempted action even if the operation publishes no edits.
+Read the existing attempt fields as follows:
+
+```text
+Attempt  = { action: Transformer, evidence: HistoryOnly | On(input) | Bonded(input, feedback) }
+Feedback = { failure: Optional Reason, coupled_atoms: Sequence AtomRef, residual_focus: Bool }
+```
+
+Compare the action first. A matching branch-only action needs no
+structure comparison. `HistoryOnly` cannot prove equal input for an
+input-sensitive action. For `On`, compare the retained input with the
+action's current reapplication context. Bonded feedback requires the
+actual input: a refusal blocks that input only, while feedback without
+a failure blocks the matching action on the branch.
+
+During comparison, preserve the live order and record the planner's
+answer separately. Changing the retry key requires showing that the
+omitted distinctions cannot affect the [next operation](#can-we-update-the-summary)
+under the chosen rule. Per-atom agreement alone does not justify
+changing structure equality or sorting all producers.
 
 ## First application: a link across a residue boundary
 
@@ -788,15 +1003,39 @@ Use the baselines required by the operation, as the
 [stationary-water guard](../../src/protrepair/diagnostics/water_contacts.py)
 already does. An omission at ingress is a separate observation.
 
+The workflow binds the edit scope to one operation on this input and
+parent. The edit account describes what the operation proposes, including
+site correspondence, unresolved matches, coordinate and field writes,
+and chemical edits. Compare it with the parent and candidate to catch
+undeclared changes. A refit that lands on the old coordinates still counts
+as a placement. Check its declared scope and resulting evidence before
+reducing the result to a list of moved atoms. A coordinate-only operation
+can change the basis of a position without changing a field binding or
+granting creation credit.
+
+Keep each result bound to its [subject](#a-small-algebra-for-the-results),
+context and criteria. A stationary water clash can be milder in the
+candidate than in the parent but worse than at the start of the run.
+Measure the separation on each snapshot and compare the same pair
+against both baselines on the transition. Passing that check cannot
+authorize moving a protected atom. If the file reader fails, the
+requested edge comparison on the readback is unavailable. The contact
+measurements still stand.
+
 1. Fix the requested domain, protected facts and authorized changes from
-   the request and selected chemistry **before** comparing candidates. An
+   the request, selected chemistry and applicable policy **before** generating
+   candidates. Check the proposed edits against those limits. An
    authorized substitution can retire a role. A missing atom alone cannot.
 2. Within a snapshot, use canonical atom references, not array indices.
    Across snapshots, use the operation's retained, removed and added atoms,
    selected alternatives, isotope identity and [recorded substitutions](../../src/protrepair/structure/provenance.py).
    A coordinate-only edit retains an occurrence. Removing and regenerating
-   an H retires one and introduces another, even with the same name. If the
-   edit and provenance cannot establish continuity, leave the match unresolved.
+   an H retires one and introduces another, even with the same name.
+   For input-relative checks, include the input-to-parent correspondence
+   in the account. Compose it with the parent-to-candidate matches.
+   A known replacement breaks continuity. If the correspondence is
+   unknown, keep the match unresolved. Uncertainty about a field on
+   an unchanged atom need not prevent matching that atom.
 3. Compare the union of required, baseline and candidate keys. Separate
    retained, intentionally retired, lost, introduced and unresolved matches.
    An atom disappearing from the candidate does not zero the old excess.
@@ -805,15 +1044,14 @@ already does. An omission at ingress is a separate observation.
    reference and grading policy. Keep changes of reference, capability or
    coverage separate. Do not subtract the counts of unmatched findings.
 
-The [atom completion proposal](atom-completion-transitions.md) applies
-these rules when a fitter temporarily omits an observed fragment or H.
-
-For short-range contacts use the union of the two searches' witnesses and
-test the corresponding keys in both poses. Distinguish a pair proved beyond
-the cutoff from a missing atom, a new exclusion or a skipped search. A changed
-topology, parent, donor position or report scope can change eligibility without
-moving either endpoint. Start with full recomputation as the comparison
-oracle. A local update must cover these dependencies as well as moved atoms.
+The [edit account](atom-completion-transitions.md#the-edit-account)
+binds each batch to the full structures on both sides, even if the
+fitter saw neither the fragment nor its H. Combine contributions to
+one batch before checking its coverage. Between batches, compose the
+[matches](atom-completion-transitions.md#atom-correspondence) through
+the same intermediate snapshot. Check the [assembled result](#checks-on-a-candidate)
+against its required baselines. A sequence of authorized writes can
+still leave an unacceptable product.
 
 If the caller also requests a chemical comparison, a transition can
 have these independent results:
@@ -830,6 +1068,35 @@ If a fixed observation moved without permission, the transition already
 violates custody. A chemical length threshold is unnecessary for that
 judgment. Conversely, permission to move an atom says nothing about the
 plausibility of the result.
+
+### Comparing contact coverage
+
+Report contacts on each pose under the requested profile. To measure
+change, match occurrences and compare like readings on the common
+domain. The profile can stay fixed while a particular pair changes
+eligibility.
+
+| Evidence for a pair | What follows? |
+| --- | --- |
+| Eligible and measured on both sides | Compare overlap under the same rule. |
+| A distance bound proves the old pair clear and a new reading shows a clash | Report a new clash. The bound need not determine the old distance or the size of the change. |
+| Excluded on one side, assessed on the other | Report the exclusion and the reading. There is no overlap delta under this profile. |
+| One endpoint added, removed or replaced | Check each incident pair on its own side. A replacement at the same address still breaks the match. |
+| Unresolved correspondence, blocked endpoint or incomplete search | Retain known findings and the gap. A missing result cannot establish clearance. |
+
+For example, [preparation](atom-completion-transitions.md#which-poses-can-a-local-preparation-reopen)
+can replace a placeholder position while preserving the H occurrence.
+A clash at the new position still counts against any requirement for
+a clear product. Excluding the old position gives no evidence of
+increased overlap or credit for clearing a clash. A rule asking
+only about comparable pairs cannot enforce a clear product by itself.
+
+For a sparse implementation, revisit the union of both searches'
+witnesses on both poses. Account separately for coverage and required
+pairs even if neither search returned a hit. A changed topology, parent,
+donor position or report scope can change eligibility without moving
+either endpoint. Compare against fresh full searches before reusing
+any local result.
 
 ### Readability and fidelity use different baselines
 
@@ -910,8 +1177,12 @@ while a caller or public contract needs it. Evaluate a new selection policy
 on its own merits, including cases where it picks a different structure.
 
 Bind connectivity to the constitution and topology, and any interpreted facts
-to their actual evidence and library. Bind measurements to the current pose,
-usable coordinates and query profile. A coordinate-only replacement can reuse
+to their actual evidence and library. A cache of evidence-dependent results
+must compare the applicable atom evidence even when the geometry and
+residue provenance agree. Bind source row references to the declaration
+table that issued them. Equal ordinals in different tables cannot justify
+reuse. Bind measurements to the current pose, usable coordinates and
+query profile. A coordinate-only replacement can reuse
 pure incidence but not measured angles, neighbor cells or donor geometry.
 Rebuild on a change of interpretation. Do not persist an exemption across
 packing, mutation, projection or re-entry merely because the atom names match.
@@ -927,7 +1198,10 @@ whether to cache anything else.
 
 | Perturbation | What must be distinguishable |
 | --- | --- |
-| Request a check, withhold a required reader, then supply one that rejects the file | Pending work, an unavailable check and a completed negative result. |
+| Request readability and edge fidelity. Withhold the reader, stop after one answer, then supply a reader that rejects the file. | First, one unavailable answer and one pending slot. Next, a negative readability result and no readback for edge fidelity. A failed lookup would establish no missing reader. |
+| Fail the first of two steric checks with the same exception in either order. Then fail their shared preparation instead. | The two pending slots agree in all three runs. The failed work and the requests never called differ. |
+| Stop after the first answer, during the second call or in the rule. Retry on the same path and reuse the first answer. | Identify the interruption and the original call. Only the retry can supply the new decision. Count each execution once. |
+| Compare an empty polymer scope to a complete peptide with no excesses. Repeat with one missing chain. | Empty, within tolerance and incomplete coverage survive reporting even with no outliers. |
 | Assess a distance without a reference, change a consumer fallback, then supply the reference | The fallback leaves the measurement and missing verdict unchanged. Only the new assessment can supply a grade. |
 | Set an arm length to zero, to the norm epsilon, then just above it | All three lengths are measurable. Only the third can support an angle. Both 0 and 180 degrees are valid readings. |
 | Make one outer atom unusable and the opposite arm degenerate | One missing endpoint, one measured short length and both reasons for the blocked angle survive together. |
@@ -939,9 +1213,11 @@ whether to cache anything else.
 | Select one endpoint, both endpoints, or only the middle atom | Compare touching results with the corresponding whole-report filter, including path witnesses. |
 | Hide a disconnected atom, then reveal it close to or far from the focus | The focused junction terms agree in all three cases. Only the positioned cases settle whether the atom is close. |
 | Retain a parent after a rejected attempt | Measurements on an unchanged binding agree. Attempt history and remaining budget can differ. |
+| Propose the same movement with and without permission to move that atom | The measurements agree. The unauthorized edit cannot pass even if every measurement improves. |
+| Keep the parent and candidate fixed. Change only the run input so the candidate worsens a water clash relative to that input | The parent comparison stays the same. The input comparison must expose the regression. |
 | Remove, reorder or replace an occurrence; change a target definition | No spurious improvement through loss of evidence, slot renumbering or a different reference. |
 | Reuse a prepared basis on another pose and then on a different graph | Pose-dependent answers agree with a fresh computation. Incompatible evidence must not be reused. |
-| Compare native projection, sanitized readback and mapped edges | A readable but disconnected graph and an unobserved profile remain distinct. |
+| Compare native projection, sanitized readback and mapped edges. Change only the file profile. | A readable but disconnected graph and an unobserved profile remain distinct. Neither projection nor readback changes the original snapshot. |
 
 For small graphs, compare the junction-first traversal with an independent
 oracle: for each pair, inspect the direct edge and every possible third atom.
