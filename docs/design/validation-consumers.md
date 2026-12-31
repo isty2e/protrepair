@@ -367,6 +367,27 @@ like terms under the same references across the product. Losing
 required evidence cannot clear a finding. An unchanged unrelated
 gap is not a new defect.
 
+**Reading a refusal.** Compare each trial with its step parent.
+[ProductTransitionFacts](../../src/protrepair/transformer/refinement/product_comparison.py)
+lets a caller revisit the reported pairs, outliers and coverage losses
+independently. Admission still stops at the first veto. That reason
+does not describe every defect or compare the trial with the run input.
+
+Resolving histidine chemistry can make a ring-angle restraint applicable
+without changing the angle. Check whether the same angle already fell
+outside the fallback limits. Compare deviations only under matching
+limits and grading bases. Keep the measured value separate from the
+reference: an angle can become undefined in the same step that removes
+its ESD. Verified bonded motion checks reference coverage separately,
+so its comparison omits those records rather than reporting that it
+found no references.
+
+A newly reported clash may involve an added atom, a previously excluded
+placeholder or a pair whose separation stayed constant. Report known
+exclusions and measure separation only on usable endpoints. A sparse
+report alone cannot explain why the pair was absent. The default rule
+still charges the new overlap against the trial.
+
 Joint preparation checks the assembled product for non-water
 no-CONECT readability. Local moves use the [parser comparison](../concepts.md):
 they must not introduce a failure, but can make progress when a

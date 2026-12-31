@@ -94,6 +94,7 @@ from protrepair.transformer.refinement.observations import (
     RefinementObservationQuery,
     refinement_focus_residue_ids,
 )
+from protrepair.transformer.refinement.product_comparison import ProductTransitionFacts
 from protrepair.transformer.refinement.spec import RepairRefinementSpec
 from protrepair.transformer.refinement.speculative_planning import (
     SpeculativeExecution,
@@ -475,12 +476,79 @@ def test_product_check_catches_an_h_pair_outside_the_ranking_focus() -> None:
         after.overlaps
         == ProductEvidence.observe(trial, library, query.restraint_library).overlaps
     )
-    assert product_regression(before, after)
+    reported = product_regression(before, after)
+    assert reported and "newly reported" in reported and "absent" not in reported
+    withheld = ProductEvidence.observe(
+        trial, library, query.restraint_library, placeholders=frozenset((left,))
+    )
+    assert not withheld.overlaps
+    both = replace(withheld, unavailable=frozenset((left,)))
+    endpoint = both.contact_geometry((left, right))
+    assert endpoint.unavailable == endpoint.placeholders == {left}
+    assert endpoint.distance is None
+    exposed = product_regression(withheld, after)
+    assert exposed and f"placeholder before: {left.display_token()}" in exposed
+    assert "worsened" not in exposed and "separation" not in exposed
+    assert "separation" in reported
+    unreported = replace(after, overlaps={})
+    stationary = product_regression(unreported, after)
+    assert stationary and "separation unchanged" in stationary
+    unavailable = replace(before, unavailable=frozenset((right,)))
+    restored = product_regression(unavailable, after)
+    assert restored and f"unavailable before: {right.display_token()}" in restored
+    partial, _ = _fragments(centers=(0.0, 10.0))
+    missing = ProductEvidence.observe(partial, library, query.restraint_library)
+    introduced = product_regression(missing, after)
+    assert introduced and f"absent before: {right.display_token()}" in introduced
+    shallower = replace(
+        after, overlaps={(left, right): after.overlaps[left, right] / 2}
+    )
+    deeper = product_regression(shallower, after)
+    assert deeper and "worsened" in deeper
     assert product_regression(after, before) is None
     assert refinement_acceptance_metrics(query.observe(trial)).focus_clash_count == 0
     local = replace(query, focus_residue_ids=frozenset({first}))
     assert refinement_acceptance_metrics(local.observe(trial)).focus_clash_count == 1
     assert refinement_acceptance_metrics(local.observe(source)).focus_clash_count == 0
+
+
+def test_verified_motion_omits_reference_coverage_on_both_sides() -> None:
+    source, library = _fragments()
+    scope = frozenset(r.residue_id for r in source.constitution.residue_slots)
+    query = RefinementObservationQuery(
+        focus_residue_ids=scope,
+        component_library=library,
+        restraint_library=RestraintLibrary(),
+    )
+    verified = ProductEvidence.for_verified_motion(source, scope, query.observe(source))
+    observed = ProductEvidence.observe(source, library, query.restraint_library)
+    assert verified.coverage is None and observed.coverage == ()
+    assert product_regression(verified, verified) is None
+    with pytest.raises(ValueError, match="coverage"):
+        ProductTransitionFacts(verified, observed)
+
+
+def test_contact_comparison_preserves_trial_order_and_parent_only_hits() -> None:
+    source, library = _fragments(centers=(0, 10, 20))
+    baseline = ProductEvidence.observe(source, library, RestraintLibrary())
+    a, b, c = (
+        AtomRef(site.residue_id, "H1") for site in source.constitution.residue_slots
+    )
+    before = replace(baseline, overlaps={(a, b): 0.2, (a, c): 0.3})
+    after = replace(baseline, overlaps={(b, c): 0.2, (a, b): 0.2})
+    facts = ProductTransitionFacts(before, after)
+    assert tuple(facts.contacts()) == (
+        ((b, c), None, 0.2),
+        ((a, b), 0.2, 0.2),
+        ((a, c), 0.3, None),
+    )
+    assert tuple(facts.contacts(changed_depths_only=True)) == (
+        ((b, c), None, 0.2),
+        ((a, c), 0.3, None),
+    )
+    later_worse = replace(after, overlaps={(b, c): 0.2, (a, b): 0.4})
+    reason = product_regression(before, later_worse)
+    assert reason and f"{b.display_token()} / {c.display_token()}" in reason
 
 
 def test_retained_contacts_outside_selected_focus_do_not_add_local_burden() -> None:

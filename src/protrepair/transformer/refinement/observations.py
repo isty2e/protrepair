@@ -1,10 +1,15 @@
 """The local and whole-structure checks requested for a refinement pose."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from enum import Enum
 
 from protrepair.chemistry.component.library import ComponentLibrary
 from protrepair.chemistry.microstate.context import PolymerChemistryBindings
 from protrepair.chemistry.restraint.library import RestraintLibrary
+from protrepair.chemistry.restraint.template import (
+    AngleRestraintTarget,
+    BondRestraintTarget,
+)
 from protrepair.diagnostics.clashes import (
     ClashDetectionBasis,
     ClashDetectionContext,
@@ -17,6 +22,7 @@ from protrepair.diagnostics.geometry import (
     HeavyGeometryReport,
     ResidueReferenceCoverage,
     assess_heavy_geometry,
+    bond_angle_degrees,
     detect_heavy_geometry,
 )
 from protrepair.diagnostics.junction_geometry import (
@@ -45,10 +51,40 @@ from protrepair.scope import (
 )
 from protrepair.state.bonded_geometry import FocusedBondedGeometry
 from protrepair.structure.aggregate import ProteinStructure
+from protrepair.structure.constitution import ResidueRole
 from protrepair.structure.labels import AtomRef, ResidueId
 
 # Contact coverage is independent of the executing force-field model.
 ALL_ATOM_CONTACTS = ClashPolicy(include_hydrogen_hydrogen=True, include_ligands=True)
+
+
+class MeasurementGap(Enum):
+    """Why a pose cannot supply a value for a geometry term."""
+
+    DIFFERENT_SITE = "no matching residue"
+    MISSING_ATOM = "missing atom"
+    UNAVAILABLE = "unavailable coordinates"
+    UNDEFINED = "undefined angle"
+
+
+@dataclass(frozen=True, slots=True)
+class ContactGeometry:
+    """Separation and independent reasons to withhold it for one pair.
+
+    Parameters
+    ----------
+    missing, unavailable, placeholders : frozenset of AtomRef
+        Absent sites, unusable coordinates and explicit comparison exclusions.
+        The same site can have more than one exclusion.
+    distance : float or None
+        Separation in angstroms only when both positions are usable. A
+        distance alone does not establish eligibility for the clash test.
+    """
+
+    missing: frozenset[AtomRef]
+    unavailable: frozenset[AtomRef]
+    placeholders: frozenset[AtomRef]
+    distance: float | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,22 +93,147 @@ class ProductEvidence:
 
     Parameters
     ----------
-    geometry, coverage : HeavyGeometryReport, tuple of ResidueReferenceCoverage
-        Heavy outliers and the references actually measured.
+    geometry, coverage : HeavyGeometryReport, tuple of ResidueReferenceCoverage or None
+        Heavy outliers and the bound references, including which terms
+        were measured. None means verified motion checked coverage separately.
     violations, assessed : frozenset of AtomRef
         Violating and all assessed tetrahedral centers, including alpha carbons.
     overlaps : dict
         Clash depths by atom pair, including H-H contacts.
     unavailable : frozenset of AtomRef
         Sites excluded because coordinates were unavailable.
+    pose : ProteinStructure
+        The measured snapshot. A trial can expose a term absent from its
+        parent's sparse outlier report.
+    placeholders : frozenset of AtomRef
+        H/D/T explicitly excluded from this pose's contact comparison.
     """
 
     geometry: HeavyGeometryReport
-    coverage: tuple[ResidueReferenceCoverage, ...]
+    coverage: tuple[ResidueReferenceCoverage, ...] | None
     violations: frozenset[AtomRef]
     assessed: frozenset[AtomRef]
     overlaps: dict[AtomPair, float]
     unavailable: frozenset[AtomRef]
+    pose: ProteinStructure = field(kw_only=True, repr=False)
+    placeholders: frozenset[AtomRef] = field(kw_only=True, default=frozenset())
+
+    def contact_geometry(self, pair: AtomPair) -> ContactGeometry:
+        """Read the endpoints only when the caller needs more than hit depth.
+
+        Parameters
+        ----------
+        pair : AtomPair
+            Pair reported on either pose.
+
+        Returns
+        -------
+        ContactGeometry
+            Per-endpoint gaps and the usable separation on this snapshot.
+        """
+        graph = self.pose.constitution
+        missing = frozenset(
+            ref for ref in pair if graph.resolve_atom_index(ref) is None
+        )
+        unavailable = self.unavailable.intersection(pair)
+        placeholders = self.placeholders.intersection(pair)
+        distance = None
+        if not (missing or unavailable or placeholders):
+            left, right = (
+                self.pose.geometry.atom_geometry(graph.atom_index(ref)) for ref in pair
+            )
+            distance = left.distance_to(right)
+        return ContactGeometry(missing, unavailable, placeholders, distance)
+
+    def measure_term(
+        self,
+        residue_id: ResidueId,
+        component_id: str,
+        names: tuple[str, str] | tuple[str, str, str],
+    ) -> float | MeasurementGap:
+        """Read the same distance or angle without applying the trial's limits.
+
+        Parameters
+        ----------
+        residue_id, component_id : ResidueId, str
+            Polymer occurrence on the other pose.
+        names : tuple of str
+            Bond endpoints, or an angle with its center in the middle.
+
+        Returns
+        -------
+        float or MeasurementGap
+            Distance in angstroms or angle in degrees, or the reason the
+            measurement cannot be made with this snapshot's available sites.
+        """
+        graph = self.pose.constitution
+        residue = graph.residue_or_ligand(residue_id)
+        if (
+            residue is None
+            or residue.component_id != component_id
+            or graph.role_at(graph.residue_index(residue_id)) is not ResidueRole.POLYMER
+        ):
+            return MeasurementGap.DIFFERENT_SITE
+        if not all(residue.has_atom_site(name) for name in names):
+            return MeasurementGap.MISSING_ATOM
+        if any(AtomRef(residue_id, name) in self.unavailable for name in names):
+            return MeasurementGap.UNAVAILABLE
+        geometry = self.pose.residue_geometry(graph.residue_index(residue_id))
+        if len(names) == 2:
+            left, right = names
+            return geometry.atom_geometry(left).distance_to(
+                geometry.atom_geometry(right)
+            )
+        left, center, right = names
+        angle = bond_angle_degrees(
+            geometry,
+            atom_name_1=left,
+            center_atom_name=center,
+            atom_name_2=right,
+        )
+        return MeasurementGap.UNDEFINED if angle is None else angle
+
+    def bound_targets(
+        self,
+        residue_id: ResidueId,
+        component_id: str,
+        names: tuple[str, str] | tuple[str, str, str],
+    ) -> frozenset[BondRestraintTarget | AngleRestraintTarget] | None:
+        """Look up bound references even if a required atom was missing.
+
+        Parameters
+        ----------
+        residue_id, component_id : ResidueId, str
+            Residue and component of the term on the other pose.
+        names : tuple of str
+            Bond endpoints, or an angle with its center in the middle.
+
+        Returns
+        -------
+        frozenset of BondRestraintTarget or AngleRestraintTarget, or None
+            Empty when the coverage records contain no matching target,
+            including when the residue has no coverage row. None when
+            the caller checked coverage separately.
+        """
+        if self.coverage is None:
+            return None
+        for row in self.coverage:
+            if row.residue_id != residue_id or row.component_id != component_id:
+                continue
+            if len(names) == 2:
+                bond = row.reference.bond_target(*names)
+                return frozenset() if bond is None else frozenset((bond,))
+            left, center, right = names
+            return frozenset(
+                target
+                for target in row.reference.angle_targets_for_center(center)
+                if target.matches(
+                    atom_name_1=left,
+                    center_atom_name=center,
+                    atom_name_2=right,
+                )
+            )
+        return frozenset()
 
     @classmethod
     def observe(
@@ -145,11 +306,12 @@ class ProductEvidence:
         )
         return cls(
             observations.geometry,
-            (),
+            None,
             violations,
             assessed,
             contacts.overlaps_by_pair(),
             contacts.unavailable,
+            pose=pose,
         )
 
 
@@ -157,6 +319,7 @@ class ProductEvidence:
 class _MeasuredPose:
     """Full geometry and bound sites, before choosing any contact pairs."""
 
+    pose: ProteinStructure
     context: ClashDetectionContext
     geometry: HeavyGeometryReport
     coverage: tuple[ResidueReferenceCoverage, ...]
@@ -180,7 +343,7 @@ class _MeasuredPose:
                 detect_sidechain_stereochemistry(structure, component_library=library),
             )
         )
-        return cls(context, geometry, coverage, violations, assessed)
+        return cls(structure, context, geometry, coverage, violations, assessed)
 
     def evidence(
         self,
@@ -199,6 +362,8 @@ class _MeasuredPose:
             self.assessed,
             overlaps,
             self.context.unavailable,
+            pose=self.pose,
+            placeholders=placeholders,
         )
 
 
