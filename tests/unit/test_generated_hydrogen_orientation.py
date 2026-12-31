@@ -37,14 +37,19 @@ _ALA = ResidueId("A", 3)
 _CB = AtomRef(_ALA, "CB")
 _METHYL = tuple(AtomRef(_ALA, name) for name in ("HB1", "HB2", "HB3"))
 _WATER = AtomRef(ResidueId("W", 1), "O")
+_KEEP = StructureNormalizationPolicy(
+    non_polymer_retention=NonPolymerRetentionPolicy(
+        RetentionAction.KEEP, RetentionAction.KEEP
+    )
+)
 
 
-def _peptide(
+def _peptide_text(
     water: Vec3 | None = None,
     *,
     copies: int = 1,
     supplied: str | None = None,
-) -> ProteinStructure:
+) -> str:
     fixture = Path(__file__).parents[1] / "fixtures/pdb/linked-caps/openmm-heavy.pdb"
     atoms = [
         line for line in fixture.read_text().splitlines() if line.startswith("ATOM")
@@ -67,14 +72,16 @@ def _peptide(
                 + "  1.00  4.00           O"
             )
 
+    return "\n".join((*rows, "END", ""))
+
+
+def _peptide(
+    water: Vec3 | None = None, *, copies: int = 1, supplied: str | None = None
+) -> ProteinStructure:
     return read_structure_string(
-        "\n".join((*rows, "END", "")),
+        _peptide_text(water, copies=copies, supplied=supplied),
         FileFormat.PDB,
-        policy=StructureNormalizationPolicy(
-            non_polymer_retention=NonPolymerRetentionPolicy(
-                RetentionAction.KEEP, RetentionAction.KEEP
-            )
-        ),
+        policy=_KEEP,
     )
 
 
@@ -197,6 +204,34 @@ def test_a_blocked_rotation_cannot_bypass_the_water_guard() -> None:
     result = add_hydrogens(source, prepare_heavy_atoms=False)
     assert result.structure == source
     assert not result.repairs
+    assert any(
+        issue.kind is ValidationIssueKind.RETAINED_WATER_REPAIR_REFUSED
+        for issue in result.issues
+    )
+
+
+def test_water_rollback_keeps_an_accepted_heavy_prefix() -> None:
+    water = _position(_peptide(), _CB)
+    text = (
+        "\n".join(
+            line
+            for line in _peptide_text(water, copies=2).splitlines()
+            if not (
+                line.startswith("ATOM")
+                and line[21] == "B"
+                and line[12:16].strip() == "CB"
+            )
+            and not (line.startswith("HETATM") and int(line[22:26]) == 2)
+        )
+        + "\n"
+    )
+    source = read_structure_string(text, FileFormat.PDB, policy=_KEEP)
+    result = add_hydrogens(source)
+    cb = AtomRef(ResidueId("B", 3), "CB")
+    assert source.constitution.resolve_atom_index(cb) is None
+    index = result.structure.constitution.atom_index(cb)
+    assert result.structure.geometry.atom_geometry(index).occupancy is None
+    assert result.structure.constitution.resolve_atom_index(_METHYL[0]) is None
     assert any(
         issue.kind is ValidationIssueKind.RETAINED_WATER_REPAIR_REFUSED
         for issue in result.issues

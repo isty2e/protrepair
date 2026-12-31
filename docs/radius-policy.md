@@ -131,8 +131,9 @@ Hydrogen completion applies coupled polymer site changes before building the
 fixed-H placement environment. Scoring therefore sees the chemistry actually
 applied, not an earlier protonation state or an unrealized preparation choice.
 Failed and untargeted sites keep their current state and existing diagnostics.
-When choosing a new donor-H orientation near a repaired backbone, the search
-also checks for clashes with stationary hydrogens on the repaired residue.
+The donor-H search checks for clashes with stationary hydrogens across
+chains. It excludes old positions that a successful patch removes or
+replaces, but retains eligible positions when a rebuild fails.
 A zero-occupancy H can contribute if its modeled position is still valid on
 this branch or if this step generated its current position. Merely retaining
 a zero-occupancy row does not make it an obstacle.

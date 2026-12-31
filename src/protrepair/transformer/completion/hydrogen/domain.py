@@ -64,7 +64,7 @@ class HydrogenCompletionEnvironment:
         disulfide_bonded_residue_ids : frozenset[ResidueId]
             Canonical disulfide members in this chain.
         fixed_hydrogens : tuple[Vec3, ...], optional
-            Stationary H/D/T on repaired backbone residues in the current structure.
+            Retained H/D/T positions across all chains after accounting for patch writes.
 
         Returns
         -------

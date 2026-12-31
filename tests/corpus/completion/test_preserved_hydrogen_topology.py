@@ -27,6 +27,7 @@ from protrepair.io import (
     read_structure_string,
     write_structure_string,
 )
+from protrepair.io.pdb_records import pdb_entry_lines
 from protrepair.scope import WholeStructureScope
 from protrepair.state import HydrogenCoverageState, TopologyAvailabilityState
 from protrepair.state.topology import (
@@ -433,7 +434,7 @@ def test_unknown_polymer_and_retained_components_do_not_use_polymer_h_grammar(
 
 
 def test_foreign_h_parent_refuses_only_affected_residue():
-    lines = [line for line in _FIXTURE.read_text().splitlines() if line != "END"]
+    lines = list(pdb_entry_lines(_FIXTURE.read_text()))
     serials = {
         (int(line[22:26]), line[12:16].strip()): int(line[6:11])
         for line in lines
@@ -457,7 +458,7 @@ def test_direct_h_completion_records_source_bonds_even_if_placement_fails(monkey
         raise GeometryPlacementError("deliberate placement failure")
 
     monkeypatch.setattr(
-        "protrepair.transformer.completion.hydrogen.core.generate_hydrogen_patch", fail
+        "protrepair.transformer.completion.hydrogen.core.generate_hydrogen_seed", fail
     )
     source = _proline()
     result = materialize_hydrogens_core(source)

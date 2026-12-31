@@ -483,6 +483,12 @@ declared stereocenter have the opposite hand to the template coordinates,
 the H goal reports a `chemistry_contradiction` warning. It keeps the heavy
 coordinates and component name. For example, it does not rename MAN to BMA.
 
+For file input, all four heavy sites need positive occupancy declarations.
+Clearing the input observation does not turn the remaining numbers into
+declarations. For a ligand constructed directly in memory without an
+input observation, the caller can instead supply the four heavy positions
+with positive occupancies. A computed point alone does not qualify.
+
 ProtRepair compares the three unit bond vectors with the template, allowing
 either hand. It chooses a side only if the fit error is smaller than the
 smallest perturbation that would make the observed directions coplanar.
@@ -648,7 +654,8 @@ Selected chemistry includes formal-charge requirements as well as bonds and H
 inventory. Preparation checks those requirements before publishing a residue's
 changes. A known input charge that disagrees with the selected chemistry leaves
 the residue unchanged with a diagnostic; an unspecified charge is not evidence
-of neutrality.
+of neutrality. If matching input rows disagree on whether zero was
+declared, the workflow [reports any new assignment](ingress-policy.md#original-chemistry-observations).
 
 An explicit mapped SMILES supplies the heavy atoms' formal charges, including
 zero. Successful preparation writes missing assignments into canonical topology,

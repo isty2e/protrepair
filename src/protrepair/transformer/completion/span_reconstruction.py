@@ -27,7 +27,10 @@ from protrepair.errors import ProtrepairError
 from protrepair.geometry import Vec3
 from protrepair.scope import AbsentResidueSpanScope
 from protrepair.structure.aggregate import ProteinStructure
-from protrepair.structure.backbone_availability import active_backbone_availability
+from protrepair.structure.backbone_availability import (
+    active_backbone_availability,
+    current_positions,
+)
 from protrepair.structure.constitution import ResidueRole
 from protrepair.structure.geometry import (
     AtomGeometry,
@@ -305,6 +308,10 @@ class ReconstructedSpanCandidate:
             raise SpanChemistryConflictError(
                 "a source-known gap candidate must be rebuilt for another structure"
             )
+        if self._bound_gap_source is not None and self._admitted_payloads is None:
+            raise SpanChemistryConflictError(
+                "a recorded gap fit without admission cannot be inserted"
+            )
         if (
             self._bound_gap_source is not None
             and self.residue_payloads is not self._admitted_payloads
@@ -555,15 +562,12 @@ class _DonorWindow:
             residue_offset = first_inserted_offset + insertion_index
             donor_payload = self.residue_payloads[residue_offset]
             atom_geometries = {
-                atom_site.name: AtomGeometry(
+                atom_site.name: AtomGeometry.unmeasured(
                     position=Vec3.from_iterable(
                         working_coordinates[
                             self.atom_index(residue_offset, atom_site.name)
                         ]
                     ),
-                    occupancy=1.0,
-                    b_factor=None,
-                    altloc=None,
                 )
                 for atom_site in donor_payload.atom_sites
             }
@@ -581,22 +585,28 @@ class _DonorWindow:
         return tuple(payloads)
 
     def unoccupied_fit_substituent(
-        self, offset: int, source: ResidueGeometry
+        self,
+        offset: int,
+        source: ProteinStructure,
+        donor: ProteinStructure,
+        *,
+        source_id: ResidueId,
     ) -> str | None:
-        """Find a zero-occupancy N neighbor used by the anchored distance fit."""
+        """Find an ineligible N neighbor used by the anchored distance fit."""
         following = self.residue_payloads[offset]
+        held = current_positions(source, source_id)
+        supplied = current_positions(donor, following.residue_id)
         neighbors = self.bonded_indices[self.atom_index(offset, "N")]
         for atom in following.atom_sites:
-            if self.atom_index(
-                offset, atom.name
-            ) not in neighbors or not source.has_atom(atom.name):
+            if (
+                self.atom_index(offset, atom.name) not in neighbors
+                or source.constitution.resolve_atom_index(AtomRef(source_id, atom.name))
+                is None
+            ):
                 continue
             if (
-                min(
-                    following.residue_geometry.atom_geometry(atom.name).occupancy,
-                    source.atom_geometry(atom.name).occupancy,
-                )
-                <= 0
+                not supplied.read(atom.name).supports_scaffold_fit()
+                or not held.read(atom.name).supports_fixed_fit()
             ):
                 return atom.name
         return None
@@ -1154,11 +1164,11 @@ def reconstruct_donor_span(
 
     if isinstance(known_gap, ConsecutiveZeroOccupancyResidueOmission):
         assert following_offset is not None
-        source_following = source_structure.constitution.residue_index(
-            known_gap.following_residue_id
-        )
         unoccupied = donor_window.unoccupied_fit_substituent(
-            following_offset, source_structure.residue_geometry(source_following)
+            following_offset,
+            source_structure,
+            donor_structure,
+            source_id=known_gap.following_residue_id,
         )
         if unoccupied is not None:
             return SpanReconstructionFailure(
@@ -1273,12 +1283,13 @@ def reconstruct_donor_span(
     if junction_failure is not None:
         return junction_failure
 
+    admit_gap = known_gap is not None
     return ReconstructedSpanCandidate(
         residue_payloads=inserted_payloads,
         maximum_anchor_rmsd_angstrom=endpoint_rmsd,
         iteration_count=iteration_count,
         _bound_gap_source=source_structure if known_gap is not None else None,
-        _admitted_payloads=inserted_payloads if known_gap is not None else None,
+        _admitted_payloads=inserted_payloads if admit_gap else None,
     ).with_donor_chemistry(
         donor_structure, normalized_donor_residue_ids, active_library
     )
@@ -1362,12 +1373,13 @@ def _omitted_span_anchor_failure(
                 template.definition.bonded_atom_names("N")
                 & set(template.expected_polymer_heavy_atom_names())
             )
+        held = current_positions(source, rid)
         for name in names:
             ref = AtomRef(rid, name)
             idx = c.resolve_atom_index(ref)
             if (
                 idx is None
-                or source.geometry.atom_geometry(idx).occupancy <= 0
+                or not held.read(name).supports_fixed_fit()
                 or (
                     name in ("N", "CA", "C", "O")
                     and c.atom_site_at(idx).element != name[0]
@@ -1547,8 +1559,9 @@ def _build_donor_window(
                     if not atom.is_hydrogen()
                 )
             )
+            supplied = current_positions(donor_structure, residue_id)
             for name in consumed_names:
-                if residue_geometry.atom_geometry(name).occupancy <= 0:
+                if not supplied.read(name).supports_scaffold_fit():
                     return SpanReconstructionFailure(
                         SpanReconstructionFailureKind.MISSING_BACKBONE_CONTEXT,
                         "recorded gap requires positive donor occupancy at "

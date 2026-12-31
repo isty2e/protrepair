@@ -412,7 +412,10 @@ def test_unchosen_altloc_is_not_a_source_partner_omission(
 def test_unknown_conect_is_not_promoted_into_coordination_evidence() -> None:
     raw = _raw_site()
     raw.connections.clear()
-    text = _text(raw, FileFormat.PDB).replace("END\n", "CONECT    1    2\nEND\n")
+    text = (
+        _text(raw, FileFormat.PDB).rstrip().removesuffix("END")
+        + "CONECT    1    2\nEND\n"
+    )
     source = read_structure_string(text, FileFormat.PDB)
     observation = source.provenance.ingress.observation
     assert observation is not None

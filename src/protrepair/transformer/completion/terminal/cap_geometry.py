@@ -68,17 +68,20 @@ class PeptideCapPose:
 
 @dataclass(frozen=True, slots=True)
 class PeptideCapFrame:
-    """Observed anchors for an N- or C-directed amide closure."""
+    """The held N substituent is checked even when it cannot direct an ACE fit."""
 
     side: str
     positions: dict[str, Vec3]
     n_substituent: str | None
+    use_substituent_direction: bool
 
     def poses(self) -> Iterator[PeptideCapPose]:
         """Yield staggered poses first, then alternate methyl phases."""
         p = self.positions
         azimuths = (
-            PHI_OFFSETS if self.side == "N" and self.n_substituent is None else (0,)
+            PHI_OFFSETS
+            if self.side == "N" and not self.use_substituent_direction
+            else (0,)
         )
         for phase in METHYL_OFFSETS:
             for az in azimuths:
@@ -88,6 +91,7 @@ class PeptideCapFrame:
                     anchor = (
                         _place(p["C"], p["CA"], end, 1.329, 121.7, 180 + az)
                         if self.n_substituent is None
+                        or not self.use_substituent_direction
                         else _third(end, p["CA"], p[self.n_substituent], 1.329)
                     )
                     methyl = _place(p["CA"], end, anchor, 1.525, 116.2, 180)

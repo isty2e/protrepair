@@ -24,7 +24,12 @@ from protrepair.chemistry import (
 from protrepair.chemistry.polar_contacts import PolarContactChemistry
 from protrepair.chemistry.standard.components import build_standard_component_library
 from protrepair.diagnostics import ClashPolicy
-from protrepair.geometry import GeometryPlacementError, InternalCoordinateFrame, Vec3
+from protrepair.geometry import (
+    GeometryPlacementError,
+    InternalCoordinateFrame,
+    RigidTransform,
+    Vec3,
+)
 from protrepair.geometry.placement_vector import PLACEMENT_VECTOR_NORM_EPSILON
 from protrepair.io import read_structure_string
 from protrepair.structure.labels import AtomRef, ResidueId
@@ -58,7 +63,10 @@ from protrepair.transformer.completion.hydrogen.scoring import (
 from protrepair.transformer.completion.shared.domain import CompletionResiduePayload
 
 
-@pytest.mark.parametrize("source", ("generated", "positive D", "zero D"))
+@pytest.mark.parametrize(
+    "source",
+    ("generated", "rebuilt", "positive D", "zero D", "unspecified D", "refitted D"),
+)
 def test_rotatable_h_sees_settled_hydrogens_in_another_chain(source):
     fixture = Path(__file__).parents[1] / "fixtures/pdb/span-reconstruction/1ubq.pdb"
     rows = [
@@ -84,7 +92,9 @@ def test_rotatable_h_sees_settled_hydrogens_in_another_chain(source):
     lib = build_standard_component_library()
 
     def place(s):
-        return materialize_hydrogens_core(s, lib, target_residue_ids=groups).structure
+        return materialize_hydrogens_core(
+            s, lib, target_residue_ids=groups, rebuild_existing=source == "rebuilt"
+        ).structure
 
     def xyz(s, ref):
         return s.geometry.position(s.constitution.atom_index(ref))
@@ -102,14 +112,14 @@ def test_rotatable_h_sees_settled_hydrogens_in_another_chain(source):
     origin = xyz(modeled, amide)
     assert (
         modeled.geometry.atom_geometry(modeled.constitution.atom_index(amide)).occupancy
-        == 0.0
+        is None
     )
 
-    if source != "generated":
+    if source not in {"generated", "rebuilt"}:
         amide = AtomRef(leucine, "D")
-        occ = 1.0 if source == "positive D" else 0.0
+        occ = {"positive D": "1.00", "unspecified D": ""}.get(source, "0.00")
         extra.append(
-            f"ATOM   9000  D   LEU B   8    {origin.x:8.3f}{origin.y:8.3f}{origin.z:8.3f}{occ:6.2f} 12.00           D"
+            f"ATOM   9000  D   LEU B   8    {origin.x:8.3f}{origin.y:8.3f}{origin.z:8.3f}{occ:>6} 12.00           D"
         )
         src = read_structure_string(
             "\n".join((*rows, "TER", *extra, "TER", "END")), FileFormat.PDB
@@ -117,6 +127,7 @@ def test_rotatable_h_sees_settled_hydrogens_in_another_chain(source):
         origin = xyz(src, amide)
 
     offset = free.to_array() - origin.to_array()
+    transform = RigidTransform(np.eye(3), np.zeros(3), offset)
     shifted = []
     for residue in src.constitution.chains[1].residues:
         rid = residue.residue_id
@@ -126,15 +137,20 @@ def test_rotatable_h_sees_settled_hydrogens_in_another_chain(source):
                 rid,
                 g.with_atom_geometries(
                     [
-                        (name, geom.with_position(geom.position.with_offset(*offset)))
+                        (name, replace(geom).transported(transform))
                         for name, geom in g.atoms_by_name.items()
                     ]
                 ),
             )
         )
     src = src.with_updated_residue_geometries(shifted)
-    # Without a backbone repair this is ordinary hydrogenation, even with zero rows.
-    assert xyz(place(src), rotor) == free
+    if source == "refitted D":
+        g = src.residue_geometry(src.constitution.residue_index(leucine))
+        refitted = g.atom_geometry("D").with_position(g.position("D"))
+        src = src.with_updated_residue_geometries(
+            [(leucine, g.with_atom_geometry("D", refitted))]
+        )
+    ordinary = place(src)
     n = AtomRef(leucine, "N")
     n_index = src.constitution.atom_index(n)
     original = src.geometry.atom_geometry(n_index).with_position(Vec3(80, -80, 120))
@@ -147,6 +163,7 @@ def test_rotatable_h_sees_settled_hydrogens_in_another_chain(source):
         replace(src.provenance, original_backbone_coordinates=(record,))
     )
     out = place(src)
+    assert xyz(ordinary, rotor) == xyz(out, rotor)
     assert xyz(out, amide).distance_to(free) < 0.001
     if source == "zero D":
         assert xyz(out, rotor) == free

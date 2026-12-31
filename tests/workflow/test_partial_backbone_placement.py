@@ -1029,9 +1029,10 @@ def test_refinement_rechecks_a_stationary_placement_when_its_pocket_moves(case):
         assert before.unavailable == {case.unknown}
         assert after.unavailable == {case.unknown, case.selected}
         rid = case.selected.residue_id
+        assert before.coverage is not None and after.coverage is not None
         prior, current = (
-            next(row for row in pose.coverage if row.residue_id == rid)
-            for pose in (before, after)
+            next(row for row in coverage if row.residue_id == rid)
+            for coverage in (before.coverage, after.coverage)
         )
         lost = set(current.unmeasured_terms) - set(prior.unmeasured_terms)
         assert lost and all(case.selected.atom_name in term for term in lost)

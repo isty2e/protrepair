@@ -116,7 +116,7 @@ def apply_repair_stage_local_refinement(
         is RepairStageRefinementPrerequisitePolicy.STAGE_MISSING_PREREQUISITES
     ):
         try:
-            staged_result, observation, modeled = _apply_local_refinement_prerequisites(
+            staged_result, observation, modeled = apply_local_refinement_prerequisites(
                 result,
                 local_refinement=local_refinement,
                 component_library=component_library,
@@ -243,7 +243,7 @@ def _has_new_retained_non_polymer_fallback_blocker(
     )
 
 
-def _apply_local_refinement_prerequisites(
+def apply_local_refinement_prerequisites(
     result: TransformationResult,
     *,
     local_refinement: RepairLocalRefinementDirective,
@@ -255,7 +255,34 @@ def _apply_local_refinement_prerequisites(
     ],
     try_dependent_h: bool = True,
 ) -> tuple[TransformationResult, StructureChemistryObservation, frozenset[AtomRef]]:
-    """Return staged prerequisites and observations bound to the resulting carrier."""
+    """Stage required repairs without executing the force field.
+
+    Parameters
+    ----------
+    result : TransformationResult
+        Structure and repair history before preparation.
+    local_refinement : RepairLocalRefinementDirective
+        Scope and requested refinement binding.
+    component_library : ComponentLibrary
+        Active chemical definitions.
+    allow_retained_non_polymer_rdkit_fallback : bool
+        Whether retained chemistry may use RDKit fallback.
+    retained_non_polymer_chemistry_evidence : tuple of SelectedRetainedChemistry
+        Existing selections for retained residues.
+    try_dependent_h : bool
+        Disable new joint searches when finishing one of their proposals.
+
+    Returns
+    -------
+    tuple
+        Actual result, bound observation and supplied isotopes repositioned
+        by joint preparation. Remaining deficits can still prevent refinement.
+
+    Raises
+    ------
+    RefinementError, ValueError
+        A prerequisite could not be evaluated.
+    """
 
     staged_result = result
     observation = StructureChemistryObservation(
@@ -307,7 +334,7 @@ def _apply_local_refinement_prerequisites(
                     StructureChemistryObservation,
                     frozenset[AtomRef],
                 ]:
-                    return _apply_local_refinement_prerequisites(
+                    return apply_local_refinement_prerequisites(
                         _merge_completion_stage_result(parent, stage_result=heavy),
                         local_refinement=local_refinement,
                         component_library=component_library,
@@ -318,7 +345,10 @@ def _apply_local_refinement_prerequisites(
 
                 try:
                     prepared = prepare_branches(
-                        staged_result.structure, remaining, component_library, finish
+                        staged_result.structure,
+                        remaining,
+                        component_library,
+                        finish,
                     )
                 except BranchSearchFailure as error:
                     staged_result = staged_result.with_appended_issues(

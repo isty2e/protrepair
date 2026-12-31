@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from typing import TypeAlias
 
 from protrepair.chemistry import IdealizedComponent, ResidueTemplate
+from protrepair.geometry import Vec3
 from protrepair.scope import ResidueSetScope
 from protrepair.structure.aggregate import ProteinStructure
 from protrepair.structure.constitution import AtomSite, ResidueSite
@@ -106,7 +107,7 @@ class CompletionResiduePayload:
 
         return self.residue_geometry.atom_geometry(atom_name)
 
-    def position(self, atom_name: str):
+    def position(self, atom_name: str) -> Vec3:
         """Return the requested residue-local atom position."""
 
         return self.residue_geometry.position(atom_name)
@@ -244,11 +245,25 @@ class CompletionResiduePayload:
             ),
         )
 
+    def apply_hydrogen_patch(
+        self, patch: OrderedAtomPatch
+    ) -> "CompletionResiduePayload":
+        """Use the heavy scaffold as context, never as a list of placements."""
+        writes = []
+        for site in patch.placements:
+            name = site.atom_name
+            if self.has_atom(name) and not self.atom_site(name).is_hydrogen():
+                if self.position(name) != site.position:
+                    raise ValueError(f"hydrogen patch displaced heavy atom {name}")
+                continue
+            writes.append(site)
+        return self.apply_patch(OrderedAtomPatch(tuple(writes)))
+
     def apply_patch(
         self,
         patch: OrderedAtomPatch,
     ) -> "CompletionResiduePayload":
-        """Return a copy with one ordered patch materialized onto this payload."""
+        """Apply a patch without assigning observations to new sites."""
 
         residue_site, residue_geometry, formal_charge_by_atom_name = (
             patch.materialize_on_payload(

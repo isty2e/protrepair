@@ -2,7 +2,7 @@
 
 from collections.abc import Iterator
 from dataclasses import dataclass
-from math import cos, radians
+from math import cos, isfinite, radians
 from types import MappingProxyType
 
 from protrepair.chemistry.component.library import ComponentLibrary
@@ -14,6 +14,7 @@ from protrepair.chemistry.retained_non_polymer.hydrogen_correspondence import (
 )
 from protrepair.geometry import Vec3
 from protrepair.structure.aggregate import ProteinStructure
+from protrepair.structure.backbone_availability import current_positions
 from protrepair.structure.constitution import ResidueSite
 from protrepair.structure.labels import AtomRef, ResidueId
 from protrepair.structure.observation import StructureObservation
@@ -44,6 +45,12 @@ def fits_xh_angle(
         <= cosine
         <= cos(radians(reference_degrees - XH_ANGLE_TOLERANCE_DEGREES))
     )
+
+
+def _unavailable(
+    residue: CompletionResiduePayload, name: str, positions: frozenset[str]
+) -> bool:
+    return name not in positions or not all(map(isfinite, residue.position(name)))
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,13 +87,16 @@ class HydrogenFrame:
         residue: CompletionResiduePayload,
         trial_atoms: frozenset[str] | None = None,
         modeled: frozenset[str] = frozenset(),
+        *,
+        positions: frozenset[str],
     ) -> str | None:
         """Check the trial's terms, or the entire frame when used as evidence."""
 
+        positions = positions | modeled
         x = residue.atom_geometry(self.parent)
         for name in self.hydrogens:
-            if x.occupancy <= 0 or (
-                residue.atom_geometry(name).occupancy <= 0 and name not in modeled
+            if _unavailable(residue, self.parent, positions) or _unavailable(
+                residue, name, positions
             ):
                 return f"unavailable coordinates for {self.parent}-{name}"
 
@@ -110,11 +120,48 @@ class HydrogenFrame:
                 ):
                     continue
                 y = residue.atom_geometry(other)
-                if (y.occupancy <= 0 and other not in modeled) or not fits_xh_angle(
+                if _unavailable(residue, other, positions) or not fits_xh_angle(
                     x.position, h.position, y.position, self.angle_degrees
                 ):
                     return f"incompatible {name}-{self.parent}-{other} angle"
         return None
+
+
+def _unattached_operand(
+    template: ResidueTemplate,
+    residue: CompletionResiduePayload,
+    chemistry: PolarContactChemistry,
+    fitted: frozenset[str],
+) -> str | None:
+    """Require template joins and a path from each fitted component to a retained atom."""
+    rid = residue.residue_id
+    present = frozenset(template.expected_heavy_atom_names()).intersection(
+        residue.atom_names()
+    )
+    if fitted - present:
+        return min(fitted - present)
+    detached = set(fitted)
+    pending = list(present - fitted)
+    while pending:
+        parent = pending.pop()
+        for name in template.definition.bonded_atom_names(parent) & detached:
+            detached.remove(name)
+            pending.append(name)
+    if detached:
+        return min(detached)
+
+    for name in sorted(fitted):
+        ref = AtomRef(rid, name)
+        if (
+            residue.atom_site(name).is_hydrogen()
+            or chemistry.bond_order_sum(ref) is None
+            or any(
+                chemistry.bond_hop_distance(ref, AtomRef(rid, neighbor)) != 1
+                for neighbor in template.definition.bonded_atom_names(name) & present
+            )
+        ):
+            return name
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,6 +171,9 @@ class RetainedHydrogenConstraints:
     frames: tuple[HydrogenFrame, ...]
     trial_atoms: frozenset[str]
     uncertain: str | None = None
+    fitted_positions: frozenset[str] = frozenset()
+    retained_positions: frozenset[str] = frozenset()
+    observed_directions: frozenset[tuple[str, str]] = frozenset()
 
     @classmethod
     def bind(
@@ -133,6 +183,8 @@ class RetainedHydrogenConstraints:
         residue: CompletionResiduePayload,
         chemistry: PolarContactChemistry,
         trial_atoms: frozenset[str],
+        *,
+        source: ProteinStructure,
     ) -> "RetainedHydrogenConstraints":
         """Bind retained identities before comparing alternative coordinates."""
 
@@ -188,7 +240,67 @@ class RetainedHydrogenConstraints:
                     chemistry.hydrogen_angle_reference(AtomRef(rid, parent)),
                 )
             )
-        return cls(tuple(frames), trial_atoms)
+        fitted: frozenset[str] = frozenset()
+        if frames:
+            # A reattached fragment can also be in trial_atoms. It is not an addition.
+            fitted = trial_atoms.difference(original.atom_names())
+            invalid = _unattached_operand(template, residue, chemistry, fitted)
+            if invalid is not None:
+                return cls((), trial_atoms, invalid)
+            # Newly placed H can be angle partners of a retained isotope.
+            fitted = fitted.union(
+                name
+                for frame in frames
+                for name in frame.arms
+                if not original.has_atom(name) and anchors.get(name) == frame.parent
+            )
+        if not frames:
+            return cls((), trial_atoms)
+
+        # Each retained arm can limit feasibility. Only a separately supported
+        # parent-H pair can supply an independent target direction.
+        held = current_positions(source, rid)
+        inputs = {
+            name: held.read(name)
+            for name in {n for frame in frames for n in (frame.parent, *frame.arms)}
+            if name not in fitted and original.has_atom(name)
+        }
+        retained = frozenset(
+            name for name, point in inputs.items() if point.can_check_position()
+        )
+        independent = inputs.keys() - trial_atoms
+        directions = frozenset(
+            (frame.parent, h)
+            for frame in frames
+            for h in frame.hydrogens
+            if frame.parent in independent
+            and h in independent
+            and inputs[frame.parent].shares_observed_direction(inputs[h])
+        )
+        return cls(
+            tuple(frames),
+            trial_atoms,
+            fitted_positions=fitted,
+            retained_positions=retained,
+            observed_directions=directions,
+        )
+
+    @property
+    def positions(self) -> frozenset[str]:
+        """Operands checked by their finite XYZ, independent of direction support."""
+        if not self.retained_positions:
+            return self.fitted_positions
+        return self.fitted_positions | self.retained_positions
+
+    def direction_names(self, frame: HydrogenFrame) -> tuple[str, ...]:
+        """Return H arms that can guide a turn after the fixed frame passes."""
+        return tuple(
+            h for h in frame.hydrogens if (frame.parent, h) in self.observed_directions
+        )
+
+    def unavailable(self, residue: CompletionResiduePayload, name: str) -> bool:
+        """Check one operand at its current position before generating a turn."""
+        return _unavailable(residue, name, self.positions)
 
     def conflict(
         self,
@@ -196,12 +308,17 @@ class RetainedHydrogenConstraints:
         *,
         modeled: frozenset[str] = frozenset(),
     ) -> str | None:
-        """Check one assembled pose, counting only explicitly modeled zero rows."""
+        """Recheck fitted positions and affected terms on this assembly."""
 
         if self.uncertain is not None:
             return f"uncertain attachment of {self.uncertain} at the placement"
+        for name in sorted(self.fitted_positions):
+            if not residue.has_atom(name) or self.unavailable(residue, name):
+                return f"unavailable fitted coordinates for {name}"
         for frame in self.frames:
-            reason = frame.conflict(residue, self.trial_atoms, modeled)
+            reason = frame.conflict(
+                residue, self.trial_atoms, modeled, positions=self.positions
+            )
             if reason is not None:
                 return reason
         return None
@@ -281,6 +398,7 @@ def prepared_hydrogen_frames(
             CompletionResiduePayload.from_structure(prepared, rid),
             chemistry,
             added,
+            source=source,
         )
         if constraints.frames or constraints.uncertain is not None:
             frames.append(
@@ -420,7 +538,7 @@ def check_graft_port(
     if site is None:
         raise ValueError("missing_flank")
     hs: tuple[str, ...] = ()
-    heavy = set(template.expected_polymer_heavy_atom_names())
+    heavy = set(template.expected_heavy_atom_names())
     if port.atom_name == "C":
         if site.has_atom_site("OXT") or site.has_atom_site("OT2"):
             raise ValueError("existing_terminal_oxygen")

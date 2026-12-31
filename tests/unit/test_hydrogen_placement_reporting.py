@@ -39,7 +39,7 @@ def test_static_hydrogen_failure_reports_template_targets(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     source = _structure(47)
-    monkeypatch.setattr(hydrogen_core, "generate_hydrogen_patch", _raise_geometry_error)
+    monkeypatch.setattr(hydrogen_core, "generate_hydrogen_seed", _raise_geometry_error)
     result = add_hydrogens(source)
     issue = next(
         i
@@ -111,11 +111,10 @@ def test_successful_placement_has_no_false_geometry_warning() -> None:
 def test_unknown_static_hydrogen_is_not_added_without_a_parent(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def unknown_patch(*, site, patch, semantics, selected_hydrogen_names):
-        del site, semantics, selected_hydrogen_names
-        return patch.append_atoms(("HX",), (Vec3(0.0, 0.0, 1.0),))
+    def unknown_patch(*, patch, **kwargs):
+        return patch.append_atoms(("HX",), (Vec3(0.0, 0.0, 1.0),)), None
 
-    monkeypatch.setattr(hydrogen_core, "generate_hydrogen_patch", unknown_patch)
+    monkeypatch.setattr(hydrogen_core, "generate_hydrogen_seed", unknown_patch)
     result = add_hydrogens(_structure(47))
     assert any(i.atom_names == ("HX",) for i in result.issues)
     assert not result.structure.chain_site("A").residues[0].has_atom_site("HX")

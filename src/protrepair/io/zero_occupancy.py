@@ -12,8 +12,9 @@ from protrepair.chemistry.standard.components import build_standard_component_li
 from protrepair.diagnostics.events import ValidationIssue
 from protrepair.diagnostics.kinds import IssueSeverity, ValidationIssueKind
 from protrepair.errors import StructureNormalizationError
+from protrepair.io.atom_declarations import DeclarationTable
 from protrepair.structure.aggregate import ProteinStructure
-from protrepair.structure.constitution import ResidueSite
+from protrepair.structure.constitution import ResidueSite, StructureConstitution
 from protrepair.structure.geometry import StructureGeometry
 from protrepair.structure.labels import AtomRef, ResidueId
 from protrepair.structure.observation import StructureObservation
@@ -23,6 +24,7 @@ from protrepair.structure.provenance import (
     ZeroOccupancyOmission,
     ZeroOccupancyResidueOmission,
 )
+from protrepair.structure.slots import AtomIndex
 from protrepair.structure.source_connection import SourceAtomIdentity, SourceConnection
 from protrepair.structure.topology import (
     BondRelationshipType,
@@ -505,6 +507,73 @@ def _omission_atoms(
     return tuple(omissions)
 
 
+def _retained_indices(
+    original: StructureConstitution, retained: StructureConstitution
+) -> tuple[AtomIndex, ...]:
+    return tuple(
+        original.atom_index(AtomRef(residue.residue_id, atom.name))
+        for residue in retained.residue_slots
+        for atom in residue.atom_sites
+    )
+
+
+def declarations_after_omissions(
+    source: DeclarationTable, retained: StructureObservation
+) -> DeclarationTable:
+    """Project comparison rows through a source filter, including deferred omissions.
+
+    Parameters
+    ----------
+    source : DeclarationTable
+        Declarations bound before filtering.
+    retained : StructureObservation
+        Observation produced by withholding atoms from this same source.
+
+    Returns
+    -------
+    DeclarationTable
+        Original declarations at the new observation indices.
+
+    Raises
+    ------
+    ValueError
+        The observation cannot establish the same sites, roles and geometry
+        in the original order.
+    AtomNotFoundError
+        A retained atom name did not occur in the original residue.
+    """
+    original = source.observation
+    if retained is original:
+        return source
+    if not retained.constitution.atom_slots:
+        raise ValueError("expected a filtered observation from the same source")
+    for residue in retained.constitution.residue_slots:
+        parent = original.constitution.residue_or_ligand(residue.residue_id)
+        if parent is None or parent.component_id != residue.component_id:
+            raise ValueError("omissions cannot add or replace a component")
+        before = original.constitution.residue_index(residue.residue_id)
+        after = retained.constitution.residue_index(residue.residue_id)
+        if original.constitution.role_at(before) != retained.constitution.role_at(
+            after
+        ):
+            raise ValueError("omissions cannot change a residue's role")
+    indices = _retained_indices(original.constitution, retained.constitution)
+    rows = []
+    for slot, index in enumerate(indices):
+        if (
+            (slot > 0 and index.value <= indices[slot - 1].value)
+            or retained.constitution.atom_slots[slot]
+            is not original.constitution.atom_site_at(index)
+            or retained.geometry.atom_geometries[slot]
+            is not original.geometry.atom_geometry(index)
+        ):
+            raise ValueError("expected a filtered observation from the same source")
+        rows.append(source.rows[index.value])
+    return DeclarationTable(
+        retained, tuple(rows), source.before_omissions, source.population
+    )
+
+
 def project_zero_occupancy_omissions(
     selected: ProteinStructure,
     *,
@@ -551,11 +620,7 @@ def project_zero_occupancy_omissions(
             )
             for chain in constitution.chains
         )
-        retained_indices = tuple(
-            selected.constitution.atom_index(AtomRef(residue.residue_id, atom.name))
-            for residue in constitution.residue_slots
-            for atom in residue.atom_sites
-        )
+        retained_indices = _retained_indices(selected.constitution, constitution)
         geometry = StructureGeometry(
             constitution=constitution,
             atom_geometries=tuple(
@@ -577,6 +642,16 @@ def project_zero_occupancy_omissions(
             constitution=constitution,
             geometry=geometry,
             topology=topology,
+            occupancy_signs=(
+                tuple(observation.occupancy_signs[i.value] for i in retained_indices)
+                if observation.occupancy_signs
+                else ()
+            ),
+            ambiguous_formal_charges=frozenset(
+                ref
+                for ref in observation.ambiguous_formal_charges
+                if constitution.resolve_atom_index(ref) is not None
+            ),
             excluded_coordination_connections=observation.excluded_coordination_connections,
             source_connections=observation.unresolved_non_polymer_links,
             unresolved_polymer_endpoints=observation.unresolved_polymer_endpoints,

@@ -19,6 +19,7 @@ from protrepair.diagnostics.stereochemistry import (
 )
 from protrepair.errors import UnknownElementRadiusError
 from protrepair.structure import AtomRef, ProteinStructure
+from protrepair.structure.backbone_availability import current_positions
 from protrepair.structure.snapshot import ProteinStructureSnapshot
 from protrepair.transformer.completion.atom.outcome import GeometryPlacementOutcome
 from protrepair.transformer.completion.fragment_matching import ResidueFragmentMatch
@@ -139,6 +140,7 @@ def _assess_join(
     component_library: ComponentLibrary,
     *,
     trial_atoms: frozenset[str],
+    motion_references: frozenset[str],
     unsalvaged_fragments: frozenset[tuple[str, ...]],
 ) -> _AssessedPlacement | _JoinFailure:
     original = site.original_payload
@@ -216,8 +218,7 @@ def _assess_join(
     )
     squared_motion = fsum(
         original.position(name).distance_to(residue.position(name)) ** 2
-        for name in trial_atoms
-        if original.has_atom(name) and original.atom_geometry(name).occupancy > 0
+        for name in trial_atoms.intersection(motion_references)
     )
     return _AssessedPlacement(proposal, residue, quality, squared_motion)
 
@@ -257,6 +258,7 @@ def _assess_proposal(
     component_library: ComponentLibrary,
     *,
     trial_atoms: frozenset[str],
+    motion_references: frozenset[str],
     fragments: tuple[tuple[str, ...], ...],
 ) -> _AssessedPlacement | _JoinFailure:
     if not fragments:
@@ -266,6 +268,7 @@ def _assess_proposal(
             placed,
             component_library,
             trial_atoms=trial_atoms,
+            motion_references=motion_references,
             unsalvaged_fragments=frozenset(),
         )
 
@@ -302,6 +305,7 @@ def _assess_proposal(
             residue,
             component_library,
             trial_atoms=trial_atoms,
+            motion_references=motion_references,
             unsalvaged_fragments=eligible - retained,
         )
         if isinstance(assessment, _AssessedPlacement):
@@ -359,7 +363,8 @@ def _fit_branch(
     for alternative in hydrogen_guided_placements(
         site.template, seed.residue, constraints
     ):
-        if constraints.conflict(alternative) is not None:
+        conflict = constraints.conflict(alternative)
+        if conflict is not None:
             continue
         outcome = replace(
             seed.outcome,
@@ -371,6 +376,7 @@ def _fit_branch(
             alternative,
             library,
             trial_atoms=constraints.trial_atoms,
+            motion_references=frozenset(),
             unsalvaged_fragments=seed.quality.unsalvaged_fragments,
         )
         if isinstance(checked, _JoinFailure):
@@ -438,6 +444,13 @@ def select_heavy_placement(
     best: _AssessedPlacement | None = None
     refusal: str | None = None
     has_h = any(a.is_hydrogen() for a in site.original_payload.atom_sites)
+    held = current_positions(source, site.original_payload.residue_id)
+    motion_references = frozenset(
+        name
+        for name in target_atom_names
+        if site.original_payload.has_atom(name)
+        and held.read(name).measured_direction_operand()
+    )
     for proposal in proposals:
         placed = site.payload(proposal.snapshot)
         assert placed is not None
@@ -457,19 +470,17 @@ def select_heavy_placement(
 
         # Reattached atoms participate even when the fit reproduces their XYZ exactly.
         trial_atoms = frozenset(target_atom_names).intersection(placed.atom_names())
-        if pruned or has_h:
-            placed = _assemble_placement(
-                site.original_payload, placed, target_atom_names
-            )
-            proposal = replace(
-                proposal, snapshot=site.replace_residue(original, placed)
-            )
+        # Several generators return a complete residue, including copies
+        # of unchanged input rows. Publish only their requested writes.
+        placed = _assemble_placement(site.original_payload, placed, target_atom_names)
+        proposal = replace(proposal, snapshot=site.replace_residue(original, placed))
         assessment = _assess_proposal(
             site,
             proposal,
             placed,
             component_library,
             trial_atoms=trial_atoms,
+            motion_references=motion_references,
             fragments=fragments,
         )
         if isinstance(assessment, _JoinFailure):
@@ -486,6 +497,7 @@ def select_heavy_placement(
                 assessment.residue,
                 chemistry,
                 trial_atoms,
+                source=source,
             )
             conflict = constraints.conflict(assessment.residue)
             if conflict is not None:
@@ -497,9 +509,9 @@ def select_heavy_placement(
                     continue
                 assessment = fitted
         if best is None or assessment.improves_on(best, source, component_library):
-            if assessment.quality == _PlacementQuality():
-                return assessment.outcome
             best = assessment
+            if assessment.quality == _PlacementQuality():
+                break
 
     if best is not None:
         return best.outcome

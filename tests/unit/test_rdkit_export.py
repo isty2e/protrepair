@@ -534,15 +534,29 @@ def test_native_export_preserves_resolved_disulfide_relationship():
     assert bond.GetIntProp("protrepair_bond_order") == 1
 
 
-def test_native_export_keeps_unknown_b_factor_distinct_from_explicit_zero():
+@pytest.mark.parametrize("occupancy", (0.0, 0.43, 1.0))
+def test_native_export_preserves_assigned_and_unassigned_scalars(occupancy):
     structure = _structure(
         (
-            atom_payload("H1", "H", Vec3(0, 0, 0), formal_charge=0),
-            atom_payload("H2", "H", Vec3(0, 0, 1), formal_charge=0, b_factor=0.0),
+            atom_payload("H1", "H", Vec3(0, 0, 0), formal_charge=0, occupancy=None),
+            atom_payload(
+                "H2",
+                "H",
+                Vec3(0, 0, 1),
+                formal_charge=0,
+                b_factor=0.0,
+                occupancy=occupancy,
+            ),
         ),
         ((0, 1, 1, BondRelationshipType.COVALENT, False),),
     )
     native = to_rdkit_molecule(structure)
+    first, second = native.GetAtoms()
+    assert not first.GetBoolProp("protrepair_occupancy_known")
+    assert first.GetPDBResidueInfo().GetOccupancy() == 1.0
+    assert second.GetBoolProp("protrepair_occupancy_known")
+    assert second.GetPDBResidueInfo().GetOccupancy() == occupancy
+    assert structure.geometry.atom_geometry(AtomIndex(0)).occupancy is None
     assert not native.GetAtomWithIdx(0).GetBoolProp("protrepair_b_factor_known")
     assert native.GetAtomWithIdx(1).GetBoolProp("protrepair_b_factor_known")
     assert all(

@@ -43,7 +43,7 @@ class MicrostateHydrogenPlacement:
         original geometry, unless the patch explicitly requests repositioning.
     generated_position : bool, optional
         Whether the position was built from the site geometry rather than
-        retained. A generated position can inherit zero occupancy.
+        retained. Repositioning a supplied atom keeps its own fields.
 
     Raises
     ------
@@ -68,8 +68,10 @@ class MicrostateHydrogenPlacement:
             raise ValueError("microstate H parents must be canonical atom names")
         if (
             not all(isfinite(value) for value in self.geometry.position)
-            or not isfinite(self.geometry.occupancy)
-            or not 0.0 <= self.geometry.occupancy <= 1.0
+            or (
+                self.geometry.occupancy is not None
+                and not 0.0 <= self.geometry.occupancy <= 1.0
+            )
             or (
                 self.geometry.b_factor is not None
                 and (not isfinite(self.geometry.b_factor) or self.geometry.b_factor < 0)
@@ -77,24 +79,9 @@ class MicrostateHydrogenPlacement:
         ):
             raise ValueError("microstate H geometry must have valid finite scalars")
 
-    def confirms_position(self, written: AtomGeometry) -> bool:
-        """Check the origin of a hydrogen position after applying the patch.
-
-        Parameters
-        ----------
-        written : AtomGeometry
-            Current geometry of this hydrogen on the published structure.
-
-        Returns
-        -------
-        bool
-            True for the same generated position, or an observed position
-            with positive occupancy in both the placement and the structure.
-        """
-        return written.position == self.geometry.position and (
-            self.generated_position
-            or (self.geometry.occupancy > 0 and written.occupancy > 0)
-        )
+    def matches_position(self, written: AtomGeometry) -> bool:
+        """Check only XYZ. A retained match need not have an observed direction."""
+        return written.position == self.geometry.position
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -298,7 +285,11 @@ class AminoAcidMicrostatePatch:
                 if name not in observed:
                     atom = residue.atom_site(name)
                 placed = geometry.atom_geometry(name)
-            if name in self.reposition_hydrogens:
+            # Rebuilding may select the retained input row itself. Only a
+            # genuine offer replaces that row, even when the XYZ agree.
+            if name in self.reposition_hydrogens and (
+                entry.generated_position or placed != entry.geometry
+            ):
                 placed = placed.with_position(entry.geometry.position)
             residue = residue.with_atom_site(atom)
             geometry = geometry.with_atom_geometry(name, placed)
@@ -328,7 +319,8 @@ class PolymerMicrostatePatch(AminoAcidMicrostatePatch):
 
 
 def apply_polymer_microstate_patches(
-    structure: ProteinStructure, patches: tuple[PolymerMicrostatePatch, ...]
+    structure: ProteinStructure,
+    patches: tuple[PolymerMicrostatePatch, ...],
 ) -> ProteinStructure:
     """Apply complete site patches only to canonical polymer occurrences.
 

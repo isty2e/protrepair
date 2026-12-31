@@ -38,6 +38,7 @@ def _turns(
     frame: HydrogenFrame,
     anchor: str,
     tips: set[str],
+    directions: tuple[str, ...],
 ) -> Iterator[float]:
     """Solve the H-X-Y angle bounds along the rotation circle, in radians."""
     if frame.angle_degrees is None:
@@ -50,8 +51,6 @@ def _turns(
     boundaries = {0.0}
     ideal = set()
     for name in frame.hydrogens:
-        if residue.atom_geometry(name).occupancy <= 0:
-            continue
         h = normalized_vector_or_none(residue.position(name).to_array() - center)
         if h is None:
             return
@@ -68,6 +67,10 @@ def _turns(
                 continue
             phase = atan2(b, a)
             for delta in (0.0, -XH_ANGLE_TOLERANCE_DEGREES, XH_ANGLE_TOLERANCE_DEGREES):
+                # Every fixed arm cuts the feasible intervals. Only a supported
+                # direction can also propose the ideal angle inside an interval.
+                if delta == 0 and name not in directions:
+                    continue
                 ratio = (cos(radians(frame.angle_degrees + delta)) - offset) / amplitude
                 if abs(ratio) > 1:
                     continue
@@ -127,19 +130,19 @@ def hydrogen_guided_placements(
     anchor = fixed.pop()
     branch = _terminal_branch(template, parent, tips)
     observed_frame = replace(frame, arms=(anchor, *frame.hydrogens))
+    directions = constraints.direction_names(frame)
     if (
-        not branch <= constraints.trial_atoms
+        not directions
+        or not branch <= constraints.trial_atoms
         or len(frame.arms) > 4
-        or any(
-            residue.atom_geometry(n).occupancy <= 0 for n in (anchor, parent, *branch)
-        )
-        or observed_frame.conflict(residue) is not None
+        or any(constraints.unavailable(residue, n) for n in (anchor, parent, *branch))
+        or observed_frame.conflict(residue, positions=constraints.positions) is not None
     ):
         return
     names = sorted(branch)
     center = residue.position(parent)
     rotation = AxisRotation.from_points(center, residue.position(anchor))
-    for turn in _turns(residue, frame, anchor, tips):
+    for turn in _turns(residue, frame, anchor, tips, directions):
         positions = rotation.rotate_points(
             (residue.position(name) for name in names),
             origin=center,

@@ -22,7 +22,7 @@ from protrepair.scope import WholeStructureScope
 from protrepair.state import ClashObservationMode, HydrogenCoverageState
 from protrepair.state.chemistry_observation import StructureChemistryObservation
 from protrepair.structure.labels import AtomRef, ResidueId
-from protrepair.structure.provenance import FileFormat
+from protrepair.structure.provenance import FileFormat, PolymerComponentChange
 from protrepair.transformer.completion.hydrogen.protonation import (
     histidine_microstate_requests,
 )
@@ -87,6 +87,31 @@ def test_site_only_request_needs_no_global_goal_or_terminal_oxygen():
     assert set(after.atom_site_names()) - set(before.atom_site_names()) == {"HD2"}
     again = _process(result.structure, request).site_protonation_report
     assert again is not None and again.outcomes[0].status.value == "already_satisfied"
+
+
+def test_ambiguous_source_charge_notice_follows_the_selected_site_outcome():
+    pdb = write_structure_string(_asp(), FileFormat.PDB)
+    oxygen = next(
+        row
+        for row in pdb.splitlines()
+        if row[12:16].strip() == "OD2" and int(row[22:26]) == ASP.seq_num
+    )
+    neutral = oxygen[:6] + "99999" + oxygen[11:78] + "0+"
+    source = read_structure_string(
+        pdb.replace(oxygen, oxygen + "\n" + neutral), FileFormat.PDB
+    )
+    kind = ValidationIssueKind.AMBIGUOUS_SOURCE_CHARGE_ASSIGNED
+    ref = AtomRef(ASP, "OD2")
+    refused = _process(source, SiteProtonation(ASP, SIDE, site_charge=0))
+    index = refused.structure.constitution.atom_index(ref)
+    assert refused.structure.topology.formal_charge(index) is None
+    assert not any(issue.kind is kind for issue in refused.issues)
+
+    applied = _process(source, SiteProtonation(ASP, SIDE, site_charge=-1))
+    index = applied.structure.constitution.atom_index(ref)
+    assert applied.structure.topology.formal_charge(index) == -1
+    (notice,) = (issue for issue in applied.issues if issue.kind is kind)
+    assert notice.residue_id == ASP and notice.atom_names == ("OD2",)
 
 
 def test_ambiguous_charge_stays_unmet_and_absent_sibling_does_not_abort():
@@ -273,6 +298,42 @@ def test_site_request_changes_the_hydrogen_inventory_used_for_contacts():
         assert charged == StructureChemistryObservation(source).interaction_facts
 
     assert observation.interaction_facts == before
+
+
+@pytest.mark.parametrize("reverse", (False, True))
+def test_h_coverage_rechecks_each_bound_site_after_equal_substitutions(reverse):
+    second = ResidueId("A", 44)
+    source = _his(two=True)
+
+    def restored():
+        # Two independent substitutions away from HIS and back to HIS.
+        change = PolymerComponentChange(second, "HIS", "HIS", replaced_chemistry=True)
+        provenance = replace(source.provenance, polymer_component_changes=(change,))
+        return process_structure(
+            source.with_provenance(provenance), requested_goals=H_GOAL
+        ).structure
+
+    bound, other = restored(), restored()
+    assert bound == other
+    requests = (
+        SiteProtonation(HIS, SIDE, site_charge=0, parent_hydrogens={"NE2": 1}),
+        SiteProtonation(second, SIDE, site_charge=1),
+    )
+    first, last = (other, bound) if reverse else (bound, other)
+
+    def coverage(observation):
+        return observation.whole_structure_facts()[1].hydrogen_coverage_state
+
+    with site_protonation_run(BoundSiteProtonations.bind(bound, requests)):
+        observed = StructureChemistryObservation(first)
+        cold = observed.for_structure(last)
+        expected = coverage(StructureChemistryObservation(last))
+        assert expected is (
+            HydrogenCoverageState.PARTIAL if reverse else HydrogenCoverageState.COMPLETE
+        )
+        assert coverage(cold) is expected
+        assert coverage(observed) is not expected
+        assert coverage(observed.for_structure(last)) is expected
 
 
 @pytest.mark.parametrize("whole_structure", (True, False), ids=("goal", "prerequisite"))

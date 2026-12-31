@@ -3,7 +3,7 @@
 from collections import defaultdict
 from collections.abc import Iterator, Mapping
 from itertools import chain, pairwise, product
-from math import floor, isfinite
+from math import floor
 
 from protrepair.chemistry.component.library import ComponentLibrary
 from protrepair.chemistry.microstate.polymer import PolymerMicrostateSite
@@ -18,6 +18,7 @@ from protrepair.structure.aggregate import ProteinStructure
 from protrepair.structure.constitution import ResidueSite
 from protrepair.structure.labels import AtomRef, ResidueId
 from protrepair.structure.peptide import has_verified_backbone_link
+from protrepair.structure.positions import ResiduePositions
 from protrepair.structure.topology import BondRelationshipType
 from protrepair.transformer.completion.shared.peptide_attachment import (
     XH_LENGTH,
@@ -29,8 +30,16 @@ from protrepair.transformer.completion.shared.peptide_attachment import (
 class BackboneEnvironment:
     """Verified peptide neighbors and retained atoms used for contact checks."""
 
-    def __init__(self, structure: ProteinStructure, library: ComponentLibrary) -> None:
+    def __init__(
+        self,
+        structure: ProteinStructure,
+        library: ComponentLibrary,
+        *,
+        targets: frozenset[AtomRef] = frozenset(),
+        rechecking: frozenset[AtomRef] = frozenset(),
+    ) -> None:
         self.structure = structure
+        self.rechecking = rechecking
         c = structure.constitution
         self.left: dict[ResidueId, ResidueSite] = {}
         self.right: dict[ResidueId, ResidueSite] = {}
@@ -39,7 +48,7 @@ class BackboneEnvironment:
         )
         self.radii: dict[AtomRef, float] = {}
         self.hydrogens: set[AtomRef] = set()
-        self._positive: dict[AtomRef, Vec3] = {}
+        self._present: dict[AtomRef, Vec3] = {}
         self._elements: dict[AtomRef, str] = {}
         self._explicit_h: set[AtomRef] = set()
         self._heavy_neighbors: dict[AtomRef, set[AtomRef]] = defaultdict(set)
@@ -93,9 +102,11 @@ class BackboneEnvironment:
                 self.left[after.residue_id] = before
                 self.right[before.residue_id] = after
         for site in c.residue_slots:
+            positions = ResiduePositions(structure, site.residue_id)
             for atom in site.atom_sites:
                 ref = AtomRef(site.residue_id, atom.name)
-                g = structure.geometry.atom_geometry(c.atom_index(ref))
+                point = positions.read(atom.name)
+                g = point.geometry
                 self._elements[ref] = atom.element
                 self.radii[ref] = van_der_waals_radius_angstrom(
                     "H" if atom.is_hydrogen() else atom.element
@@ -103,12 +114,19 @@ class BackboneEnvironment:
                 if atom.is_hydrogen():
                     self.hydrogens.add(ref)
                 if (
-                    g.occupancy > 0
-                    and isfinite(g.occupancy)
-                    and all(isfinite(x) for x in g.position)
+                    ref in rechecking
+                    or (ref in targets and point.backbone_target())
+                    or not point.finite_point()
                 ):
-                    self.cells[self.cell(g.position)].append((ref, g.position))
-                    self._positive[ref] = g.position
+                    continue
+                if atom.is_hydrogen() and point.source_placeholder():
+                    continue
+                # A retained heavy site can obstruct a fit without defining it.
+                self.cells[self.cell(g.position)].append((ref, g.position))
+                if point.can_check_position() and (
+                    atom.is_hydrogen() or not point.backbone_target()
+                ):
+                    self._present[ref] = g.position
 
         self._chemistry = (
             PolarContactChemistry(c, structure.topology, library)
@@ -121,9 +139,14 @@ class BackboneEnvironment:
     def cell(point: Vec3) -> tuple[int, ...]:
         return tuple(floor(x / 6.0) for x in point)
 
-    def positive_anchor(self, ref: AtomRef, element: str) -> Vec3 | None:
-        """Return a finite positive-occupancy coordinate for the expected element."""
-        return self._positive.get(ref) if self._elements.get(ref) == element else None
+    def can_anchor(self, ref: AtomRef) -> bool:
+        """Separate support for fitting from fixed positions used for checks."""
+        point = ResiduePositions(self.structure, ref.residue_id).read(ref.atom_name)
+        return point.supports_backbone_fit()
+
+    def fixed_position(self, ref: AtomRef, element: str) -> Vec3 | None:
+        """Return the retained position, even when excluded from the fit."""
+        return self._present.get(ref) if self._elements.get(ref) == element else None
 
     def hydrogen_parent(self, ref: AtomRef) -> AtomRef | None:
         """Return the unique local parent consistent with the selected H identity."""
@@ -287,7 +310,7 @@ class BackboneEnvironment:
             return False
         if other == parent:
             return self.fits_hydrogen_parent(h, point, parent, q, proposed)
-        center = proposed.get(parent, self._positive.get(parent))
+        center = proposed.get(parent, self._present.get(parent))
         if center is None:
             return False
         other_is_h = other in self.hydrogens

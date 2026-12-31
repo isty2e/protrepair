@@ -459,7 +459,7 @@ Such requests report `UNSUPPORTED`; use a whole-structure H goal instead.
 | --- | --- |
 | `structure` | Preferred final canonical structure |
 | `repairs` | Ordered repair events applied to the selected result |
-| `issues` | Structured warnings and errors |
+| `issues` | Informational notices, warnings and errors |
 | `validation_report` | [Final polymer geometry checks](#final-geometry-checks), including measurement gaps |
 | `analyses` | Optional `AnalysisBundle` |
 | `requested_goal_report` | Per-goal outcomes; `process_structure()` returns an empty report when no goals were requested |
@@ -471,6 +471,10 @@ Useful methods include `has_errors()`, `has_warnings()`, `repair_count()`,
 `error_count()`, `warning_count()`, `issue_count()`,
 `requested_goal_completion_verdict()`, and
 `requested_goals_fully_satisfied()`.
+
+`issue_count()` includes informational notices such as an
+[assignment at a site with ambiguous input charge](ingress-policy.md#original-chemistry-observations).
+Use `has_warnings()` and `has_errors()` to check those severities separately.
 
 During local refinement, `HYDROGEN_REPOSITIONED` identifies a supplied
 zero-occupancy H, D or T placed while [restoring a branch](concepts.md).
@@ -567,6 +571,24 @@ Import these functions from `protrepair.io`:
 Writers project canonical topology and residue roles. They do not maintain a
 separate writer-owned connectivity model.
 
+`AtomGeometry.occupancy` is a `float` or `None`. Completion leaves occupancy,
+B factor and altloc unset on new atoms without their own field values.
+Moving an existing atom preserves its fields, including an explicit zero.
+An unset occupancy means only that the structure carries no value. It
+doesn't identify a new atom or authorize a move. For direct construction,
+`AtomGeometry(position)` still sets occupancy to 1.0. Use
+`AtomGeometry(position, occupancy=None)` to leave it unset.
+
+The reader leaves occupancy unset when all possible source rows omit
+it, for example with a blank PDB field or an mmCIF `?` or `.`.
+For an unset occupancy, mmCIF writes `?`, which reads back
+as `None`. PDB writes `1.00`, which reads back as a positive declaration.
+Neither writer changes the structure.
+
+Copying an atom preserves its position evidence. Use `with_position` for
+a new placement, even if the fit returns the same XYZ. The two positions
+can have different roles in an [observed H direction](concepts.md#planning-and-transformation).
+
 PDB output supports two-character chains and uppercase hybrid-36 numbers.
 It permits coordinate rounding down to two decimal places and variable
 B-factor precision, but does not silently shorten identifiers or clamp values.
@@ -610,6 +632,7 @@ RDKit fields:
 | Property | Location | Meaning |
 | --- | --- | --- |
 | `protrepair_formal_charge_known` | Atom | Whether current canonical charge is assigned |
+| `protrepair_occupancy_known` | Atom | Whether the structure carries an occupancy. If not, the native occupancy is 1.0. |
 | `protrepair_b_factor_known` | Atom | Whether the copied B factor is known; otherwise native temperature factor is zero |
 | `protrepair_source_element` | Atom | Source element symbol, including D/T aliases |
 | `protrepair_relationship_type` | Bond | Canonical chemical relationship |

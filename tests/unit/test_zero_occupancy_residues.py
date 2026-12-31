@@ -26,6 +26,7 @@ from protrepair.sources import (
 )
 from protrepair.state import HydrogenCoverageState
 from protrepair.structure import AtomRef, ProteinStructure, ResidueId, StructureIngress
+from protrepair.structure.geometry import AtomGeometry, StructureGeometry
 from protrepair.structure.peptide import are_peptide_adjacent
 from protrepair.structure.sequence_boundary import PeptideSequenceBoundary
 from protrepair.transformer.completion.span_reconstruction import (
@@ -503,6 +504,37 @@ def _reconstruct(
         donor_preceding_residue_id=LEFT,
         donor_following_residue_id=RIGHT,
     )
+
+
+@pytest.mark.parametrize("occupancy", [1.0, 0.0, None])
+def test_recorded_gap_requires_positive_supplied_donor_points(occupancy):
+    source = _read(_rows())
+    file_donor = _donor()
+    donor = file_donor.with_provenance(
+        replace(file_donor.provenance, ingress=StructureIngress(FileFormat.PDB))
+    )
+    # Losing the observation does not make file points caller-supplied.
+    assert isinstance(_reconstruct(source, donor), SpanReconstructionFailure)
+    target = donor.constitution.atom_index(AtomRef(GAP, "CB"))
+    supplied = ProteinStructure.from_payload(
+        constitution=donor.constitution,
+        geometry=StructureGeometry(
+            constitution=donor.constitution,
+            atom_geometries=tuple(
+                AtomGeometry(point, occupancy if index == target else 1.0)
+                for index, point in donor.geometry.iter_positions()
+            ),
+        ),
+        topology=donor.topology,
+        polymer_blueprint=donor.polymer_blueprint,
+        provenance=donor.provenance,
+    )
+    result = _reconstruct(source, supplied)
+    if occupancy == 1.0:
+        assert isinstance(result, ReconstructedSpanCandidate)
+    else:
+        assert isinstance(result, SpanReconstructionFailure)
+        assert "positive donor occupancy at A:4.CB" in result.message
 
 
 def test_known_gap_uses_existing_explicit_reconstruction_and_keeps_history():

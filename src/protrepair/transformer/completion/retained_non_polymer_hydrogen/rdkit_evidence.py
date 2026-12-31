@@ -145,7 +145,7 @@ def hydrogenate_retained_non_polymer_payload_with_evidence_result(
         evidence, bond_order_constraints=bond_order_constraints
     )
     return EvidenceHydrogenationResult(
-        payload=payload.apply_patch(
+        payload=payload.apply_hydrogen_patch(
             rdkit_patch.rdkit_hydrogen_append_patch(
                 payload,
                 hydrogenated_molecule=hydrogenated_molecule,
@@ -272,11 +272,8 @@ def place_coordinated_template_hydrogens(
         )
     return payload.apply_patch(
         OrderedAtomPatch.from_atom_coordinates(
-            atom_names=list(payload.atom_names()),
-            atom_coordinates=[
-                positions.get(name, payload.position(name))
-                for name in payload.atom_names()
-            ],
+            atom_names=list(positions),
+            atom_coordinates=list(positions.values()),
         )
     )
 

@@ -7,6 +7,7 @@ from itertools import accumulate, pairwise
 
 import gemmi
 
+from protrepair.io.pdb_records import pdb_entry_lines
 from protrepair.io.source_identity import normalize_chain_id
 from protrepair.io.source_peptide import SourcePolymerLabels
 from protrepair.relation.sequence_embedding import SequenceEmbedding
@@ -61,7 +62,7 @@ def pdb_seqres_sequences(contents: str) -> dict[str, tuple[str, ...]]:
     chains: dict[str, list[str]] = defaultdict(list)
     headers: dict[str, tuple[int, int]] = {}
     invalid: set[str] = set()
-    for line in contents.splitlines():
+    for line in pdb_entry_lines(contents):
         if not line.startswith("SEQRES"):
             continue
         chain = normalize_chain_id(line[10:12])

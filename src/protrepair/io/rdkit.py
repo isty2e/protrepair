@@ -51,7 +51,8 @@ def to_rdkit_molecule(structure: ProteinStructure) -> Mol:
         a full-precision 3D conformer, isotope and residue identity, and stereo
         assigned from coordinates. Nonmetal unknown charge is represented as
         zero with ``protrepair_formal_charge_known=False`` on the atom, not as
-        new canonical evidence. Omitted hydrogen-bond interactions are counted
+        new canonical evidence. An unspecified occupancy uses 1.0 with
+        ``protrepair_occupancy_known=False``. Omitted hydrogen bonds are counted
         in ``protrepair_omitted_hydrogen_bonds`` on the molecule.
 
     Raises
@@ -135,6 +136,7 @@ def _add_atoms(structure: ProteinStructure, molecule: RWMol) -> None:
             )
         atom.SetFormalCharge(0 if charge is None else charge)
         atom.SetBoolProp("protrepair_formal_charge_known", charge is not None)
+        atom.SetBoolProp("protrepair_occupancy_known", geometry.occupancy is not None)
         atom.SetBoolProp("protrepair_b_factor_known", geometry.b_factor is not None)
         atom.SetProp("protrepair_source_element", site.element_identity.source_symbol)
         atom.SetNoImplicit(True)
@@ -153,7 +155,7 @@ def _add_atoms(structure: ProteinStructure, molecule: RWMol) -> None:
         info.SetInsertionCode(ref.residue_id.insertion_code or "")
         info.SetIsHeteroAtom(residue.is_hetero)
         info.SetAltLoc(geometry.altloc or "")
-        info.SetOccupancy(geometry.occupancy)
+        info.SetOccupancy(geometry.occupancy_for_numeric_output())
         info.SetTempFactor(0.0 if geometry.b_factor is None else geometry.b_factor)
         atom.SetMonomerInfo(info)
         molecule.AddAtom(atom)

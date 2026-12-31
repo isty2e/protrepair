@@ -60,6 +60,8 @@ def cleanup_residual_hydrogen_clashes(
     fixed_hydrogen_atom_refs : frozenset[AtomRef], optional
         Hydrogens whose original coordinates must remain unchanged, even when a
         component placement program otherwise selects their names.
+    preparation : AminoAcidPreparation or None
+        Existing chemistry preparation for planning cleanup.
 
     Returns
     -------

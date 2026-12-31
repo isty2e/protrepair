@@ -4,6 +4,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 
+from protrepair.chemistry.restraint.template import AngleRestraintTarget
 from protrepair.diagnostics.clashes import StericClash
 from protrepair.diagnostics.events import ValidationIssue
 from protrepair.diagnostics.geometry import BondAngleOutlier, BondLengthOutlier
@@ -12,15 +13,22 @@ from protrepair.diagnostics.near_covalent import NearCovalentContact
 from protrepair.errors import RefinementError
 from protrepair.scope import Scope
 from protrepair.structure import ProteinStructure
-from protrepair.structure.labels import ResidueId
 from protrepair.transformer.artifacts import RegionTransformationResult
 from protrepair.transformer.completion.shared.peptide_attachment import (
     PreparedHydrogenFrame,
 )
 from protrepair.transformer.refinement.observations import (
+    MeasurementGap,
     ProductEvidence,
     RefinementObservations,
     refinement_focus_residue_ids,
+)
+from protrepair.transformer.refinement.product_comparison import (
+    ContactChange,
+    GeometryChange,
+    ProductTransitionFacts,
+    geometry_term_names,
+    grading_key,
 )
 from protrepair.transformer.refinement.result import ShortenedStep
 
@@ -530,37 +538,6 @@ def _focus_metrics_order_key(
     )
 
 
-def _length_key(
-    bond: BondLengthOutlier,
-) -> tuple[ResidueId, str, str, str, float, float, bool]:
-    left, right = sorted((bond.atom_name_1, bond.atom_name_2))
-    return (
-        bond.residue_id,
-        bond.component_id,
-        left,
-        right,
-        bond.expected_distance_angstrom,
-        bond.tolerance_angstrom,
-        bond.restraint_backed,
-    )
-
-
-def _angle_key(
-    angle: BondAngleOutlier,
-) -> tuple[ResidueId, str, str, str, str, float, float, bool]:
-    left, right = sorted((angle.atom_name_1, angle.atom_name_2))
-    return (
-        angle.residue_id,
-        angle.component_id,
-        left,
-        angle.center_atom_name,
-        right,
-        angle.minimum_angle_degrees,
-        angle.maximum_angle_degrees,
-        angle.restraint_backed,
-    )
-
-
 class BondOutlierPolicy(Enum):
     """When a new or worsened bond length finding can remain in a product."""
 
@@ -584,6 +561,102 @@ def _increased(previous: float, current: float) -> bool:
     return current > previous + 1.0e-9
 
 
+def _measurement_detail(
+    previous: float | MeasurementGap, value: float, unit: str
+) -> str:
+    if isinstance(previous, MeasurementGap):
+        return f"{previous.value} -> {value:.3f} {unit}"
+    if previous == value:
+        return f"unchanged at {value:.3f} {unit}"
+    detail = f"{previous:.3f} -> {value:.3f} {unit}"
+    if f"{previous:.3f}" == f"{value:.3f}":
+        detail += f"; delta {value - previous:+.3g} {unit}"
+    return detail
+
+
+def _unmatched_reason(facts: ProductTransitionFacts, change: GeometryChange) -> str:
+    term = change.current
+    assert term is not None
+    previous = facts.before.measure_term(*change.term)
+    if isinstance(term, BondAngleOutlier):
+        kind, value, unit = "angle", term.observed_angle_degrees, "deg"
+    else:
+        kind, value, unit = "bond", term.observed_distance_angstrom, "A"
+    detail = _measurement_detail(previous, value, unit)
+    if term.restraint_backed and previous is not MeasurementGap.DIFFERENT_SITE:
+        targets = facts.after.bound_targets(*change.term)
+        if targets:
+            prior = facts.before.bound_targets(*change.term)
+            if not prior:
+                detail += "; newly applicable restraint"
+            elif targets != prior:
+                detail += "; changed restraint"
+    label = f"{kind} outlier"
+    if change.prior:
+        if all(not old.restraint_backed for old in change.prior):
+            detail += "; previously outside fallback limits"
+        else:
+            detail += "; previously outside different limits"
+    else:
+        label = f"newly reported {label}"
+    names = "-".join(geometry_term_names(term))
+    return f"{label} at {term.residue_id.display_token()} {names} ({detail})"
+
+
+def _lost_measurement_reason(facts: ProductTransitionFacts) -> str | None:
+    for term, target in facts.lost_measurements():
+        bound = facts.after.bound_targets(*term)
+        assert bound is not None
+        details = []
+        if target in bound:
+            reason = "lost geometry measurement"
+        elif bound:
+            reason = "changed geometry reference"
+            if all(
+                (
+                    t.esd_degrees
+                    if isinstance(t, AngleRestraintTarget)
+                    else t.esd_angstrom
+                )
+                is None
+                for t in bound
+            ):
+                details.append("no ESD")
+        else:
+            reason = "lost geometry reference"
+        measurement = facts.after.measure_term(*term)
+        if isinstance(measurement, MeasurementGap):
+            details.append(measurement.value)
+        if details:
+            reason += f" ({'; '.join(details)})"
+        names = "-".join(geometry_term_names(target))
+        return f"{reason} at {term.residue_id.display_token()} {names}"
+    return None
+
+
+def _new_clash_reason(facts: ProductTransitionFacts, hit: ContactChange) -> str:
+    names = " / ".join(ref.display_token() for ref in hit.pair)
+    before = facts.before.contact_geometry(hit.pair)
+    details = []
+    for label, sites in (
+        ("absent", before.missing),
+        ("unavailable", before.unavailable),
+        ("placeholder", before.placeholders),
+    ):
+        if sites:
+            detail = ", ".join(ref.display_token() for ref in hit.pair if ref in sites)
+            details.append(f"{label} before: {detail}")
+    if before.distance is not None:
+        after = facts.after.contact_geometry(hit.pair)
+        if after.distance is not None:
+            details.append(
+                "separation "
+                + _measurement_detail(before.distance, after.distance, "A")
+            )
+    suffix = f" ({'; '.join(details)})" if details else ""
+    return f"newly reported all-atom clash at {names}{suffix}"
+
+
 def product_regression(
     before: ProductEvidence,
     after: ProductEvidence,
@@ -595,7 +668,8 @@ def product_regression(
     Parameters
     ----------
     before, after : ProductEvidence
-        Parent and trial under the same chemistry and diagnostic rules.
+        Parent and trial from the same observation path and diagnostic
+        policy. The applicable restraints can change as chemistry becomes known.
     policy : BondOutlierPolicy
         Admission of length findings. Findings remain in the geometry report.
 
@@ -604,57 +678,54 @@ def product_regression(
     str or None
         A witness for rejection, or None when no comparison vetoes the trial.
     """
-    lost = before.assessed - after.assessed
-    if lost:
+    facts = ProductTransitionFacts(before, after)
+    if lost := facts.lost_centers:
         return f"lost stereochemistry at {min(lost).display_token()}"
-    if new := after.violations - before.violations:
+    if new := facts.new_violations:
         return f"new stereochemistry violation at {min(new).display_token()}"
-    if unavailable := after.unavailable - before.unavailable:
+    if unavailable := facts.newly_unavailable:
         return f"lost contact coverage at {min(unavailable).display_token()}"
-    current = {row.residue_id: row for row in after.coverage}
-    for row in before.coverage:
-        other = current.get(row.residue_id)
-        if row.measured_targets and (
-            other is None
-            or other.component_id != row.component_id
-            or (
-                other.measured_targets != row.measured_targets
-                and not set(row.measured_targets).issubset(other.measured_targets)
-            )
-        ):
-            return f"lost geometry reference at {row.residue_id.display_token()}"
+    if reason := _lost_measurement_reason(facts):
+        return reason
 
-    for pair, depth in after.overlaps.items():
-        if _increased(before.overlaps.get(pair, 0.0), depth):
-            names = " / ".join(r.display_token() for r in pair)
-            return f"new or worsened all-atom clash at {names}"
-    improved = any(
-        _increased(after.overlaps.get(pair, 0.0), depth)
-        for pair, depth in before.overlaps.items()
-    )
+    improved = False
+    for hit in facts.contacts(changed_depths_only=True):
+        # This admission rule charges only reported overlap. It does not
+        # assign a measured zero to an unreported pair in the observations.
+        old = 0.0 if hit.before is None else hit.before
+        depth = 0.0 if hit.after is None else hit.after
+        if _increased(old, depth):
+            if hit.before is None:
+                return _new_clash_reason(facts, hit)
+            names = " / ".join(ref.display_token() for ref in hit.pair)
+            return f"worsened all-atom clash at {names}"
+        improved = improved or _increased(depth, old)
 
-    angles = {
-        _angle_key(a): a.deviation_degrees()
-        for a in before.geometry.bond_angle_outliers
-    }
-    for angle in after.geometry.bond_angle_outliers:
-        if _increased(angles.get(_angle_key(angle), -1), angle.deviation_degrees()):
-            return (
-                f"worsened angle at {angle.residue_id.display_token()} "
-                f"{angle.atom_name_1}-{angle.center_atom_name}-{angle.atom_name_2}"
-            )
-    lengths = {
-        _length_key(b): b.deviation_angstrom()
-        for b in before.geometry.bond_length_outliers
-    }
-    for bond in after.geometry.bond_length_outliers:
-        if _increased(
-            lengths.get(_length_key(bond), -1), bond.deviation_angstrom()
-        ) and not policy.allows(bond, clash_improved=improved):
-            return (
-                f"worsened bond at {bond.residue_id.display_token()} "
-                f"{bond.atom_name_1}-{bond.atom_name_2}"
-            )
+    if before.geometry == after.geometry:
+        return None
+    for change in facts.geometry():
+        term = change.current
+        if term is None:
+            continue
+        prior = change.comparable
+        if isinstance(term, BondAngleOutlier):
+            if isinstance(prior, BondAngleOutlier) and not _increased(
+                prior.deviation_degrees(), term.deviation_degrees()
+            ):
+                continue
+            kind = "angle"
+        else:
+            if isinstance(prior, BondLengthOutlier) and not _increased(
+                prior.deviation_angstrom(), term.deviation_angstrom()
+            ):
+                continue
+            if policy.allows(term, clash_improved=improved):
+                continue
+            kind = "bond"
+        if prior is None:
+            return _unmatched_reason(facts, change)
+        names = "-".join(geometry_term_names(term))
+        return f"worsened {kind} at {term.residue_id.display_token()} {names}"
     return None
 
 
@@ -678,12 +749,12 @@ def severe_bond_regressions(
     """
 
     previous = {
-        _length_key(bond): bond
+        grading_key(bond): bond
         for bond in before_metrics.focus_quality.severe_bond_length_outliers
     }
     changes = []
     for bond in after_metrics.focus_quality.severe_bond_length_outliers:
-        prior = previous.get(_length_key(bond))
+        prior = previous.get(grading_key(bond))
         if prior is None or _increased(
             prior.deviation_angstrom(), bond.deviation_angstrom()
         ):

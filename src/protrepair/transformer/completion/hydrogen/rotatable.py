@@ -236,7 +236,7 @@ def build_rotatable_hydrogen_environments(
     polar_chemistry : PolarContactChemistry
         Current full-structure chemistry, before H are omitted from payloads.
     fixed_hydrogens : tuple[Vec3, ...], optional
-        Stationary H/D/T on residues with a backbone repair, including other chains.
+        Stationary H/D/T retained across all chains for this placement.
 
     Returns
     -------

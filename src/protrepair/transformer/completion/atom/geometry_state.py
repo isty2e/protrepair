@@ -1,7 +1,7 @@
 """Mutable geometry state for atom-completion kernels."""
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from protrepair.geometry import Vec3
 from protrepair.transformer.completion.shared.domain import CompletionResiduePayload
@@ -13,6 +13,7 @@ class AtomGeometryState:
     """Mutable residue-local geometry used only while placing heavy atoms."""
 
     positions_by_atom_name: dict[str, Vec3]
+    _assigned: set[str] = field(default_factory=set, init=False)
 
     @classmethod
     def from_patch(cls, patch: OrderedAtomPatch) -> "AtomGeometryState":
@@ -82,13 +83,13 @@ class AtomGeometryState:
             else Vec3.from_iterable(coordinates)
         )
         self.positions_by_atom_name[normalized_atom_name] = position
+        self._assigned.add(normalized_atom_name)
 
     def to_patch(self, atom_order: Sequence[str]) -> OrderedAtomPatch:
-        """Project this mutable geometry back into deterministic atom order."""
+        """Emit writes, including same-XYZ refits, but not the input scaffold."""
 
+        names = tuple(name for name in atom_order if name in self._assigned)
         return OrderedAtomPatch.from_atom_coordinates(
-            atom_names=tuple(atom_order),
-            atom_coordinates=tuple(
-                self.positions_by_atom_name[atom_name] for atom_name in atom_order
-            ),
+            atom_names=names,
+            atom_coordinates=tuple(self.positions_by_atom_name[name] for name in names),
         )

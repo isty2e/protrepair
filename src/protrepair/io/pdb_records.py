@@ -1,5 +1,6 @@
 """Fixed-column identities and the uppercase Gemmi PDB integer dialect."""
 
+from collections.abc import Iterator
 from typing import Literal
 
 from protrepair.io.source_identity import (
@@ -13,6 +14,53 @@ from protrepair.structure.source_connection import SourceAtomIdentity
 PDB_MAX_ATOM_SERIAL = 43770015
 PDB_MAX_RESIDUE_NUMBER = 1223055
 _BASE36_DIGITS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+
+def pdb_entry_lines(contents: str) -> Iterator[str]:
+    """Yield records of the entry supplied to the native PDB reader.
+
+    Parameters
+    ----------
+    contents : str
+        Text passed to the parser, after any file newline translation.
+
+    Yields
+    ------
+    str
+        One line without its LF or CRLF terminator. Records after ENDMDL
+        can still describe the entry, in particular CONECT.
+    """
+    # splitlines() also treats embedded CR and other control characters
+    # as record boundaries that the native coordinate reader never saw.
+    for line in contents.partition("\0")[0].split("\n"):
+        line = line.removesuffix("\r")
+        prefix = line[:4].upper()
+        if prefix.startswith("END") and prefix[3:] < "0":
+            break
+        yield line
+
+
+def first_model_lines(contents: str) -> Iterator[str]:
+    """Yield PDB lines up to the first model boundary, including headers.
+
+    Parameters
+    ----------
+    contents : str
+        PDB entry text, with or without explicit MODEL records.
+
+    Yields
+    ------
+    str
+        Original lines in order, so enumeration preserves record numbers.
+    """
+    started = False
+    for line in pdb_entry_lines(contents):
+        prefix = line[:4].upper()
+        if prefix == "ENDM" or (started and prefix == "MODE"):
+            break
+        if prefix in ("MODE", "ATOM", "HETA"):
+            started = True
+        yield line
 
 
 def pdb_text_field_fits(value: str, *, width: int) -> bool:

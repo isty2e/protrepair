@@ -55,7 +55,7 @@ from protrepair.workflow.planning.assessment.goal_support import (
 )
 
 
-def _ligand() -> ProteinStructure:
+def _ligand(*, occupancy: float | None = 1.0) -> ProteinStructure:
     return build_structure(
         chains=(),
         ligands=(
@@ -63,7 +63,7 @@ def _ligand() -> ProteinStructure:
                 component_id="UNK",
                 residue_id=ResidueId("L", 1),
                 atoms=(
-                    atom_payload("C1", "C", Vec3(0, 0, 0)),
+                    atom_payload("C1", "C", Vec3(0, 0, 0), occupancy=occupancy),
                     atom_payload("O1", "O", Vec3(1.4, 0, 0)),
                 ),
                 is_hetero=True,
@@ -324,8 +324,9 @@ def test_reused_model_rebinds_changed_library():
 
 
 @pytest.mark.parametrize("old_permission", [True, False])
-def test_reused_model_rebinds_changed_fallback_permission(old_permission):
-    source = _ligand()
+@pytest.mark.parametrize("occupancy", [None, 1.0])
+def test_reused_model_rebinds_changed_fallback_permission(old_permission, occupancy):
+    source = _ligand(occupancy=occupancy)
     original = StructureChemistryObservation(
         source, allow_retained_non_polymer_rdkit_fallback=old_permission
     )

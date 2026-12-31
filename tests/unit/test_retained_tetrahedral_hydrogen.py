@@ -52,7 +52,9 @@ def test_named_neighbors_and_bond_order_do_not_choose_a_direction(reflected, dec
     )
     for bonds in permutations(component.bonds[:3]):
         permuted = replace(component, bonds=(*bonds, component.bonds[-1]))
-        (slot,) = retained_tetrahedral_hydrogens(permuted, geometry)
+        (slot,) = retained_tetrahedral_hydrogens(
+            permuted, geometry, anchors=frozenset(geometry.atom_names())
+        )
         assert slot.position is not None
         np.testing.assert_allclose(
             slot.position.to_array(), xyz[-1], atol=1e-12, rtol=0
@@ -71,12 +73,14 @@ def test_unequal_heavy_bond_lengths_do_not_tilt_the_hydrogen():
         }
     )
 
-    (slot,) = retained_tetrahedral_hydrogens(component, geometry)
+    (slot,) = retained_tetrahedral_hydrogens(
+        component, geometry, anchors=frozenset(geometry.atom_names())
+    )
     assert slot.position is not None
     np.testing.assert_allclose(slot.position.to_array(), points[-1], rtol=0, atol=1e-12)
 
 
-def test_zero_occupancy_and_mixed_alternates_do_not_supply_a_frame():
+def test_unqualified_neighbors_and_mixed_alternates_do_not_supply_a_frame():
     component, points = _component(None)
     geometry = ResidueGeometry(
         {
@@ -85,7 +89,11 @@ def test_zero_occupancy_and_mixed_alternates_do_not_supply_a_frame():
         }
     )
     atom = geometry.atom_geometry("X")
-    for invalid in (replace(atom, occupancy=0.0), replace(atom, altloc="B")):
-        altered = geometry.with_atom_geometry("X", invalid)
-        (slot,) = retained_tetrahedral_hydrogens(component, altered)
+    all_names = frozenset(geometry.atom_names())
+    for anchors, neighbor in (
+        (all_names - {"X"}, atom),
+        (all_names, replace(atom, altloc="B")),
+    ):
+        altered = geometry.with_atom_geometry("X", neighbor)
+        (slot,) = retained_tetrahedral_hydrogens(component, altered, anchors=anchors)
         assert slot.position is None

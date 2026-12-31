@@ -78,12 +78,14 @@ def test_residue_geometry_keys_payload_by_atom_name() -> None:
         ),
     )
 
-    assert residue[1] == ResidueGeometry(
+    reordered = ResidueGeometry(
         atoms_by_name={
-            "N": AtomGeometry(position=Vec3(0.0, 0.0, 0.0)),
             "CA": AtomGeometry(position=Vec3(1.0, 0.0, 0.0)),
+            "N": AtomGeometry(position=Vec3(0.0, 0.0, 0.0)),
         },
     )
+    assert residue[1] == reordered
+    assert reordered in {residue[1]}
 
 
 def test_residue_geometry_batches_normalized_atom_updates() -> None:

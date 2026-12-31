@@ -49,6 +49,7 @@ class ValidationIssueKind(str, Enum):
     WORKFLOW_SEARCH_EXHAUSTED = "workflow_search_exhausted"
     COMPUTATIONAL_PEPTIDE_CAP = "computational_peptide_cap"
     SOURCE_COORDINATION_PARTNER_OMITTED = "source_coordination_partner_omitted"
+    AMBIGUOUS_SOURCE_CHARGE_ASSIGNED = "ambiguous_source_charge_assigned"
     COORDINATED_COMPONENT_PREPARATION = "coordinated_component_preparation"
     UNSUPPORTED_TEMPLATE_REPAIR = "unsupported_template_repair"
     UNSUPPORTED_HYDROGENATION = "unsupported_hydrogenation"

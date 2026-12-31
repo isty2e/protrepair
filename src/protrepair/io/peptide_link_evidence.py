@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 import gemmi
 
+from protrepair.io.pdb_records import pdb_entry_lines
 from protrepair.io.source_identity import normalize_chain_id
 from protrepair.io.source_peptide import SourcePolymerLabels
 from protrepair.structure.labels import AtomRef, ResidueId
@@ -48,7 +49,7 @@ def pdb_uncertain_peptide_ports(
 ) -> frozenset[AtomRef]:
     """Find ambiguous LINK endpoints, restricting them to N/C unless whole slots matter."""
     ports: set[AtomRef] = set()
-    for line in contents.splitlines():
+    for line in pdb_entry_lines(contents):
         if line[:6] not in ("LINK  ", "LINKR "):
             continue
         ends = []

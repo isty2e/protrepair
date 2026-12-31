@@ -47,7 +47,7 @@ def _one_atom(
     insertion: str | None = None,
     x: float = 0.0,
     b: float | None = 10.0,
-    occupancy: float = 1.0,
+    occupancy: float | None = 1.0,
 ) -> ProteinStructure:
     residue = residue_payload(
         component_id=component,
@@ -135,13 +135,15 @@ def test_pdb_ingress_resolves_gemmi_hybrid_serial_conect(serial: int) -> None:
     options = gemmi.PdbWriteOptions()
     options.preserve_serial = True
     options.conect_records = False
+    options.end_record = False
     rows = raw.make_pdb_string(options).splitlines()
     atoms = [line for line in rows if line.startswith("ATOM")]
-    rows = [line for line in rows if line != "END" and not line.startswith("CONECT")]
     text = "\n".join((*rows, "CONECT" + atoms[0][6:11] + atoms[1][6:11], "END")) + "\n"
 
     reread = read_structure_string(text, FileFormat.PDB)
-    assert reread.topology.bond_between(AtomIndex(0), AtomIndex(1)) is not None
+    bond = reread.topology.bond_between(AtomIndex(0), AtomIndex(1))
+    assert bond is not None and bond.source_metadata is not None
+    assert bond.source_metadata.record_type is SourceBondRecordType.PDB_CONECT
 
 
 @pytest.mark.parametrize("token", ["*****", "a0002"])
@@ -283,6 +285,30 @@ def test_pdb_normalizes_selected_altloc_without_mutating_source_metadata(
     assert write_structure_string(structure, FileFormat.MMCIF) == mmcif
     restored = read_structure_string(mmcif, FileFormat.MMCIF)
     assert restored.geometry.atom_geometry(AtomIndex(0)).altloc == altloc
+
+
+@pytest.mark.parametrize("value", (None, 0.0, 0.43, 1.0))
+def test_missing_occupancy_has_format_specific_output(value: float | None) -> None:
+    structure = _one_atom(occupancy=value)
+    mmcif = write_structure_string(structure, FileFormat.MMCIF)
+    (token,) = (
+        gemmi.cif.read_string(mmcif).sole_block().find_values("_atom_site.occupancy")
+    )
+    restored = read_structure_string(mmcif, FileFormat.MMCIF)
+    actual = restored.geometry.atom_geometry(AtomIndex(0)).occupancy
+    if value is None:
+        assert actual is None
+        assert token == "?"
+    else:
+        assert actual == pytest.approx(value)
+        assert float(token) == pytest.approx(value)
+    for pdb in (
+        write_structure_string(structure, FileFormat.PDB),
+        write_pdb_structure_string_without_conect(structure),
+    ):
+        coordinate = next(row for row in pdb.splitlines() if row.startswith("ATOM"))
+        assert float(coordinate[54:60]) == (1.0 if value is None else value)
+    assert structure.geometry.atom_geometry(AtomIndex(0)).occupancy == value
 
 
 def test_pdb_admission_failure_preserves_existing_file(tmp_path: Path) -> None:

@@ -12,6 +12,8 @@ import numpy as np
 from protrepair.geometry import RigidTransform, Vec3
 from protrepair.structure.constitution import ResidueRole
 from protrepair.structure.labels import AtomRef, ResidueId
+from protrepair.structure.positions import ResiduePositions
+from protrepair.structure.topology import BondRelationshipType
 
 if TYPE_CHECKING:
     from protrepair.structure.aggregate import ProteinStructure
@@ -21,13 +23,15 @@ BACKBONE_COORDINATE_TOLERANCE = 0.002
 
 @dataclass(frozen=True, slots=True)
 class BackbonePlacement:
-    """Backbone atoms assessed together, and the positive points supporting the fit."""
+    """Terms checked together, with fitted points and independent anchors distinguished."""
 
     component: str
     targets: frozenset[str]
     positions: Mapping[AtomRef, Vec3]
     reason: str | None
     group: AtomRef
+    fitted: frozenset[AtomRef] = frozenset()
+    anchors: frozenset[AtomRef] = frozenset()
 
     def keeps_fitted_frame(
         self, structure: "ProteinStructure", origin: "ProteinStructure"
@@ -70,18 +74,22 @@ class BackbonePlacement:
                 origin.constitution.atom_index(ref)
             )
             if (
-                not isfinite(geometry.occupancy)
-                or geometry.occupancy < 0
-                or (original.occupancy > 0) != (geometry.occupancy > 0)
+                (geometry.occupancy is not None and not 0 <= geometry.occupancy <= 1)
+                or (
+                    ref in self.anchors
+                    and not ResiduePositions(structure, ref.residue_id)
+                    .read(ref.atom_name)
+                    .supports_backbone_fit()
+                )
                 or original.altloc != geometry.altloc
                 or not all(isfinite(v) for v in geometry.position)
             ):
                 return False
-            # Packing may rebuild positive side-chain anchors (including Pro CD).
-            # They must fit the pose now, but cannot establish a new backbone frame.
-            if original.occupancy > 0 and ref.atom_name not in {"N", "CA", "C", "O"}:
+            # A held side chain must still fit, but repacking it cannot
+            # define or invalidate a rigid change of the backbone frame.
+            if ref not in self.fitted and ref.atom_name not in {"N", "CA", "C", "O"}:
                 continue
-            (observed if original.occupancy > 0 else modeled).append(
+            (observed if ref in self.anchors else modeled).append(
                 (point, geometry.position)
             )
             moved |= (
@@ -116,6 +124,8 @@ class BackbonePlacement:
             current = structure.constitution.residue_or_ligand(site.residue_id)
             if current is None or current.component_id != site.component_id:
                 continue
+            held = ResiduePositions(origin, site.residue_id)
+            current_points = ResiduePositions(structure, site.residue_id)
             for name in ("N", "CA", "C", "O"):
                 ref = AtomRef(site.residue_id, name)
                 if (
@@ -134,8 +144,8 @@ class BackbonePlacement:
                     structure.constitution.atom_index(ref)
                 )
                 if (
-                    old.occupancy > 0
-                    and new.occupancy > 0
+                    held.read(name).supports_backbone_fit()
+                    and current_points.read(name).supports_backbone_fit()
                     and old.altloc == new.altloc
                     and all(
                         isfinite(value)
@@ -235,6 +245,28 @@ def active_backbone_availability() -> BackboneAvailability | None:
     return _ACTIVE.get()
 
 
+def current_positions(
+    structure: "ProteinStructure", rid: ResidueId
+) -> ResiduePositions:
+    """Bind a residue after rechecking active backbone placements on this branch."""
+    binding = _ACTIVE.get()
+    if binding is None or rid not in binding.placements:
+        return ResiduePositions(structure, rid)
+    fitted = frozenset(
+        ref.atom_name
+        for placement in binding.placements_for(structure, rid)
+        if not binding.placement_unresolved(structure, placement)
+        for ref in placement.fitted
+        if ref.residue_id == rid
+    )
+    return ResiduePositions(
+        structure,
+        rid,
+        accepted=fitted,
+        unresolved=unresolved_atom_names(structure, rid),
+    )
+
+
 def unresolved_backbone(structure: "ProteinStructure", rid: ResidueId) -> bool:
     binding = _ACTIVE.get()
     return binding is not None and binding.unresolved(structure, rid)
@@ -283,14 +315,33 @@ def unresolved_atom_names(
     site = structure.constitution.residue_site_at(
         structure.constitution.residue_index(rid)
     )
-    geometry = structure.residue_geometry(structure.constitution.residue_index(rid))
+    held = ResiduePositions(structure, rid)
+    # An H added to a fitted backbone cannot outlive its parent's validation.
+    c = structure.constitution
+    dependents = set()
+    for name in blocked:
+        parent = c.resolve_atom_index(AtomRef(rid, name))
+        if parent is None:
+            continue
+        for bond in structure.topology.incident_bonds_by_atom().get(parent, ()):
+            if bond.relationship_type is not BondRelationshipType.COVALENT:
+                continue
+            a, b = bond.endpoint_pair()
+            child = b if a == parent else a
+            if not c.atom_site_at(child).is_hydrogen():
+                continue
+            ref = c.atom_ref_at(child)
+            if (
+                ref.residue_id == rid
+                and binding.source.constitution.resolve_atom_index(ref) is None
+            ):
+                dependents.add(ref.atom_name)
     return (
         frozenset(
-            a.name
-            for a in site.atom_sites
-            if geometry.atom_geometry(a.name).occupancy == 0
+            a.name for a in site.atom_sites if held.read(a.name).backbone_target()
         ).difference(binding.accepted_position_names(structure, rid))
         | blocked
+        | dependents
     )
 
 

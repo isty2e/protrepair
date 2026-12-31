@@ -806,18 +806,26 @@ class AminoAcidPreparation:
             This does not authorize reuse of coordinate placements.
         """
         source = self.context.source
-        return (
+        if not (
             self._bindings.is_current()
-            and (
-                self._bindings.protonations is None
-                or source.polymer_blueprint == structure.polymer_blueprint
-            )
             and source.constitution == structure.constitution
             and source.topology == structure.topology
             and source.provenance == structure.provenance
             and (
                 not self._coordinate_dependent or source.geometry == structure.geometry
             )
+        ):
+            return False
+
+        binding = self._bindings.protonations
+        if binding is None or source is structure:
+            return True
+
+        # Equal substitution records can represent different occurrences.
+        return source.polymer_blueprint == structure.polymer_blueprint and all(
+            binding.identity_failure(source, request)
+            is binding.identity_failure(structure, request)
+            for request in binding.requests.values()
         )
 
     def linked_peptide_cap(self, residue_id: ResidueId) -> LinkedPeptideCap | None:

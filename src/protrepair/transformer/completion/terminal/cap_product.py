@@ -7,6 +7,7 @@ import gemmi
 from protrepair.chemistry import build_default_component_library
 from protrepair.chemistry.peptide_caps import observe_linked_peptide_cap
 from protrepair.structure.aggregate import ProteinStructure
+from protrepair.structure.backbone_availability import current_positions
 from protrepair.structure.constitution import AtomSite, ResidueRole, ResidueSite
 from protrepair.structure.geometry import AtomGeometry, ResidueGeometry
 from protrepair.structure.labels import AtomRef, ResidueId
@@ -101,9 +102,12 @@ def _flank(
 
 
 def frame_for(
-    parent: ProteinStructure, port: AtomRef, *, cap: ResidueId | None = None
+    parent: ProteinStructure,
+    port: AtomRef,
+    *,
+    cap: ResidueId | None = None,
 ) -> PeptideCapFrame:
-    """Resolve a fixed flank frame against the original and current chemistry."""
+    """Bind fit anchors for a new cap, or points to verify an existing junction."""
     c = parent.constitution
     site = c.residue_or_ligand(port.residue_id)
     obs = parent.provenance.ingress.observation
@@ -123,6 +127,7 @@ def frame_for(
     if n_sub is not None:
         required.add(n_sub)
     points = {}
+    held = current_positions(parent, port.residue_id)
     for name in required:
         ref = AtomRef(port.residue_id, name)
         idx = c.resolve_atom_index(ref)
@@ -132,14 +137,23 @@ def frame_for(
             name in ("N", "O") and c.atom_site_at(idx).element != name
         ):
             raise ValueError("wrong_anchor_element")
-        if parent.geometry.atom_geometry(idx).occupancy <= 0:
+        point = held.read(name)
+        if not point.can_check_position():
+            raise ValueError("unoccupied_anchor")
+        # The product supplies the terms being checked. They need not
+        # independently justify fitting that very same product.
+        if cap is None and name not in hs and not point.supports_fixed_fit():
             raise ValueError("unoccupied_anchor")
         points[name] = parent.geometry.position(idx)
-    return PeptideCapFrame(port.atom_name, points, n_sub)
+    use_direction = ring or (
+        n_sub is not None and held.read("N").shares_observed_direction(held.read(n_sub))
+    )
+    return PeptideCapFrame(port.atom_name, points, n_sub, use_direction)
 
 
 def occupied_cap(
-    parent: ProteinStructure, port: AtomRef
+    parent: ProteinStructure,
+    port: AtomRef,
 ) -> tuple[str, ResidueId] | None:
     """Verify both ends of an existing cap or identify a partial product."""
     for other, _bond in neighbors(parent, port):
@@ -250,7 +264,9 @@ class StagedPeptideCap:
                 if residue.has_atom_site("H"):
                     raise ValueError("flank_h_name_collision")
                 residue = residue.with_atom_site(AtomSite("H", "H"))
-                geom = geom.with_atom_geometry("H", AtomGeometry(pose.flank_h))
+                geom = geom.with_atom_geometry(
+                    "H", AtomGeometry.unmeasured(pose.flank_h)
+                )
             substituent = frame.n_substituent or "H"
             edges.append((port, AtomRef(rid, substituent), 1))
             if substituent != "CD":
@@ -270,7 +286,9 @@ class StagedPeptideCap:
         indices = tuple(
             staged.constitution.residue_index(s.residue_id) for s in ligands
         )
-        capgeom = ResidueGeometry({a: AtomGeometry(v) for a, v in pose.cap.items()})
+        capgeom = ResidueGeometry(
+            {a: AtomGeometry.unmeasured(v) for a, v in pose.cap.items()}
+        )
         staged = staged.with_ligand_facets(
             ligand_sites=(*ligands, capsite),
             ligand_geometries=(*(staged.residue_geometry(i) for i in indices), capgeom),
@@ -315,7 +333,9 @@ class StagedPeptideCap:
         geoms = [
             (
                 self.cap_id,
-                ResidueGeometry({a: AtomGeometry(x) for a, x in pose.cap.items()}),
+                ResidueGeometry(
+                    {a: AtomGeometry.unmeasured(x) for a, x in pose.cap.items()}
+                ),
             )
         ]
         if pose.flank_h is not None:
@@ -325,7 +345,7 @@ class StagedPeptideCap:
                     rid,
                     out.residue_geometry(
                         out.constitution.residue_index(rid)
-                    ).with_atom_geometry("H", AtomGeometry(pose.flank_h)),
+                    ).with_atom_geometry("H", AtomGeometry.unmeasured(pose.flank_h)),
                 )
             )
         return out.with_updated_residue_geometries(geoms)

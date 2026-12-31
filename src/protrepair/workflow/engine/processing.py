@@ -26,6 +26,7 @@ from protrepair.chemistry.retained_non_polymer.orthophosphate import (
 from protrepair.diagnostics.events import ValidationIssue
 from protrepair.diagnostics.kinds import IssueSeverity, ValidationIssueKind
 from protrepair.diagnostics.source_microstate import (
+    diagnose_ambiguous_charge_assignments,
     diagnose_source_microstate_contradictions,
 )
 from protrepair.diagnostics.water_contacts import stationary_water_run
@@ -257,6 +258,11 @@ def run_normalized_workflow(
             repair_refinement=active_transform_requests.repair_refinement,
             hydrogen_length_plan=hydrogen_length_plan,
             retained_non_polymer_chemistry_evidence=validated_retained_non_polymer_chemistry_evidence,
+        )
+        result = result.with_appended_issues(
+            diagnose_ambiguous_charge_assignments(
+                normalized_structure, result.structure
+            )
         )
         if availability is None:
             return result

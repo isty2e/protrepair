@@ -1,8 +1,9 @@
 """Canonical raw-structure ingress normalization transformations."""
 
 import itertools
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
+from decimal import Decimal
 from math import isfinite
 
 from protrepair.chemistry.component.defaults import build_default_component_library
@@ -18,6 +19,14 @@ from protrepair.chemistry.standard.components import (
 )
 from protrepair.errors import ModelInvariantError, StructureNormalizationError
 from protrepair.geometry import Vec3
+from protrepair.io.atom_declarations import (
+    AtomDeclarations,
+    CoordinateRecord,
+    DeclarationCapture,
+    FieldGap,
+    NativeAtomName,
+    RecordPopulation,
+)
 from protrepair.io.gemmi_normalization import (
     gemmi,
     normalize_formal_charge,
@@ -55,12 +64,13 @@ from protrepair.structure.constitution import (
     StructureConstitution,
 )
 from protrepair.structure.geometry import (
+    ORIGINAL_FRAME,
     AtomGeometry,
     ResidueGeometry,
     StructureGeometry,
 )
 from protrepair.structure.labels import AtomRef, ResidueId
-from protrepair.structure.observation import StructureObservation
+from protrepair.structure.observation import OccupancySign, StructureObservation
 from protrepair.structure.peptide import (
     PEPTIDE_CAP_COMPONENT_IDS,
     peptide_ports_allow_link,
@@ -85,45 +95,16 @@ from protrepair.structure.topology import (
 
 
 @dataclass(frozen=True, slots=True)
-class SourceAtomAnnotation:
-    """Attributes of one coordinate record before native scalar conversion.
-
-    Parameters
-    ----------
-    formal_charge : int or None, default=None
-        Declared charge, distinguishing zero from an absent annotation.
-    explicitly_zero_occupancy : bool or None, default=None
-        True for a token declaring zero; None means it was not inspected.
-    declared_element : str or None, default=None
-        Source spelling used to detect ambiguous isotope or element custody
-        when binding zero-occupancy evidence.
-    explicitly_positive_occupancy : bool, default=False
-        The source token is positive, when the whole-residue policy needs
-        flank evidence. Missing tokens do not provide this evidence.
-    """
-
-    formal_charge: int | None = None
-    explicitly_zero_occupancy: bool | None = None
-    declared_element: str | None = None
-    explicitly_positive_occupancy: bool = False
-
-    def __post_init__(self) -> None:
-        if self.explicitly_zero_occupancy and self.explicitly_positive_occupancy:
-            raise ValueError(
-                "source occupancy cannot be both explicitly zero and positive"
-            )
-
-
-@dataclass(frozen=True, slots=True)
 class _NormalizedResiduePayload:
     """One normalized residue payload over constitution and geometry facets."""
 
     constitution: ResidueSite
     geometry: ResidueGeometry
     formal_charge_by_atom_name: tuple[tuple[str, int | None], ...]
+    selection_score: float
     source_atom_name_projection: tuple[tuple[str, str], ...] = ()
-    explicitly_zero_atom_names: frozenset[str] = frozenset()
-    explicitly_positive_atom_names: frozenset[str] = frozenset()
+    declarations: tuple[AtomDeclarations, ...] = ()
+    occupancy_signs: tuple[OccupancySign | FieldGap, ...] = ()
 
     @property
     def residue_id(self) -> ResidueId:
@@ -137,25 +118,16 @@ class _NormalizedResiduePayload:
 
         return self.constitution.component_id
 
-    def occupancy_score(self) -> float:
-        """Return mean atom occupancy for residue-variant comparison."""
-
-        occupancies = tuple(
-            atom_geometry.occupancy
-            for atom_geometry in self.geometry.atoms_by_name.values()
-        )
-        if not occupancies:
-            return 0.0
-
-        return sum(occupancies) / len(occupancies)
-
     def has_positive_backbone(self) -> bool:
         """Return whether all scaffold positions have positive source evidence."""
 
         return {"N", "CA", "C", "O"} <= {
             atom.name
-            for atom in self.constitution.atom_sites
-            if atom.name in self.explicitly_positive_atom_names
+            for atom, sign in zip(
+                self.constitution.atom_sites, self.occupancy_signs, strict=True
+            )
+            if sign is OccupancySign.POSITIVE
+            and self.geometry.atom_geometry(atom.name).has_positive_occupancy()
             and atom.element == atom.name[0]
         }
 
@@ -188,12 +160,6 @@ class _NormalizedResiduePayload:
                 for name, charge in self.formal_charge_by_atom_name
             ),
             source_atom_name_projection=projection,
-            explicitly_zero_atom_names=frozenset(
-                names.get(name, name) for name in self.explicitly_zero_atom_names
-            ),
-            explicitly_positive_atom_names=frozenset(
-                names.get(name, name) for name in self.explicitly_positive_atom_names
-            ),
         )
 
 
@@ -204,8 +170,9 @@ class _RawAtomPayload:
     atom_site: AtomSite
     geometry: AtomGeometry
     formal_charge: int | None
-    explicitly_zero_occupancy: bool
-    explicitly_positive_occupancy: bool
+    occupancy_sign: OccupancySign | FieldGap
+    selection_score: float
+    native_index: int
 
     @property
     def atom_name_key(self) -> str:
@@ -312,11 +279,6 @@ def normalize_raw_structure(
     policy: StructureNormalizationPolicy,
     source_name: str | None = None,
     source_connections: tuple[SourceConnection, ...],
-    source_element_by_atom_identity: Mapping[SourceAtomIdentity, str] | None = None,
-    source_annotations_by_atom_identity: Mapping[
-        SourceAtomIdentity, Sequence[SourceAtomAnnotation]
-    ]
-    | None = None,
     source_peptide_break_after: frozenset[ResidueId] = frozenset(),
     source_labels_by_residue: Mapping[ResidueId, frozenset[SourcePolymerLabels]]
     | None = None,
@@ -328,6 +290,7 @@ def normalize_raw_structure(
     uncertain_peptide_link_ports: frozenset[AtomRef] | None = None,
     uncertain_attachment_atoms: frozenset[AtomRef] = frozenset(),
     intra_residue_pdb_links: tuple[SourceConnection, ...] = (),
+    declaration_capture: DeclarationCapture | None = None,
 ) -> ProteinStructure:
     """Normalize one first model from format-boundary-projected source facts.
 
@@ -346,11 +309,6 @@ def normalize_raw_structure(
         Optional input name.
     source_connections : tuple[SourceConnection, ...]
         Boundary-decoded declarations, before selected-atom filtering.
-    source_element_by_atom_identity : Mapping[SourceAtomIdentity, str] or None
-        Source isotope symbols that the native parser may collapse.
-    source_annotations_by_atom_identity : Mapping or None
-        Boundary-decoded annotations in source occurrence order. Zero-occupancy
-        omission requires token evidence; a numeric Gemmi zero is insufficient.
     source_peptide_break_after : frozenset[ResidueId]
         Residues followed by a source TER record, even if the native parser
         did not retain that boundary.
@@ -371,6 +329,9 @@ def normalize_raw_structure(
         Atoms with ambiguous source connections, including side-chain atoms.
     intra_residue_pdb_links : tuple of SourceConnection, default=()
         Local PDB LINK declarations checked before withholding consecutive residues.
+    declaration_capture : DeclarationCapture or None, default=None
+        Native-slot bindings for the same parse, required for zero-occupancy
+        omission. Also receives the selected slots before omission.
 
     Returns
     -------
@@ -393,15 +354,30 @@ def normalize_raw_structure(
     omit_residues = policy.omit_zero_occupancy_polymer_residues
     omit_consecutive_residues = policy.omit_consecutive_zero_occupancy_polymer_residues
     prove_zero_occupancy = omit_sidechains or omit_residues or omit_consecutive_residues
-    source_annotations = _source_annotation_iterators(
-        source_annotations_by_atom_identity, require_occupancy=prove_zero_occupancy
-    )
+    population = declaration_capture.population if declaration_capture else None
+    if population is not None:
+        _validate_declarations(
+            population,
+            require_occupancy=prove_zero_occupancy,
+            require_positive=omit_residues or omit_consecutive_residues,
+        )
+    elif prove_zero_occupancy:
+        raise StructureNormalizationError(
+            "zero-occupancy omission requires reading the source coordinate text"
+        )
     if len(raw_structure) == 0:
         empty_constitution = StructureConstitution(chains=(), ligands=())
         empty_geometry = StructureGeometry(
             constitution=empty_constitution, atom_geometries=()
         )
         empty_topology = StructureTopology.empty(constitution=empty_constitution)
+        observation = StructureObservation(
+            constitution=empty_constitution,
+            geometry=empty_geometry,
+            topology=empty_topology,
+        )
+        if declaration_capture is not None:
+            declaration_capture.record_selection(observation, ())
         return ProteinStructure.from_payload(
             constitution=empty_constitution,
             geometry=empty_geometry,
@@ -410,11 +386,7 @@ def normalize_raw_structure(
                 ingress=StructureIngress(
                     source_format=file_format,
                     source_name=source_name,
-                    observation=StructureObservation(
-                        constitution=empty_constitution,
-                        geometry=empty_geometry,
-                        topology=empty_topology,
-                    ),
+                    observation=observation,
                     zero_occupancy_omissions=() if omit_sidechains else None,
                     zero_occupancy_residue_omissions=() if omit_residues else None,
                     consecutive_zero_occupancy_residue_omissions=()
@@ -424,11 +396,6 @@ def normalize_raw_structure(
             ),
         )
 
-    normalized_source_elements = (
-        {}
-        if source_element_by_atom_identity is None
-        else source_element_by_atom_identity
-    )
     entity_type_by_id = _entity_type_by_id(raw_structure)
     source_peptide_link_pairs = _source_peptide_link_pairs(
         raw_structure,
@@ -456,10 +423,10 @@ def normalize_raw_structure(
         if ep.component_id in PEPTIDE_CAP_COMPONENT_IDS
     }
     reordered_polymer_chains: set[str] = set()
-    for raw_chain in model:
+    for ci, raw_chain in enumerate(model):
         chain_id = normalize_chain_id(raw_chain.name)
         if not policy.selects_chain(chain_id):
-            for raw_residue in raw_chain:
+            for ri, raw_residue in enumerate(raw_chain):
                 rid = _raw_residue_id(raw_residue, chain_id)
                 if rid in omitted_cap_candidates:
                     role = _explicit_entity_role(
@@ -467,7 +434,12 @@ def normalize_raw_structure(
                     )
                     omitted_cap_candidates[rid].append(
                         _omitted_cap_variant(
-                            raw_residue, chain_id, policy, normalized_source_elements
+                            raw_residue,
+                            chain_id,
+                            policy,
+                            declaration_capture.by_residue[ci, ri]
+                            if declaration_capture
+                            else None,
                         )
                         if role is ResidueRole.LIGAND
                         or (role is None and raw_residue.het_flag == "H")
@@ -492,10 +464,16 @@ def normalize_raw_structure(
                 chain_id,
                 policy,
                 residue_role_by_id=residue_role_by_id,
-                source_element_by_atom_identity=normalized_source_elements,
-                source_annotations=source_annotations,
                 coordination_endpoints_by_residue=coordination_endpoints_by_residue,
                 omitted_cap_candidates=omitted_cap_candidates,
+                declarations=(
+                    tuple(
+                        declaration_capture.by_residue[ci, ri]
+                        for ri in range(len(raw_chain))
+                    )
+                    if declaration_capture is not None
+                    else ()
+                ),
             )
         )
         excluded_source_endpoints.update(excluded_endpoints)
@@ -625,6 +603,21 @@ def normalize_raw_structure(
         constitution=constitution,
         geometry=geometry,
         topology=topology,
+        occupancy_signs=tuple(
+            sign
+            for payload in normalized_residue_payloads
+            for sign in payload.occupancy_signs
+        ),
+        ambiguous_formal_charges=frozenset(
+            AtomRef(payload.residue_id, atom.name)
+            for payload in normalized_residue_payloads
+            if payload.declarations
+            for atom, binding in zip(
+                payload.constitution.atom_sites, payload.declarations, strict=True
+            )
+            if len(binding.candidates) > 1
+            and binding.formal_charge is FieldGap.AMBIGUOUS
+        ),
         source_connections=projected_source_connections,
         unverified_polymer_ports=unverified_ports,
         deposited_peptide_boundaries=tuple(
@@ -641,6 +634,15 @@ def normalize_raw_structure(
             include_dropped_metals=policy.non_polymer_retention is not None,
         ),
     )
+    if declaration_capture is not None:
+        declaration_capture.record_selection(
+            observation,
+            tuple(
+                binding
+                for payload in normalized_residue_payloads
+                for binding in payload.declarations
+            ),
+        )
     positions = {
         rid: lo
         for path in deposited_peptide_sequences
@@ -715,7 +717,12 @@ def normalize_raw_structure(
         explicitly_zero_refs = frozenset(
             AtomRef(payload.residue_id, atom_name)
             for payload in normalized_residue_payloads
-            for atom_name in payload.explicitly_zero_atom_names
+            for atom_name, sign in zip(
+                payload.constitution.atom_site_names(),
+                payload.occupancy_signs,
+                strict=True,
+            )
+            if sign is OccupancySign.ZERO
         )
         atom_omissions = zero_occupancy_sidechain_omissions(
             selected,
@@ -737,10 +744,8 @@ def normalize_raw_structure(
     residue_omissions = None
     consecutive_omissions = None
     if omit_residues or omit_consecutive_residues:
-        assert source_annotations_by_atom_identity is not None
-        all_zero_ids, charged_atoms = _all_zero_source_residues(
-            source_annotations_by_atom_identity
-        )
+        assert population is not None
+        all_zero_ids, charged_atoms = _all_zero_source_residues(population)
         isolated, windows = zero_occupancy_residue_omissions(
             selected,
             singletons=omit_residues,
@@ -750,7 +755,7 @@ def normalize_raw_structure(
             | (uncertain_peptide_link_ports or frozenset()),
             raw_terminal_ids=frozenset(
                 identity.atom_ref.residue_id
-                for identity in source_annotations_by_atom_identity
+                for identity in population.groups
                 if omit_consecutive_residues
                 and identity.atom_ref.atom_name in {"OXT", "OT2"}
             ),
@@ -759,9 +764,10 @@ def normalize_raw_structure(
                 for payload in normalized_residue_payloads
                 if (
                     payload.residue_id in all_zero_ids
-                    and payload.explicitly_zero_atom_names
-                    and len(payload.explicitly_zero_atom_names)
-                    == len(payload.constitution.atom_sites)
+                    and payload.occupancy_signs
+                    and all(
+                        sign is OccupancySign.ZERO for sign in payload.occupancy_signs
+                    )
                 )
             ),
             positive_backbone_residue_ids=frozenset(
@@ -791,7 +797,7 @@ def _omitted_cap_variant(
     residue: gemmi.Residue,
     chain_id: str,
     policy: StructureNormalizationPolicy,
-    elements: Mapping[SourceAtomIdentity, str],
+    declarations: Mapping[int, AtomDeclarations] | None,
 ) -> _NormalizedResiduePayload | None:
     try:
         return _normalize_residue(
@@ -799,8 +805,7 @@ def _omitted_cap_variant(
             chain_id,
             policy.occupancy_policy,
             is_hetero=True,
-            source_element_by_atom_identity=elements,
-            source_annotations=None,
+            declarations=declarations,
         )
     except (ModelInvariantError, StructureNormalizationError, ValueError):
         # An unreadable dropped variant supplies no proof of a named attachment.
@@ -940,55 +945,75 @@ def _raw_omitted_cap_attachments(
 
 
 def _all_zero_source_residues(
-    annotations: Mapping[SourceAtomIdentity, Sequence[SourceAtomAnnotation]],
+    population: RecordPopulation,
 ) -> tuple[frozenset[ResidueId], dict[ResidueId, AtomRef]]:
     """Account for every source row, even if its conformer was not selected."""
 
     components: dict[ResidueId, str] = {}
     ineligible: set[ResidueId] = set()
     charged: dict[ResidueId, AtomRef] = {}
-    for identity, occurrences in annotations.items():
+    for identity, occurrences in population.groups.items():
         residue_id = identity.atom_ref.residue_id
         component = components.setdefault(residue_id, identity.component_id)
         if component != identity.component_id or not all(
-            item.explicitly_zero_occupancy is True for item in occurrences
+            item.occupancy == 0 for item in occurrences
         ):
             ineligible.add(residue_id)
         if any(item.formal_charge is not None for item in occurrences):
             charged.setdefault(residue_id, identity.atom_ref)
+    for scope in (*population.unpaired, *(gap.scope for gap in population.gaps)):
+        if scope is None:
+            return frozenset(), charged
+        if isinstance(scope, str):
+            ineligible.update(rid for rid in components if rid.chain_id == scope)
+        else:
+            ineligible.add(
+                scope.residue if isinstance(scope, NativeAtomName) else scope
+            )
     return frozenset(components.keys() - ineligible), charged
 
 
-def _source_annotation_iterators(
-    annotations: Mapping[SourceAtomIdentity, Sequence[SourceAtomAnnotation]] | None,
-    *,
-    require_occupancy: bool,
-) -> dict[SourceAtomIdentity, Iterator[SourceAtomAnnotation]] | None:
-    """Bind annotations without assuming duplicate source rows survive in order."""
-
-    if annotations is None:
-        if require_occupancy:
+def _validate_declarations(
+    population: RecordPopulation, *, require_occupancy: bool, require_positive: bool
+) -> None:
+    """Validate the source population independently of variant selection."""
+    for identity, records in population.groups.items():
+        ref = identity.atom_ref
+        for record in records:
+            if record.formal_charge is FieldGap.INVALID:
+                raise StructureNormalizationError(
+                    f"invalid formal charge at {ref.display_token()}"
+                )
+            if require_occupancy and record.occupancy is FieldGap.INVALID:
+                raise StructureNormalizationError(
+                    f"invalid source occupancy at {ref.display_token()}"
+                )
+        if len(records) == 1:
+            continue
+        if {"D", "T"}.issubset({r.declared_element for r in records}):
             raise StructureNormalizationError(
-                "zero-occupancy omission requires reading the source coordinate text"
+                f"conflicting isotope symbols at {ref.display_token()}"
             )
-        return None
+        if (
+            require_occupancy
+            and len({_omission_facts(r, require_positive) for r in records}) > 1
+        ):
+            raise StructureNormalizationError(
+                f"ambiguous source atom annotations at {ref.display_token()}"
+            )
 
-    if require_occupancy:
-        for identity, occurrences in annotations.items():
-            if not occurrences or occurrences[0].explicitly_zero_occupancy is None:
-                raise StructureNormalizationError(
-                    f"missing source occupancy evidence at {identity.atom_ref.display_token()}"
-                )
-            # Native identity and occupancy cannot separate blank and numeric zero,
-            # or preserve the association through interleaved duplicate rows.
-            if any(occurrence != occurrences[0] for occurrence in occurrences):
-                raise StructureNormalizationError(
-                    f"ambiguous source atom annotations at {identity.atom_ref.display_token()}"
-                )
 
-    return {
-        identity: iter(occurrences) for identity, occurrences in annotations.items()
-    }
+def _omission_facts(
+    record: CoordinateRecord, require_positive: bool
+) -> tuple[int | None | FieldGap, str, bool, bool]:
+    """Compare only declarations that can change the requested projection."""
+    value = record.occupancy
+    return (
+        record.formal_charge,
+        record.declared_element,
+        value == 0,
+        require_positive and isinstance(value, Decimal) and value > 0,
+    )
 
 
 def _structure_geometry_from_payloads(
@@ -1541,11 +1566,9 @@ def _normalize_chain_residues(
     policy: StructureNormalizationPolicy,
     *,
     residue_role_by_id: Mapping[ResidueId, ResidueRole],
-    source_element_by_atom_identity: Mapping[SourceAtomIdentity, str],
-    source_annotations: Mapping[SourceAtomIdentity, Iterator[SourceAtomAnnotation]]
-    | None,
     coordination_endpoints_by_residue: Mapping[ResidueId, list[SourceAtomIdentity]],
     omitted_cap_candidates: dict[ResidueId, list[_NormalizedResiduePayload | None]],
+    declarations: tuple[Mapping[int, AtomDeclarations], ...],
 ) -> tuple[
     list[_NormalizedResiduePayload],
     list[_NormalizedResiduePayload],
@@ -1561,7 +1584,7 @@ def _normalize_chain_residues(
     contains_het_encoded_polymer = False
     excluded_endpoints: set[SourceAtomIdentity] = set()
 
-    for raw_residue in raw_chain:
+    for ri, raw_residue in enumerate(raw_chain):
         residue_id = _raw_residue_id(raw_residue, chain_id)
         role = residue_role_by_id[residue_id]
         if role is ResidueRole.WATER and policy.non_polymer_retention is None:
@@ -1581,7 +1604,7 @@ def _normalize_chain_residues(
                             raw_residue,
                             chain_id,
                             policy,
-                            source_element_by_atom_identity,
+                            declarations[ri] if declarations else None,
                         )
                     )
                 excluded_endpoints.update(
@@ -1609,8 +1632,7 @@ def _normalize_chain_residues(
             chain_id,
             policy.occupancy_policy,
             is_hetero=is_hetero,
-            source_element_by_atom_identity=source_element_by_atom_identity,
-            source_annotations=source_annotations,
+            declarations=declarations[ri] if declarations else None,
         )
         if residue_id not in grouped_payloads:
             grouped_payloads[residue_id] = []
@@ -1732,7 +1754,7 @@ def _residue_altloc_score_by_label(
             count_by_altloc[altloc] = 0
             altloc_order.append(altloc)
 
-        score_by_altloc[altloc] += atom_payload.geometry.occupancy
+        score_by_altloc[altloc] += atom_payload.selection_score
         count_by_altloc[altloc] += 1
 
     return tuple(
@@ -1808,8 +1830,8 @@ def _select_atom_name_variants(
         if candidate_priority < current_priority:
             continue
         if candidate_priority > current_priority or _should_replace_occupancy_score(
-            current_score=current_atom.geometry.occupancy,
-            candidate_score=atom_payload.geometry.occupancy,
+            current_score=current_atom.selection_score,
+            candidate_score=atom_payload.selection_score,
             occupancy_policy=occupancy_policy,
         ):
             selected_atoms[atom_name] = atom_payload
@@ -1835,9 +1857,7 @@ def _normalize_residue(
     occupancy_policy: OccupancyPolicy,
     *,
     is_hetero: bool,
-    source_element_by_atom_identity: Mapping[SourceAtomIdentity, str],
-    source_annotations: Mapping[SourceAtomIdentity, Iterator[SourceAtomAnnotation]]
-    | None,
+    declarations: Mapping[int, AtomDeclarations] | None = None,
 ) -> _NormalizedResiduePayload:
     """Normalize one raw gemmi residue into the canonical residue entity."""
 
@@ -1846,8 +1866,7 @@ def _normalize_residue(
         raw_residue,
         residue_id=residue_id,
         occupancy_policy=occupancy_policy,
-        source_element_by_atom_identity=source_element_by_atom_identity,
-        source_annotations=source_annotations,
+        declarations=declarations,
     )
     return _NormalizedResiduePayload(
         constitution=ResidueSite(
@@ -1867,15 +1886,17 @@ def _normalize_residue(
             for payload in selected_atom_payloads
             if payload.formal_charge is not None
         ),
-        explicitly_zero_atom_names=frozenset(
-            payload.atom_site.name
-            for payload in selected_atom_payloads
-            if payload.explicitly_zero_occupancy
+        selection_score=(
+            sum(p.selection_score for p in selected_atom_payloads)
+            / len(selected_atom_payloads)
+            if selected_atom_payloads
+            else 0.0
         ),
-        explicitly_positive_atom_names=frozenset(
-            payload.atom_site.name
-            for payload in selected_atom_payloads
-            if payload.explicitly_positive_occupancy
+        occupancy_signs=tuple(p.occupancy_sign for p in selected_atom_payloads),
+        declarations=(
+            tuple(declarations[p.native_index] for p in selected_atom_payloads)
+            if declarations is not None
+            else ()
         ),
     )
 
@@ -1885,21 +1906,26 @@ def _select_atom_variants(
     *,
     residue_id: ResidueId,
     occupancy_policy: OccupancyPolicy,
-    source_element_by_atom_identity: Mapping[SourceAtomIdentity, str],
-    source_annotations: Mapping[SourceAtomIdentity, Iterator[SourceAtomAnnotation]]
-    | None,
+    declarations: Mapping[int, AtomDeclarations] | None,
 ) -> list[_RawAtomPayload]:
     """Resolve atom sites by residue altloc cohort, then by atom name."""
 
+    if declarations is not None and len(declarations) != len(raw_residue):
+        raise StructureNormalizationError(
+            f"incomplete source atom identity at {residue_id.display_token()}"
+        )
+    # The bindings keep their shared candidate tuples alive for this residue.
+    checked: dict[int, _DeclaredAttributes] = {}
     raw_atom_payloads = tuple(
         _atom_payload_from_raw_site(
             raw_atom,
+            native_index=i,
             residue_id=residue_id,
             component_id=raw_residue.name,
-            source_element_by_atom_identity=source_element_by_atom_identity,
-            source_annotations=source_annotations,
+            declaration=declarations[i] if declarations is not None else None,
+            checked=checked,
         )
-        for raw_atom in raw_residue
+        for i, raw_atom in enumerate(raw_residue)
     )
     selected_altloc = _select_residue_altloc(raw_atom_payloads, occupancy_policy)
     return _select_atom_name_variants(
@@ -1922,14 +1948,51 @@ def _should_replace_occupancy_score(
     return candidate_score > current_score
 
 
+@dataclass(frozen=True, slots=True)
+class _DeclaredAttributes:
+    """Facts shared by slots with precisely the same possible suppliers."""
+
+    formal_charge: int | None | FieldGap
+    isotope: str | None
+    occupancy_sign: OccupancySign | FieldGap
+    occupancy_omitted: bool
+
+    @classmethod
+    def validate(cls, declaration: AtomDeclarations) -> "_DeclaredAttributes":
+        """Check all possible rows before taking field-specific agreement."""
+        ref = declaration.identity.atom_ref
+        for record in declaration.candidates:
+            if isinstance(record.occupancy, Decimal):
+                _check_occupancy(record.occupancy, ref.atom_name, ref.residue_id)
+            if isinstance(record.b_factor, Decimal):
+                _check_b_factor(record.b_factor, ref.atom_name, ref.residue_id)
+
+        element = declaration.declared_element
+        if element is FieldGap.AMBIGUOUS and any(
+            r.declared_element == "T" for r in declaration.candidates
+        ):
+            raise StructureNormalizationError(
+                f"ambiguous source isotope at {ref.display_token()}"
+            )
+        positive = declaration.occupancy_is_positive
+        return cls(
+            declaration.formal_charge,
+            element if isinstance(element, str) and element in {"D", "T"} else None,
+            positive
+            if isinstance(positive, FieldGap)
+            else (OccupancySign.POSITIVE if positive else OccupancySign.ZERO),
+            declaration.omits_occupancy(),
+        )
+
+
 def _atom_payload_from_raw_site(
     raw_atom: gemmi.Atom,
     *,
+    native_index: int,
     residue_id: ResidueId,
     component_id: str,
-    source_element_by_atom_identity: Mapping[SourceAtomIdentity, str],
-    source_annotations: Mapping[SourceAtomIdentity, Iterator[SourceAtomAnnotation]]
-    | None,
+    declaration: AtomDeclarations | None,
+    checked: dict[int, _DeclaredAttributes],
 ) -> _RawAtomPayload:
     """Validate and project one raw gemmi atom before variant selection."""
 
@@ -1952,36 +2015,45 @@ def _atom_payload_from_raw_site(
         raw_atom.name,
         residue_id,
     )
-    occupancy = _validated_raw_atom_occupancy(raw_atom, residue_id)
+    selection_score = _validated_raw_atom_occupancy(raw_atom, residue_id)
+    occupancy: float | None = selection_score
     b_factor = _validated_raw_atom_b_factor(raw_atom, residue_id)
-    source_identity = SourceAtomIdentity(
-        atom_ref=AtomRef(residue_id=residue_id, atom_name=raw_atom.name),
-        component_id=component_id,
-        altloc=altloc,
-    )
-    explicitly_zero_occupancy = False
-    explicitly_positive_occupancy = False
-    if source_annotations is None:
-        formal_charge = normalize_formal_charge(int(raw_atom.charge))
-    else:
-        try:
-            annotation = next(source_annotations[source_identity])
-        except (KeyError, StopIteration) as error:
+    occupancy_sign: OccupancySign | FieldGap = FieldGap.UNBOUND
+    formal_charge = normalize_formal_charge(int(raw_atom.charge))
+    element = raw_atom.element.name
+    if declaration is not None:
+        source_identity = declaration.identity
+        name = declaration.candidates[0].name if declaration.candidates else None
+        if (
+            name is None
+            or name.residue != residue_id
+            or name.atom != raw_atom.name
+            or name.component != component_id
+            or name.altloc != altloc
+        ):
             raise StructureNormalizationError(
-                "source charge annotations do not match "
-                f"{source_identity.atom_ref.display_token()}"
-            ) from error
-        formal_charge = annotation.formal_charge
-        if (0 if formal_charge is None else formal_charge) != int(raw_atom.charge):
-            raise StructureNormalizationError(
-                "source charge annotation disagrees with parsed atom "
-                f"{source_identity.atom_ref.display_token()}"
+                f"unbound source atom annotations at {source_identity.atom_ref.display_token()}"
             )
-        explicitly_zero_occupancy = annotation.explicitly_zero_occupancy is True
-        explicitly_positive_occupancy = (
-            annotation.explicitly_positive_occupancy and occupancy > 0
-        )
-        if explicitly_zero_occupancy and occupancy != 0.0:
+        if len(declaration.candidates) == 1:
+            attributes = _DeclaredAttributes.validate(declaration)
+        else:
+            key = id(declaration.candidates)
+            if key not in checked:
+                checked[key] = _DeclaredAttributes.validate(declaration)
+            attributes = checked[key]
+        charge = attributes.formal_charge
+        if not isinstance(charge, FieldGap):
+            if (charge or 0) != raw_atom.charge:
+                raise StructureNormalizationError(
+                    "source charge annotation disagrees with parsed atom "
+                    f"{source_identity.atom_ref.display_token()}"
+                )
+            formal_charge = charge
+        element = attributes.isotope or element
+        occupancy_sign = attributes.occupancy_sign
+        if attributes.occupancy_omitted:
+            occupancy = None
+        if occupancy_sign is OccupancySign.ZERO and occupancy != 0.0:
             raise StructureNormalizationError(
                 "source zero occupancy disagrees with parsed atom "
                 f"{source_identity.atom_ref.display_token()}"
@@ -1990,10 +2062,7 @@ def _atom_payload_from_raw_site(
     return _RawAtomPayload(
         AtomSite(
             name=raw_atom.name,
-            element=source_element_by_atom_identity.get(
-                source_identity,
-                raw_atom.element.name,
-            ),
+            element=element,
         ),
         AtomGeometry(
             position=Vec3(
@@ -2004,10 +2073,12 @@ def _atom_payload_from_raw_site(
             occupancy=occupancy,
             b_factor=b_factor,
             altloc=altloc,
+            position_basis=ORIGINAL_FRAME,
         ),
         formal_charge=formal_charge,
-        explicitly_zero_occupancy=explicitly_zero_occupancy,
-        explicitly_positive_occupancy=explicitly_positive_occupancy,
+        occupancy_sign=occupancy_sign,
+        selection_score=selection_score,
+        native_index=native_index,
     )
 
 
@@ -2042,14 +2113,19 @@ def _validated_raw_atom_occupancy(
         raw_atom.name,
         residue_id,
     )
-    if occupancy < 0.0 or occupancy > 1.0:
+    _check_occupancy(occupancy, raw_atom.name, residue_id)
+    return occupancy
+
+
+def _check_occupancy(
+    occupancy: float | Decimal, name: str, residue_id: ResidueId
+) -> None:
+    if occupancy < 0 or occupancy > 1:
         raise StructureNormalizationError(
             "structure normalization rejected occupancy outside [0.0, 1.0] "
-            f"for atom {raw_atom.name.strip()!r} "
+            f"for atom {name.strip()!r} "
             f"at {residue_id.display_token()}: {occupancy}"
         )
-
-    return occupancy
 
 
 def _validated_raw_atom_b_factor(
@@ -2064,14 +2140,19 @@ def _validated_raw_atom_b_factor(
         raw_atom.name,
         residue_id,
     )
-    if b_factor < 0.0:
+    _check_b_factor(b_factor, raw_atom.name, residue_id)
+    return b_factor
+
+
+def _check_b_factor(
+    b_factor: float | Decimal, name: str, residue_id: ResidueId
+) -> None:
+    if b_factor < 0:
         raise StructureNormalizationError(
             "structure normalization rejected negative B factor "
-            f"for atom {raw_atom.name.strip()!r} "
+            f"for atom {name.strip()!r} "
             f"at {residue_id.display_token()}: {b_factor}"
         )
-
-    return b_factor
 
 
 def _select_residue_variant(
@@ -2083,27 +2164,9 @@ def _select_residue_variant(
     if len(residues) == 1:
         return residues[0]
 
-    best_residue = residues[0]
-    for residue in residues[1:]:
-        if _should_replace_residue(best_residue, residue, mutation_policy):
-            best_residue = residue
-
-    return best_residue
-
-
-def _should_replace_residue(
-    current_residue: _NormalizedResiduePayload,
-    candidate_residue: _NormalizedResiduePayload,
-    mutation_policy: MutationPolicy,
-) -> bool:
-    """Decide whether a residue variant should replace the current choice."""
-
-    current_score = current_residue.occupancy_score()
-    candidate_score = candidate_residue.occupancy_score()
     if mutation_policy is MutationPolicy.LOWEST_OCCUPANCY:
-        return candidate_score < current_score
-
-    return candidate_score > current_score
+        return min(residues, key=lambda residue: residue.selection_score)
+    return max(residues, key=lambda residue: residue.selection_score)
 
 
 def _is_water_residue(raw_residue: gemmi.Residue) -> bool:

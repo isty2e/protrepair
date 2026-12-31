@@ -12,6 +12,8 @@ from tests.support.structure_summary import summarize_structure
 from protrepair.chemistry import build_default_component_library
 from protrepair.chemistry.microstate.context import PolymerMicrostateContext
 from protrepair.chemistry.microstate.preparation import AminoAcidPreparation
+from protrepair.chemistry.radii import van_der_waals_radius_angstrom
+from protrepair.diagnostics.clashes import ClashPolicy
 from protrepair.io import read_structure, read_structure_string
 from protrepair.state import StructureProjectionStateFacts
 from protrepair.structure import ResidueId
@@ -30,25 +32,31 @@ pytestmark = pytest.mark.corpus
 
 @pytest.mark.representative_regression
 @pytest.mark.parametrize(
-    ("input_path", "expected_digest"),
+    ("input_path", "rotor_h", "amide_h", "expected_digest"),
     (
         pytest.param(
             Path("tests/fixtures/corpus/pdb2a1d.ent"),
-            "bea41d74627e1295a44817a6a5c3b5cfe79c75d2787090fd3849a132e80a7384",
+            AtomRef(ResidueId("B", 48), "HG"),
+            AtomRef(ResidueId("B", 50), "H"),
+            "9c4b7a87b615c87801a8972d980098670122d65951a3ee50a016c8132c8330fc",
             id="pdb2a1d",
         ),
         pytest.param(
             Path("tests/fixtures/corpus/pdb2xbi.ent"),
-            "6eb20361b7d703b9f45870dc3c6955aeb38d7db073b3d007ca8a7b4bac3fa49d",
+            AtomRef(ResidueId("A", 0), "HG"),
+            AtomRef(ResidueId("A", 2), "H"),
+            "1cc388fdd6910352bfc9f302ec7f6fda43711f5df44158972ad607a81e934a33",
             id="pdb2xbi",
         ),
     ),
 )
 def test_add_hydrogens_matches_coupled_chemistry_snapshot(
     input_path: Path,
+    rotor_h: AtomRef,
+    amide_h: AtomRef,
     expected_digest: str,
 ) -> None:
-    """Pin current identities and coordinates, not legacy uncoupled chemistry."""
+    """The hydroxyl turn must clear a newly settled amide H on each carrier."""
 
     structure = read_structure(
         input_path,
@@ -56,6 +64,21 @@ def test_add_hydrogens_matches_coupled_chemistry_snapshot(
     )
     result = add_hydrogens(structure)
 
+    radius = van_der_waals_radius_angstrom("H")
+    clearance = ClashPolicy(include_hydrogen_hydrogen=True).allowed_distance_angstrom(
+        left_van_der_waals_radius_angstrom=radius,
+        right_van_der_waals_radius_angstrom=radius,
+        left_is_hydrogen=True,
+        right_is_hydrogen=True,
+    )
+    rotor, amide = (
+        result.structure.geometry.atom_geometry(
+            result.structure.constitution.atom_index(ref)
+        )
+        for ref in (rotor_h, amide_h)
+    )
+    assert amide.occupancy is None
+    assert rotor.position.distance_to(amide.position) >= clearance
     assert summarize_structure(result.structure).semantic_digest == expected_digest
     for offset, atom in enumerate(structure.constitution.atom_slots):
         if atom.is_hydrogen():

@@ -1849,7 +1849,7 @@ def _hydrogenate_retained_non_polymer_payload_with_rdkit_fallback_result(
         bond_order_constraints=bond_order_constraints,
     )
     return _RdkitFallbackHydrogenationResult(
-        payload=payload.apply_patch(
+        payload=payload.apply_hydrogen_patch(
             rdkit_patch.rdkit_hydrogen_append_patch(
                 payload,
                 hydrogenated_molecule=fallback_inference_result.hydrogenated_molecule,
@@ -2649,7 +2649,7 @@ def _apply_retained_non_polymer_hydrogen_directive(
         except (GeometryPlacementError, KeyError):
             return None
 
-        return payload.apply_patch(hydrogen_patch)
+        return payload.apply_hydrogen_patch(hydrogen_patch)
 
     semantics = placement_directive.semantics
     if not isinstance(semantics, IdealGeometryHydrogenSemantics):
@@ -2712,7 +2712,7 @@ def _apply_retained_non_polymer_hydrogen_directive(
             for placement in patch.placements
         )
     )
-    return payload.apply_patch(patch)
+    return payload.apply_hydrogen_patch(patch)
 
 
 def _retained_non_polymer_template_atom_order(

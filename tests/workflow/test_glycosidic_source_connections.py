@@ -93,6 +93,8 @@ def _with_marker_only_evidence(source: ProteinStructure) -> ProteinStructure:
         constitution=observation.constitution,
         geometry=observation.geometry,
         topology=observation.topology,
+        occupancy_signs=observation.occupancy_signs,
+        ambiguous_formal_charges=observation.ambiguous_formal_charges,
         source_connections=observation.unresolved_polymer_links,
         unresolved_polymer_endpoints=frozenset((SER.ref,)),
     )

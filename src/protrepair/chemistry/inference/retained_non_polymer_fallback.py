@@ -930,7 +930,7 @@ def _retained_non_polymer_heavy_atom_pdb_block(
 
         atom_geometry = residue_geometry.atom_geometry(atom_site.name)
         position = atom_geometry.position
-        occupancy = atom_geometry.occupancy
+        occupancy = atom_geometry.occupancy_for_numeric_output()
         b_factor = 0.0 if atom_geometry.b_factor is None else atom_geometry.b_factor
         pdb_lines.append(
             f"{record_name:<6}{atom_serial:5d} "

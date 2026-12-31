@@ -71,13 +71,15 @@ class BranchFrame:
         source: ProteinStructure,
         seed: CompletionResiduePayload,
         constraints: RetainedHydrogenConstraints,
+        *,
+        placeholders: frozenset[str],
     ) -> "BranchFrame | None":
         """Require a complete, unambiguous frame without reading the placeholder."""
         if constraints.uncertain or len(constraints.frames) != 1:
             return None
         f = constraints.frames[0]
         new = constraints.trial_atoms
-        zero = tuple(n for n in f.hydrogens if seed.atom_geometry(n).occupancy == 0)
+        zero = tuple(n for n in f.hydrogens if n in placeholders)
         fixed = set(f.arms).difference(new, f.hydrogens)
         if (
             len(zero) != 1
@@ -89,7 +91,7 @@ class BranchFrame:
             or new.isdisjoint(f.arms)
             or not f.has_only_local_single_bonds(source, seed)
             or any(
-                seed.atom_geometry(n).occupancy <= 0
+                constraints.unavailable(seed, n)
                 for n in (f.parent, *f.arms, *new)
                 if n not in zero
             )
@@ -97,7 +99,11 @@ class BranchFrame:
             return None
         retained = tuple(n for n in f.hydrogens if n not in zero)
         anchor = fixed.pop()
-        if replace(f, hydrogens=retained, arms=(anchor, *retained)).conflict(seed):
+        fixed_frame = replace(f, hydrogens=retained, arms=(anchor, *retained))
+        # The fourth vertex uses every retained arm, unlike a fixed-H turn.
+        if constraints.direction_names(fixed_frame) != retained or fixed_frame.conflict(
+            seed, positions=constraints.positions
+        ):
             return None
         return cls(
             seed.residue_id, f, anchor, tuple(sorted(new)), zero[0], f.angle_degrees

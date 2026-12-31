@@ -1,9 +1,7 @@
 """gemmi-backed canonical structure ingress for coordinate formats."""
 
 import itertools
-import re
 from collections import Counter
-from collections.abc import Iterator
 from math import isfinite
 from os import PathLike
 from pathlib import Path
@@ -12,6 +10,13 @@ from protrepair.errors import (
     ProtrepairError,
     StructureInputTooLargeError,
     StructureNormalizationError,
+)
+from protrepair.io.atom_declarations import (
+    DeclarationCapture,
+    DeclarationTable,
+    NativeAtomName,
+    PdbCoordinate,
+    PopulationGap,
 )
 from protrepair.io.deposited_peptide import (
     MmcifSequenceSlot,
@@ -26,7 +31,10 @@ from protrepair.io.gemmi_normalization import (
     to_gemmi_coor_format,
 )
 from protrepair.io.ingress_policy import StructureNormalizationPolicy
-from protrepair.io.pdb_records import decode_pdb_integer, pdb_atom_identity
+from protrepair.io.pdb_records import (
+    decode_pdb_integer,
+    pdb_entry_lines,
+)
 from protrepair.io.peptide_link_evidence import (
     cif_uncertain_peptide_ports,
     pdb_uncertain_peptide_ports,
@@ -38,10 +46,8 @@ from protrepair.io.source_identity import (
 )
 from protrepair.io.source_peptide import SourcePolymerLabels
 from protrepair.io.source_peptide_caps import PdbCapSourceContext
-from protrepair.io.structure_ingress import (
-    SourceAtomAnnotation,
-    normalize_raw_structure,
-)
+from protrepair.io.structure_ingress import normalize_raw_structure
+from protrepair.io.zero_occupancy import declarations_after_omissions
 from protrepair.structure.aggregate import ProteinStructure
 from protrepair.structure.labels import AtomRef, ResidueId
 from protrepair.structure.peptide import PEPTIDE_CAP_COMPONENT_IDS
@@ -58,16 +64,6 @@ from protrepair.structure.topology import (
 )
 
 MAX_STRUCTURE_INPUT_BYTES = 256 * 1024 * 1024
-
-_OCCUPANCY_COEFFICIENT = r"[+-]?(?P<coefficient>[0-9]+(?:\.[0-9]*)?|\.[0-9]+)"
-_OCCUPANCY_EXPONENT = r"[eE][+-]?[0-9]+"
-_PDB_OCCUPANCY_TOKEN = re.compile(
-    rf"{_OCCUPANCY_COEFFICIENT}(?:{_OCCUPANCY_EXPONENT})?"
-)
-_CIF_OCCUPANCY_TOKEN = re.compile(
-    rf"{_OCCUPANCY_COEFFICIENT}(?:{_OCCUPANCY_EXPONENT})?(?:\([0-9]+\))?"
-)
-_UNANNOTATED_ATOM = SourceAtomAnnotation()
 
 
 def read_structure(
@@ -123,12 +119,61 @@ def read_structure_string(
     )
 
 
+def read_with_atom_declarations(
+    contents: str,
+    file_format: FileFormat,
+    *,
+    policy: StructureNormalizationPolicy | None = None,
+    source_name: str | None = None,
+) -> tuple[ProteinStructure, DeclarationTable]:
+    """Compare selected source declarations with a normal first-model read.
+
+    Parameters
+    ----------
+    contents : str
+        Original coordinate text.
+    file_format : FileFormat
+        PDB or mmCIF.
+    policy : StructureNormalizationPolicy or None, default=None
+        The same selection and omission rules as for an ordinary read.
+    source_name : str or None, default=None
+        Input name recorded by the reader.
+
+    Returns
+    -------
+    tuple of ProteinStructure and DeclarationTable
+        Unmodified reader result and a separate table in observation order.
+
+    Raises
+    ------
+    StructureInputTooLargeError
+        The coordinate text exceeds the reader's size limit.
+    StructureNormalizationError
+        Parsing or normalization fails under the selected policy.
+    """
+    capture = DeclarationCapture()
+    structure = read_structure_string_with_policy(
+        contents,
+        file_format,
+        policy=StructureNormalizationPolicy() if policy is None else policy,
+        source_name=source_name,
+        _capture=capture,
+    )
+    observation = structure.provenance.ingress.observation
+    table = capture.selection
+    assert observation is not None and table is not None
+    if observation is not table.observation:
+        table = declarations_after_omissions(table, observation)
+    return structure, table
+
+
 def read_structure_string_with_policy(
     contents: str,
     file_format: FileFormat,
     *,
     policy: StructureNormalizationPolicy,
     source_name: str | None = None,
+    _capture: DeclarationCapture | None = None,
 ) -> ProteinStructure:
     """Read one first-model payload using one canonical normalization policy.
 
@@ -142,6 +187,7 @@ def read_structure_string_with_policy(
             file_format=file_format,
             policy=policy,
             source_name=source_name,
+            capture=_capture,
         )
     except ProtrepairError:
         raise
@@ -158,17 +204,14 @@ def _normalize_structure_text(
     file_format: FileFormat,
     policy: StructureNormalizationPolicy,
     source_name: str | None,
+    capture: DeclarationCapture | None = None,
 ) -> ProteinStructure:
     """Parse and normalize one coordinate payload through one boundary path."""
 
     _assert_structure_text_size(contents, source_name=source_name)
     omit_consecutive_residues = policy.omit_consecutive_zero_occupancy_polymer_residues
-    prove_whole_residue_omissions = (
-        policy.omit_zero_occupancy_polymer_residues or omit_consecutive_residues
-    )
-    prove_zero_occupancy = (
-        policy.omit_zero_occupancy_sidechain_heavy_atoms
-        or prove_whole_residue_omissions
+    declarations = (
+        capture if capture is not None else DeclarationCapture(retain_selection=False)
     )
     source_orders_by_id: dict[str, int | None] = {}
     source_labels_by_residue: dict[ResidueId, frozenset[SourcePolymerLabels]] = {}
@@ -176,6 +219,8 @@ def _normalize_structure_text(
     unresolved_conect_ports: frozenset[AtomRef] = frozenset()
     if file_format is FileFormat.PDB:
         raw_structure = gemmi.read_pdb_string(contents)
+        coordinates = declarations.read_pdb(contents, raw_structure)
+        assert declarations.population is not None
         sequences = pdb_seqres_sequences(contents)
         uncertain_links = (
             pdb_uncertain_peptide_ports(
@@ -191,7 +236,7 @@ def _normalize_structure_text(
         )
         # Validate serials even without CONECT, independently of atom attributes.
         atom_identity_by_serial, duplicate_ports = _first_model_pdb_atom_identities(
-            contents
+            coordinates
         )
         (
             pdb_conect_source_connections,
@@ -218,16 +263,9 @@ def _normalize_structure_text(
             if (sequences or observe_cap_paths) and ref.atom_name in ("N", "C")
         )
         uncertain_links |= unresolved_conect_ports
-        (
-            source_element_by_atom_identity,
-            source_annotations,
-            peptide_break_after,
-            adjacent_slots,
-            sequence_slots,
-        ) = _pdb_source_atom_attributes(
-            contents,
-            prove_zero_occupancy=prove_zero_occupancy,
-            prove_positive_occupancy=prove_whole_residue_omissions,
+        peptide_break_after, adjacent_slots, sequence_slots = _pdb_peptide_slots(
+            coordinates,
+            declarations.population.gaps,
             observe_cap_paths=observe_cap_paths,
             read_sequence_slots=bool(sequences),
         )
@@ -243,8 +281,8 @@ def _normalize_structure_text(
                 first_model_conect_pairs,
                 unbound_conect_atoms.union(
                     identity
-                    for identity, annotations in source_annotations.items()
-                    if len(annotations) != 1
+                    for identity, records in declarations.population.groups.items()
+                    if len(records) != 1
                 ),
             )
     else:
@@ -255,17 +293,15 @@ def _normalize_structure_text(
             to_gemmi_coor_format(file_format),
             source_document,
         )
+        slots, uncertain_chains = declarations.read_mmcif(
+            source_document, raw_structure
+        )
+        assert declarations.population is not None
         pdb_conect_source_connections = ()
-        (
-            source_element_by_atom_identity,
-            source_annotations,
-            source_labels_by_residue,
-            (sequence_boundaries, deposited_sequences),
-        ) = _mmcif_source_atom_attributes(
-            source_document,
-            selected_model=raw_structure[0].num if len(raw_structure) else None,
-            prove_zero_occupancy=prove_zero_occupancy,
-            prove_whole_residue_omissions=prove_whole_residue_omissions,
+        source_labels_by_residue, (sequence_boundaries, deposited_sequences) = (
+            _mmcif_peptide_evidence(
+                source_document, slots, declarations.population.gaps, uncertain_chains
+            )
         )
         source_orders_by_id = _mmcif_connection_orders(source_document)
         uncertain_links = (
@@ -301,8 +337,7 @@ def _normalize_structure_text(
         policy=policy,
         source_name=source_name,
         source_connections=source_connections,
-        source_element_by_atom_identity=source_element_by_atom_identity,
-        source_annotations_by_atom_identity=source_annotations,
+        declaration_capture=declarations,
         source_peptide_break_after=peptide_break_after,
         source_labels_by_residue=source_labels_by_residue,
         deposited_peptide_boundaries=sequence_boundaries,
@@ -516,7 +551,7 @@ def _pdb_conect_source_connections(
     unresolved_ports: set[AtomRef] = set()
     explicit_model_count = 0
     in_later_model = False
-    for line in contents.splitlines():
+    for line in pdb_entry_lines(contents):
         if observe_cap_paths or observe_sequence_ports:
             if line.startswith("MODEL"):
                 explicit_model_count += 1
@@ -606,7 +641,7 @@ def _pdb_conect_source_connections(
 
 
 def _first_model_pdb_atom_identities(
-    contents: str,
+    coordinates: list[PdbCoordinate | None],
 ) -> tuple[dict[int, SourceAtomIdentity], dict[int, tuple[AtomRef, ...]]]:
     """Separate usable first-model serials from possible ports on duplicate serials.
 
@@ -617,13 +652,9 @@ def _first_model_pdb_atom_identities(
     """
 
     records_by_serial: dict[int, list[SourceAtomIdentity]] = {}
-    for line in _first_model_pdb_coordinate_records(contents):
-        atom_serial_and_identity = _pdb_atom_serial_and_identity(line)
-        if atom_serial_and_identity is None:
-            continue
-
-        serial, identity = atom_serial_and_identity
-        records_by_serial.setdefault(serial, []).append(identity)
+    for row in coordinates:
+        if row is not None:
+            records_by_serial.setdefault(row.serial, []).append(row.identity)
 
     unique = {
         serial: records[0]
@@ -637,50 +668,40 @@ def _first_model_pdb_atom_identities(
     }
 
 
-def _pdb_source_atom_attributes(
-    contents: str,
+def _pdb_peptide_slots(
+    coordinates: list[PdbCoordinate | None],
+    gaps: tuple[PopulationGap, ...],
     *,
-    prove_zero_occupancy: bool,
-    prove_positive_occupancy: bool,
     observe_cap_paths: bool,
     read_sequence_slots: bool,
 ) -> tuple[
-    dict[SourceAtomIdentity, str],
-    dict[SourceAtomIdentity, list[SourceAtomAnnotation]],
     frozenset[ResidueId],
     frozenset[tuple[ResidueId, ResidueId]],
     list[PdbSequenceSlot],
 ]:
-    """Read source atom annotations and TER boundaries before projection."""
+    """Read TER boundaries and first-model residue order before projection."""
 
-    source_elements: dict[SourceAtomIdentity, str] = {}
-    source_annotations: dict[SourceAtomIdentity, list[SourceAtomAnnotation]] = {}
     peptide_break_after: set[ResidueId] = set()
     previous_residue: ResidueId | None = None
     source_slots: list[tuple[ResidueId, str, str]] = []
     previous_slot: tuple[ResidueId, str, str] | None = None
     sequence_slots: list[PdbSequenceSlot] = []
     sequence_key: tuple[ResidueId, str, str, bool] | None = None
-    unaddressable_chains: set[str] = set()
-    for line in _first_model_pdb_coordinate_records(contents):
-        if line[:6].strip() == "TER":
+    for row in coordinates:
+        if row is None:
             if previous_residue is not None:
                 peptide_break_after.add(previous_residue)
             previous_slot = None
             sequence_key = None
             continue
-        identity = pdb_atom_identity(line)
-        if identity is None:
-            if read_sequence_slots:
-                unaddressable_chains.add(normalize_chain_id(line[20:22]))
-            continue
+        identity = row.identity
         previous_residue = identity.atom_ref.residue_id
         if read_sequence_slots:
             key = (
                 previous_residue,
                 identity.component_id,
-                line[72:76].strip(),
-                line.startswith("HETATM"),
+                row.segment,
+                row.hetero,
             )
             if key != sequence_key:
                 sequence_slots.append(PdbSequenceSlot(*key))
@@ -692,44 +713,12 @@ def _pdb_source_atom_attributes(
             }:
                 sequence_slots[-1].backbone_names.add(identity.atom_ref.atom_name)
         if observe_cap_paths:
-            slot = (previous_residue, identity.component_id, line[72:76].strip())
+            slot = (previous_residue, identity.component_id, row.segment)
             if slot != previous_slot:
                 source_slots.append(slot)
                 previous_slot = slot
-        token = line[78:80].strip()
-        if not token:
-            charge = None
-        elif len(token) == 2 and token[0] in "0123456789" and token[1] in "+-":
-            charge = int(token[0]) * (-1 if token[1] == "-" else 1)
-        else:
-            raise StructureNormalizationError(f"invalid PDB formal charge {token!r}")
-        source_symbol = line[76:78].strip().upper()
-        if prove_zero_occupancy:
-            occupancy = line[54:60].strip() if len(line) >= 60 else ""
-            annotation = _occupancy_annotation(
-                occupancy,
-                _PDB_OCCUPANCY_TOKEN,
-                identity,
-                formal_charge=charge,
-                declared_element=source_symbol,
-                prove_positive=prove_positive_occupancy,
-            )
-        else:
-            annotation = (
-                _UNANNOTATED_ATOM
-                if charge is None
-                else SourceAtomAnnotation(formal_charge=charge)
-            )
-        source_annotations.setdefault(identity, []).append(annotation)
 
-        if source_symbol not in {"D", "T"}:
-            continue
-        _record_source_isotope_element(
-            source_elements,
-            identity,
-            source_symbol,
-        )
-
+    unaddressable_chains = _chains_with_gaps(gaps)
     slot_counts = Counter(residue_id for residue_id, _, _ in source_slots)
     adjacent_slots = frozenset(
         (first, second)
@@ -744,368 +733,55 @@ def _pdb_source_atom_attributes(
         and slot_counts[first] == slot_counts[second] == 1
     )
     return (
-        source_elements,
-        source_annotations,
         frozenset(peptide_break_after),
         adjacent_slots,
         [
             slot
             for slot in sequence_slots
-            if slot.residue_id.chain_id not in unaddressable_chains
+            if unaddressable_chains is not None
+            and slot.residue_id.chain_id not in unaddressable_chains
         ],
     )
 
 
-def _mmcif_source_atom_attributes(
+def _mmcif_peptide_evidence(
     document: gemmi.cif.Document,
-    *,
-    selected_model: int | None,
-    prove_zero_occupancy: bool,
-    prove_whole_residue_omissions: bool,
+    slots: list[MmcifSequenceSlot],
+    gaps: tuple[PopulationGap, ...],
+    uncertain_chains: frozenset[str],
 ) -> tuple[
-    dict[SourceAtomIdentity, str],
-    dict[SourceAtomIdentity, list[SourceAtomAnnotation]],
     dict[ResidueId, frozenset[SourcePolymerLabels]],
     tuple[tuple[DepositedPeptideBoundary, ...], tuple[DepositedPeptideSequence, ...]],
 ]:
-    """Read first-model atom annotations and uncollapsed polymer labels."""
+    """Use only labels attached to rows of the selected coordinate table."""
+    labels: dict[ResidueId, set[SourcePolymerLabels]] = {}
+    for slot in slots:
+        row = slot.labels
+        if row.subchain_id or row.entity_id or row.position_token:
+            labels.setdefault(slot.residue_id, set()).add(row)
 
-    if len(document) == 0:
-        return {}, {}, {}, ((), ())
-
-    block = document[0]
-    type_symbols = tuple(block.find_values("_atom_site.type_symbol"))
-    if not type_symbols:
-        return {}, {}, {}, ((), ())
-
-    row_count = len(type_symbols)
-    charge_tokens = _coalesced_mmcif_column(
-        block,
-        ("_atom_site.pdbx_formal_charge",),
-        row_count=row_count,
-        required=False,
-    )
-    occupancy_tokens = (
-        _coalesced_mmcif_column(
-            block, ("_atom_site.occupancy",), row_count=row_count, required=False
-        )
-        if prove_zero_occupancy
-        else None
-    )
-    source_label_columns = (
-        tuple(
-            _coalesced_mmcif_column(block, (tag,), row_count=row_count, required=False)
-            for tag in (
-                "_atom_site.label_asym_id",
-                "_atom_site.label_entity_id",
-                "_atom_site.label_seq_id",
-            )
-        )
-        if prove_whole_residue_omissions
-        or bool(block.find_values("_atom_site.label_seq_id"))
-        or bool(block.find_values("_entity_poly_seq.mon_id"))
-        else None
-    )
-    atom_names = _coalesced_mmcif_column(
-        block,
-        ("_atom_site.auth_atom_id", "_atom_site.label_atom_id"),
-        row_count=row_count,
-    )
-    component_ids = _coalesced_mmcif_column(
-        block,
-        ("_atom_site.auth_comp_id", "_atom_site.label_comp_id"),
-        row_count=row_count,
-    )
-    chain_ids = _coalesced_mmcif_column(
-        block,
-        ("_atom_site.auth_asym_id", "_atom_site.label_asym_id"),
-        row_count=row_count,
-    )
-    sequence_numbers = _coalesced_mmcif_column(
-        block,
-        ("_atom_site.auth_seq_id", "_atom_site.label_seq_id"),
-        row_count=row_count,
-    )
-    insertion_codes = _coalesced_mmcif_column(
-        block,
-        ("_atom_site.pdbx_PDB_ins_code",),
-        row_count=row_count,
-        required=False,
-    )
-    altlocs = _coalesced_mmcif_column(
-        block,
-        ("_atom_site.label_alt_id",),
-        row_count=row_count,
-        required=False,
-    )
-    model_numbers = _coalesced_mmcif_column(
-        block,
-        ("_atom_site.pdbx_PDB_model_num",),
-        row_count=row_count,
-        required=False,
-    )
-    first_model_number = next(
-        (
-            _non_null_cif_value(model_number)
-            for model_number in model_numbers
-            if _non_null_cif_value(model_number)
-        ),
-        "",
-    )
-    label_components = (
-        block.find_values("_atom_site.label_comp_id")
-        if selected_model is not None and block.find_values("_entity_poly_seq.mon_id")
-        else None
-    )
-    if label_components and block.find_values("_atom_site.pdbx_PDB_model_num"):
-        try:
-            if int(first_model_number) != selected_model:
-                label_components = None
-        except ValueError:
-            label_components = None
-    sequence_slots: list[MmcifSequenceSlot] = []
-    unaddressable_chains: set[str] = set()
-
-    source_elements: dict[SourceAtomIdentity, str] = {}
-    source_annotations: dict[SourceAtomIdentity, list[SourceAtomAnnotation]] = {}
-    source_labels: dict[ResidueId, set[SourcePolymerLabels]] = {}
-    for row_index, source_symbol in enumerate(type_symbols):
-        normalized_source_symbol = _non_null_cif_value(source_symbol).upper()
-        model = _non_null_cif_value(model_numbers[row_index])
-        if first_model_number and model != first_model_number:
-            if label_components:
-                try:
-                    ambiguous_model = int(model) == selected_model
-                except ValueError:
-                    ambiguous_model = True
-                if ambiguous_model:
-                    unaddressable_chains.add(
-                        normalize_chain_id(_non_null_cif_value(chain_ids[row_index]))
-                    )
-            continue
-
-        atom_name = _non_null_cif_value(atom_names[row_index])
-        component_id = _non_null_cif_value(component_ids[row_index])
-        chain_id = _non_null_cif_value(chain_ids[row_index])
-        sequence_number = _non_null_cif_value(sequence_numbers[row_index])
-        if not atom_name or not component_id or not sequence_number:
-            if label_components:
-                unaddressable_chains.add(normalize_chain_id(chain_id))
-            continue
-        try:
-            seq_num = int(sequence_number)
-        except ValueError:
-            if label_components:
-                unaddressable_chains.add(normalize_chain_id(chain_id))
-            continue
-
-        residue_id = ResidueId(
-            chain_id=normalize_chain_id(chain_id),
-            seq_num=seq_num,
-            insertion_code=normalize_insertion_code(
-                _non_null_cif_value(insertion_codes[row_index])
-            ),
-        )
-        identity = SourceAtomIdentity(
-            atom_ref=AtomRef(residue_id, atom_name),
-            component_id=component_id,
-            altloc=normalize_altloc(_non_null_cif_value(altlocs[row_index])),
-        )
-        if source_label_columns is not None:
-            subchain_id, entity_id, position_token = (
-                _non_null_cif_value(column[row_index])
-                for column in source_label_columns
-            )
-            labels = SourcePolymerLabels(subchain_id, entity_id, position_token)
-            if subchain_id or entity_id or position_token:
-                source_labels.setdefault(residue_id, set()).add(labels)
-            if label_components:
-                row = MmcifSequenceSlot(
-                    residue_id,
-                    component_id,
-                    _non_null_cif_value(label_components[row_index]),
-                    labels,
-                )
-                if not sequence_slots or sequence_slots[-1] != row:
-                    sequence_slots.append(row)
-
-        token = _non_null_cif_value(charge_tokens[row_index])
-        try:
-            charge = None if not token else int(token)
-        except ValueError as error:
-            raise StructureNormalizationError(
-                f"invalid mmCIF formal charge {token!r}"
-            ) from error
-        if occupancy_tokens is not None:
-            occupancy = _non_null_cif_value(occupancy_tokens[row_index])
-            occupancy = "" if occupancy in {"?", "."} else occupancy
-            annotation = _occupancy_annotation(
-                occupancy,
-                _CIF_OCCUPANCY_TOKEN,
-                identity,
-                formal_charge=charge,
-                declared_element=normalized_source_symbol,
-                prove_positive=prove_whole_residue_omissions,
-            )
-        else:
-            annotation = (
-                _UNANNOTATED_ATOM
-                if charge is None
-                else SourceAtomAnnotation(formal_charge=charge)
-            )
-        source_annotations.setdefault(identity, []).append(annotation)
-        if normalized_source_symbol in {"D", "T"}:
-            _record_source_isotope_element(
-                source_elements, identity, normalized_source_symbol
-            )
-
+    excluded = _chains_with_gaps(gaps)
     return (
-        source_elements,
-        source_annotations,
-        {residue_id: frozenset(labels) for residue_id, labels in source_labels.items()},
+        {rid: frozenset(rows) for rid, rows in labels.items()},
         mmcif_peptide_paths(
-            block, sequence_slots, unaddressable_chains=frozenset(unaddressable_chains)
+            document[0], slots, unaddressable_chains=uncertain_chains.union(excluded)
         )
-        if sequence_slots
+        if slots and excluded is not None
         else ((), ()),
     )
 
 
-def _occupancy_annotation(
-    token: str,
-    token_pattern: re.Pattern[str],
-    identity: SourceAtomIdentity,
-    *,
-    formal_charge: int | None,
-    declared_element: str,
-    prove_positive: bool,
-) -> SourceAtomAnnotation:
-    """Test the source coefficient without rounding the value to native precision."""
-
-    zero = positive = False
-    if token:
-        match = token_pattern.fullmatch(token)
-        if match is None:
-            raise StructureNormalizationError(
-                f"invalid source occupancy {token!r} at {identity.atom_ref.display_token()}"
-            )
-        zero = all(digit in "0." for digit in match["coefficient"])
-        positive = prove_positive and not zero and not token.startswith("-")
-    return SourceAtomAnnotation(
-        formal_charge=formal_charge,
-        explicitly_zero_occupancy=zero,
-        declared_element=declared_element,
-        explicitly_positive_occupancy=positive,
-    )
-
-
-def _coalesced_mmcif_column(
-    block: gemmi.cif.Block,
-    tags: tuple[str, ...],
-    *,
-    row_count: int,
-    required: bool = True,
-) -> tuple[str, ...]:
-    """Coalesce atom-site columns by preference with validated row counts."""
-
-    columns: list[tuple[str, ...]] = []
-    for tag in tags:
-        values = tuple(block.find_values(tag))
-        if not values:
-            continue
-        if len(values) != row_count:
-            raise StructureNormalizationError(
-                f"mmCIF atom-site column {tag} has inconsistent row count"
-            )
-        columns.append(values)
-
-    if not columns and required:
-        raise StructureNormalizationError(
-            f"mmCIF atom-site data requires one of {', '.join(tags)}"
-        )
-    if not columns:
-        return ("",) * row_count
-
-    return tuple(
-        next(
-            (
-                value
-                for column in columns
-                if _non_null_cif_value(value := column[row_index])
-            ),
-            "",
-        )
-        for row_index in range(row_count)
-    )
-
-
-def _record_source_isotope_element(
-    source_elements: dict[SourceAtomIdentity, str],
-    identity: SourceAtomIdentity,
-    source_symbol: str,
-) -> None:
-    """Record one isotope symbol or reject contradictory duplicate identity."""
-
-    previous_symbol = source_elements.get(identity)
-    if previous_symbol is not None and previous_symbol != source_symbol:
-        raise StructureNormalizationError(
-            "source atom identity carries conflicting isotope symbols: "
-            f"{identity.atom_ref.display_token()}"
-        )
-    source_elements[identity] = source_symbol
-
-
-def _non_null_cif_value(value: str) -> str:
-    """Normalize CIF null markers into an absent source token."""
-
-    return gemmi.cif.as_string(value).strip()
-
-
-def _first_model_pdb_coordinate_records(contents: str) -> Iterator[str]:
-    """Yield atom and TER records belonging to the first PDB model."""
-
-    current_model_index = 1
-    explicit_model_count = 0
-    first_model_closed = False
-    for line in contents.splitlines():
-        if line.startswith("MODEL"):
-            explicit_model_count += 1
-            current_model_index = explicit_model_count
-            if current_model_index > 1:
-                first_model_closed = True
-            continue
-        if line.startswith("ENDMDL"):
-            if current_model_index == 1:
-                first_model_closed = True
-            current_model_index = explicit_model_count + 1
-            continue
-        if first_model_closed or current_model_index != 1:
-            continue
-        if line.startswith(("ATOM  ", "HETATM")) or line[:6].strip() == "TER":
-            yield line
-
-
-def _pdb_atom_serial_and_identity(
-    line: str,
-) -> tuple[int, SourceAtomIdentity] | None:
-    """Return the PDB atom serial and source identity for one atom line."""
-
-    if not line.startswith(("ATOM  ", "HETATM")):
-        return None
-
-    try:
-        serial = decode_pdb_integer(line[6:11], width=5)
-    except ValueError as error:
-        raise StructureNormalizationError(
-            f"invalid PDB atom serial {line[6:11]!r}: {error}"
-        ) from error
-    try:
-        identity = pdb_atom_identity(line)
-    except ValueError as error:
-        raise StructureNormalizationError(
-            f"invalid PDB residue number {line[22:26]!r}: {error}"
-        ) from error
-    return None if identity is None else (serial, identity)
+def _chains_with_gaps(gaps: tuple[PopulationGap, ...]) -> set[str] | None:
+    """A missing residue can break a sequence claim anywhere on its chain."""
+    excluded = set()
+    for gap in gaps:
+        scope = gap.scope
+        if scope is None:
+            return None
+        if isinstance(scope, NativeAtomName):
+            scope = scope.residue
+        excluded.add(scope.chain_id if isinstance(scope, ResidueId) else scope)
+    return excluded
 
 
 def _pdb_conect_serials(

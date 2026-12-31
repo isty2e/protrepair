@@ -1,6 +1,5 @@
 """Fixed covalent partners must not block otherwise supported H completion."""
 
-from dataclasses import replace
 from pathlib import Path
 
 from tests.support.request_builders import heavy_atom_completion_goals
@@ -28,7 +27,9 @@ def test_disulfide_context_allows_2lyz_default_hydrogen_completion():
         current = result.structure.constitution.atom_index(ref)
         old = source.geometry.atom_geometry(index)
         new = result.structure.geometry.atom_geometry(current)
-        assert replace(old, position=new.position) == new
+        assert new.same_fields(old)
+        if new.position != old.position:
+            assert new.position_basis == "placed"
         assert result.structure.constitution.atom_site_at(
             current
         ) == source.constitution.atom_site_at(index)
