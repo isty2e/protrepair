@@ -286,13 +286,11 @@ def _place_site_hydrogens(
         generated = []
         for atom, parent in missing:
             position = coordinates[parent].pop(0)
-            parent_geometry = _existing_geometry(context, AtomRef(residue_id, parent))
-            assert parent_geometry is not None
             generated.append(
                 MicrostateHydrogenPlacement(
                     atom,
                     parent,
-                    parent_geometry.with_position(position),
+                    AtomGeometry.unmeasured(position),
                     generated_position=True,
                 )
             )
@@ -343,6 +341,8 @@ def _unchanged_attachment_frame(
         if (
             original is None
             or observation.constitution.atom_site_at(original) != atom
+            or observation.geometry.atom_geometry(original).position_basis
+            != source.geometry.atom_geometry(current).position_basis
             or observation.geometry.position(original)
             != source.geometry.position(current)
         ):

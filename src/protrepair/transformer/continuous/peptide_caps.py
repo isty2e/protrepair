@@ -92,7 +92,7 @@ class CappedRelaxationProblem:
             index = AtomIndex(i)
             before = model.geometry.atom_geometry(index)
             after = refined.geometry.atom_geometry(index)
-            if after.with_position(before.position) != before:
+            if not after.same_fields(before):
                 raise RefinementError("cap calculation changed atom metadata")
             if index not in movable and after != before:
                 raise RefinementError("cap calculation moved a fixed context atom")
@@ -205,7 +205,9 @@ class PeptideCapTransformer:
                     is_hetero=True,
                 )
             )
-            geometries.extend(AtomGeometry(position) for _, _, position in atoms)
+            geometries.extend(
+                AtomGeometry.unmeasured(position) for _, _, position in atoms
+            )
             cap_edges.extend(
                 (AtomRef(residue_id, first), AtomRef(residue_id, second), order)
                 for first, second, order in edges

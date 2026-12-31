@@ -835,7 +835,7 @@ def _restore_faspr_canonical_state(
                             position
                         )
                         if same_component and current_index is not None
-                        else AtomGeometry(position=position)
+                        else AtomGeometry.unmeasured(position)
                     )
                 geometries.append(geometry)
                 charges.append(

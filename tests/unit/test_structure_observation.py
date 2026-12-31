@@ -17,7 +17,7 @@ from protrepair.sources.chemistry import RetainedNonPolymerChemistryOverride
 from protrepair.state import HydrogenCoverageState
 from protrepair.structure.constitution import AtomSite
 from protrepair.structure.labels import AtomRef, ResidueId
-from protrepair.structure.observation import StructureObservation
+from protrepair.structure.observation import OccupancySign, StructureObservation
 from protrepair.structure.provenance import (
     FileFormat,
     StructureIngress,
@@ -187,36 +187,79 @@ def test_charge_roundtrip_uses_current_value_not_original_observation(
 
 @pytest.mark.parametrize("file_format", (FileFormat.PDB, FileFormat.MMCIF))
 @pytest.mark.parametrize("use_altloc", (False, True))
-@pytest.mark.parametrize(
-    "policy, expected", ((OccupancyPolicy.HIGHEST, 0), (OccupancyPolicy.LOWEST, None))
-)
+@pytest.mark.parametrize("neutral_first", (False, True))
+@pytest.mark.parametrize("policy", (OccupancyPolicy.HIGHEST, OccupancyPolicy.LOWEST))
 def test_charge_occurrences_follow_duplicate_atom_and_altloc_selection(
     file_format: FileFormat,
     use_altloc: bool,
+    neutral_first: bool,
     policy: OccupancyPolicy,
-    expected: int | None,
 ) -> None:
-    text = _atom_line(
-        1, "N", "N", Vec3(0, 0, 0), altloc="A" if use_altloc else "", occupancy=0.4
-    ) + _atom_line(
-        2,
-        "N",
-        "N",
-        Vec3(1, 0, 0),
-        charge="0+",
-        altloc="B" if use_altloc else "",
-        occupancy=0.6,
+    charges = ("0", "?") if neutral_first else ("?", "0")
+    rows = tuple(
+        _atom_line(
+            i + 1,
+            "N",
+            "N",
+            Vec3(i, 0, 0),
+            charge="0+" if charges[i] == "0" else "",
+            altloc="AB"[i] if use_altloc else "",
+            occupancy=occ,
+        )
+        for i, occ in enumerate((0.4, 0.6))
     )
-    if file_format is FileFormat.MMCIF:
-        text = _mmcif_with_charges(text, ("?", "0"))
-    result = read_structure_string(
-        text, file_format, policy=StructureNormalizationPolicy(occupancy_policy=policy)
-    )
-    assert result.topology.formal_charge(AtomIndex(0)) == expected
-    observation = result.provenance.ingress.observation
-    assert observation is not None
-    assert observation.formal_charge(AtomRef(ResidueId("A", 1), "N")) == expected
-    assert len(observation.constitution.atom_slots) == 1
+    selected = 1 if policy is OccupancyPolicy.HIGHEST else 0
+    expected = 0 if charges[selected] == "0" else None
+    for order in ((0, 1), (1, 0)):
+        text = "".join(rows[i] for i in order)
+        if file_format is FileFormat.MMCIF:
+            text = _mmcif_with_charges(text, tuple(charges[i] for i in order))
+        result = read_structure_string(
+            text,
+            file_format,
+            policy=StructureNormalizationPolicy(occupancy_policy=policy),
+        )
+        assert result.geometry.position(AtomIndex(0)).x == selected
+        assert result.topology.formal_charge(AtomIndex(0)) == expected
+        observation = result.provenance.ingress.observation
+        assert observation is not None
+        assert observation.formal_charge(AtomRef(ResidueId("A", 1), "N")) == expected
+        assert not observation.ambiguous_formal_charges
+        assert len(observation.constitution.atom_slots) == 1
+        reread = read_structure_string(
+            write_structure_string(result, file_format), file_format
+        )
+        assert reread.topology.formal_charge(AtomIndex(0)) == expected
+
+
+@pytest.mark.parametrize("file_format", (FileFormat.PDB, FileFormat.MMCIF))
+@pytest.mark.parametrize(
+    ("charges", "expected", "ambiguous"),
+    [(("?", "?"), None, False), (("0", "0"), 0, False), (("?", "0"), None, True)],
+)
+def test_indistinguishable_rows_preserve_only_agreed_charge(
+    file_format: FileFormat,
+    charges: tuple[str, str],
+    expected: int | None,
+    ambiguous: bool,
+) -> None:
+    ref = AtomRef(ResidueId("A", 1), "N")
+    for pair in (charges, charges[::-1]):
+        text = "".join(
+            _atom_line(i, "N", "N", Vec3(1, 0, 0), charge="0+" if q == "0" else "")
+            for i, q in enumerate(pair, start=1)
+        )
+        if file_format is FileFormat.MMCIF:
+            text = _mmcif_with_charges(text, pair)
+        result = read_structure_string(text, file_format)
+        observation = result.provenance.ingress.observation
+        assert observation is not None
+        assert (
+            observation.formal_charge(ref)
+            == result.topology.formal_charge(AtomIndex(0))
+            == expected
+        )
+        assert (ref in observation.ambiguous_formal_charges) is ambiguous
 
 
 @pytest.mark.parametrize("file_format", (FileFormat.PDB, FileFormat.MMCIF))
@@ -452,6 +495,10 @@ def test_observation_rejects_misaligned_or_inferred_topology() -> None:
     assert observation is not None
     with pytest.raises(ModelInvariantError, match="source declarations"):
         replace(observation, topology=source.topology)
+    for name in ("N", "MISSING"):
+        ref = AtomRef(ResidueId("A", 1), name)
+        with pytest.raises(ModelInvariantError, match="ambiguous charge"):
+            replace(observation, ambiguous_formal_charges=frozenset({ref}))
     stripped = source.without_hydrogens()
     with pytest.raises(ModelInvariantError, match="geometry"):
         replace(observation, geometry=stripped.geometry)
@@ -473,14 +520,17 @@ def test_path_ingress_and_manual_observation_construction(tmp_path: Path) -> Non
     observation = source.provenance.ingress.observation
     assert observation is not None
     assert source.provenance.ingress.source_name == "input.pdb"
-    assert (
-        StructureObservation.from_source_facets(
-            constitution=source.constitution,
-            geometry=source.geometry,
-            topology=source.topology,
-        )
-        == observation
+    manual = StructureObservation.from_source_facets(
+        constitution=source.constitution,
+        geometry=source.geometry,
+        topology=source.topology,
     )
+    # The same six numeric occupancies could have come from reader defaults.
+    assert not manual.occupancy_signs
+    assert manual != observation
+    assert replace(manual, occupancy_signs=(OccupancySign.POSITIVE,) * 6) == observation
+    with pytest.raises(ModelInvariantError, match="occupancy"):
+        replace(manual, occupancy_signs=(OccupancySign.POSITIVE,) * 5)
 
 
 def test_observation_does_not_capture_template_filled_connection_semantics() -> None:

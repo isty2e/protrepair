@@ -29,6 +29,7 @@ from protrepair.chemistry.retained_non_polymer.tetrahedral_hydrogen import (
 )
 from protrepair.errors import UnsupportedCoordinationChemistryError
 from protrepair.structure.aggregate import ProteinStructure
+from protrepair.structure.backbone_availability import current_positions
 from protrepair.structure.constitution import ResidueRole, ResidueSite
 from protrepair.structure.labels import AtomRef
 from protrepair.structure.topology import (
@@ -101,6 +102,13 @@ class RetainedTemplateBinding:
         ) and self.template.has_compatible_heavy_scaffold(residue):
             index = structure.constitution.residue_index(residue.residue_id)
             geometry = structure.residue_geometry(index)
+            positions = current_positions(structure, residue.residue_id)
+            anchors = frozenset(
+                atom.name
+                for atom in residue.atom_sites
+                if not atom.is_hydrogen()
+                and positions.read(atom.name).supports_scaffold_fit()
+            )
             reaction_slots = (
                 self.michael.reaction_hydrogen_names()
                 if self.michael is not None
@@ -109,7 +117,7 @@ class RetainedTemplateBinding:
             slots = tuple(
                 slot
                 for slot in retained_tetrahedral_hydrogens(
-                    semantics.component, geometry
+                    semantics.component, geometry, anchors=anchors
                 )
                 if slot.name not in reaction_slots
             )
@@ -136,8 +144,13 @@ class RetainedTemplateBinding:
                         for bond in incident.get(h, ())
                     ):
                         parents[slot.name] = slot.parent
+                held = frozenset(
+                    atom.name
+                    for atom in residue.atom_sites
+                    if positions.read(atom.name).can_check_position()
+                )
                 slots = tuple(
-                    slot.with_supplied_hydrogen(residue, geometry, parents)
+                    slot.with_supplied_hydrogen(residue, geometry, parents, held=held)
                     for slot in slots
                 )
         object.__setattr__(self, "tetrahedral_hydrogens", slots)

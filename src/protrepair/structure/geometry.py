@@ -1,10 +1,14 @@
 """Structure geometry facets for the redesigned ProtRepair package."""
 
 from collections.abc import Collection, Iterable, Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
+from typing import Literal
+
+import numpy as np
 
 from protrepair.errors import ModelInvariantError
 from protrepair.geometry import Vec3
+from protrepair.geometry.rigid import RigidTransform
 from protrepair.structure.address_space import (
     StructureAddressSpaceKey,
     address_space_key_without_atoms,
@@ -15,13 +19,60 @@ from protrepair.structure.slots import AtomIndex, ResidueIndex
 
 
 @dataclass(frozen=True, slots=True)
+class InputFrame:
+    """Net rigid motion of a retained input point, using row vectors."""
+
+    rotation: tuple[Vec3, ...]
+    translation: Vec3
+
+    @classmethod
+    def from_transform(cls, transform: RigidTransform) -> "InputFrame":
+        """Express a centroid-based alignment in the input frame."""
+        return cls(
+            tuple(Vec3.from_iterable(v) for v in transform.rotation_matrix),
+            Vec3.from_iterable(
+                transform.target_centroid
+                - transform.moving_centroid @ transform.rotation_matrix
+            ),
+        )
+
+    def followed_by(self, step: "InputFrame") -> "InputFrame":
+        """Compose the frame evidence without recalculating the published XYZ."""
+        if self == ORIGINAL_FRAME:
+            return step
+        right = np.stack([v.to_array() for v in step.rotation])
+        return InputFrame(
+            tuple(Vec3.from_iterable(row.to_array() @ right) for row in self.rotation),
+            Vec3.from_iterable(
+                self.translation.to_array() @ right + step.translation.to_array()
+            ),
+        )
+
+
+ORIGINAL_FRAME = InputFrame(
+    (Vec3(1, 0, 0), Vec3(0, 1, 0), Vec3(0, 0, 1)), Vec3(0, 0, 0)
+)
+
+
+@dataclass(frozen=True, slots=True)
 class AtomGeometry:
-    """Geometry payload attached to one constitution-native atom site."""
+    """Position and optional fields for one atom site.
+
+    Occupancy is unspecified when None. Zero is a supplied value. Neither
+    identifies how the atom or its coordinates were obtained. Direct callers
+    omitting occupancy still request 1.0; use `unmeasured` for a position alone.
+    A supplied point has no file-frame claim. An input frame is usable only
+    with the matching observation. A placement replaces the basis, not the
+    scalar fields.
+    """
 
     position: Vec3
-    occupancy: float = 1.0
+    occupancy: float | None = 1.0
     b_factor: float | None = None
     altloc: str | None = None
+    position_basis: InputFrame | Literal["supplied", "placed"] = field(
+        default="supplied", kw_only=True
+    )
 
     def __post_init__(self) -> None:
         altloc = self.altloc
@@ -30,19 +81,52 @@ class AtomGeometry:
 
         object.__setattr__(self, "altloc", altloc)
 
+    @classmethod
+    def unmeasured(cls, position: Vec3) -> "AtomGeometry":
+        """Build a position without assigning occupancy, B factor or altloc."""
+        return cls(position=position, occupancy=None, position_basis="placed")
+
+    def has_positive_occupancy(self) -> bool:
+        """Return whether a positive occupancy in the unit interval is present."""
+        return self.occupancy is not None and 0 < self.occupancy <= 1
+
+    def occupancy_for_numeric_output(self) -> float:
+        """Project occupancy to a required PDB or native RDKit number."""
+        return 1.0 if self.occupancy is None else self.occupancy
+
     def distance_to(self, other: "AtomGeometry") -> float:
         """Return the Euclidean distance to another atom geometry payload."""
 
         return self.position.distance_to(other.position)
 
     def with_position(self, position: Vec3) -> "AtomGeometry":
-        """Return a copy with updated coordinates."""
+        """Place this atom anew, even when the resulting XYZ are unchanged."""
 
         return type(self)(
             position=Vec3.coerce(position),
             occupancy=self.occupancy,
             b_factor=self.b_factor,
             altloc=self.altloc,
+            position_basis="placed",
+        )
+
+    def transported(self, transform: RigidTransform) -> "AtomGeometry":
+        """Move a point rigidly without conferring input support on a fitted point."""
+        basis = self.position_basis
+        if isinstance(basis, InputFrame):
+            basis = basis.followed_by(InputFrame.from_transform(transform))
+        return replace(
+            self,
+            position=Vec3.coerce(transform.apply(self.position)),
+            position_basis=basis,
+        )
+
+    def same_fields(self, other: "AtomGeometry") -> bool:
+        """Compare the carried fields independently of coordinates and their basis."""
+        return (
+            self.occupancy == other.occupancy
+            and self.b_factor == other.b_factor
+            and self.altloc == other.altloc
         )
 
 
@@ -56,9 +140,9 @@ class ResidueGeometry:
         object.__setattr__(self, "atoms_by_name", dict(self.atoms_by_name))
 
     def __hash__(self) -> int:
-        """Return a stable hash over residue-local geometry payload."""
+        """Hash atom names and geometry independently of input row order."""
 
-        return hash((tuple(self.atoms_by_name.items()),))
+        return hash(frozenset(self.atoms_by_name.items()))
 
     def atom_names(self) -> tuple[str, ...]:
         """Return atom names in stored order."""

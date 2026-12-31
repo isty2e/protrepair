@@ -1,6 +1,6 @@
 """Bounded torsion search for newly attached branches, before actual H assembly."""
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from itertools import combinations
 from math import ceil, prod
 
@@ -58,8 +58,9 @@ class _Pocket:
         self,
         ctx: ClashDetectionContext,
         moving: tuple[BranchMotion, ...],
+        sites: dict[AtomRef, AtomSite],
+        fixed: list[AtomSite],
         pinned: dict[AtomRef, _Float],
-        omit: frozenset[AtomRef] = frozenset(),
     ) -> None:
         self.moving = moving
         self.start = np.concatenate([m.seed for m in moving])
@@ -67,16 +68,7 @@ class _Pocket:
             [np.arange(len(m.seed)) < m.turns for m in moving]
         )
         self.offsets = np.cumsum([len(m.seed) for m in moving])[:-1]
-        sites = {a.atom_ref(): a for a in ctx.atom_sites}
         mobile = [sites[r] for m in moving for r in m.refs]
-        refs = {a.atom_ref() for a in mobile}
-        fixed = [
-            a
-            for a in ctx.atom_sites
-            if a.atom_ref() not in refs
-            and a.atom_ref() not in omit
-            and (a.atom_ref() in pinned or a.geometry.occupancy > 0)
-        ]
         pos = np.array(
             [pinned.get(a.atom_ref(), a.geometry.position.to_array()) for a in fixed]
         ).reshape(-1, 3)
@@ -254,7 +246,10 @@ def _starts(pocket: _Pocket, menus: list[_Float]) -> Iterator[_Float]:
 
 
 def branch_poses(
-    ctx: ClashDetectionContext, motions: tuple[BranchMotion, ...]
+    ctx: ClashDetectionContext,
+    motions: tuple[BranchMotion, ...],
+    *,
+    is_placeholder: Callable[[AtomRef], bool],
 ) -> Iterator[dict[ResidueId, NDArray[np.float64]]]:
     """Offer torsion fits before considering changes to supported angles.
 
@@ -264,6 +259,8 @@ def branch_poses(
         Provisional H-bearing structure used only for proposal scoring.
     motions : tuple of BranchMotion
         Independent internal coordinates for each newly attached tree.
+    is_placeholder : callable
+        Identify unplaced background H on the provisional pose.
 
     Yields
     ------
@@ -274,7 +271,25 @@ def branch_poses(
     sites = {a.atom_ref(): a for a in ctx.atom_sites}
     if not moving.issubset(sites):
         raise UnsupportedBranch("branch atom unavailable for contact assessment")
-    singles = {m: _Pocket(ctx, (m,), {}, moving) for m in motions}
+
+    # Pins use the selected pose. Only sites outside all branches read seed XYZ.
+    sites = dict(sorted(sites.items()))
+    background = {
+        r
+        for r, site in sites.items()
+        if r not in moving and not (site.is_hydrogen() and is_placeholder(r))
+    }
+    obstacles = [a for r, a in sites.items() if r in background]
+
+    def pocket_for(
+        free: tuple[BranchMotion, ...], pins: dict[AtomRef, _Float]
+    ) -> _Pocket:
+        fixed = obstacles
+        if pins:
+            fixed = [a for r, a in sites.items() if r in background or r in pins]
+        return _Pocket(ctx, free, sites, fixed, pins)
+
+    singles = {m: pocket_for((m,), {}) for m in motions}
     offers = {m: _menu(pocket) for m, pocket in singles.items()}
     first = {m: next(menu) for m, menu in offers.items()}
     chosen = {}
@@ -308,7 +323,7 @@ def branch_poses(
     # One Jacobian evaluation must fit in a trial batch, including the base pose.
     if sum(len(m.seed) for m in free) + 1 > _BATCH:
         raise UnsupportedBranch("coupled branch fit exceeds the trial batch budget")
-    pocket = _Pocket(ctx, free, pinned)
+    pocket = pocket_for(free, pinned)
     menus = [np.concatenate((first[m], *offers[m])) for m in free]
     starts = tuple(_starts(pocket, menus))
     for bend in (False, True):

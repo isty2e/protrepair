@@ -252,21 +252,19 @@ class InternalCoordinateEnvironment(InternalCoordinateExecutionContext):
         self,
         atom_order: tuple[str, ...],
     ) -> OrderedAtomPatch | None:
-        """Project original atoms plus successfully placed missing atoms."""
+        """Publish only successfully placed additions after a failed program."""
 
-        original_atom_names = self.residue.atom_names()
-        original_atom_name_set = frozenset(original_atom_names)
         added_atom_names = tuple(
             atom_name
             for atom_name in atom_order
             if atom_name in self.missing_atom_names
-            and atom_name not in original_atom_name_set
+            and not self.residue.has_atom(atom_name)
             and self.has_atom(atom_name)
         )
         if not added_atom_names:
             return None
 
-        return self.geometry.to_patch((*original_atom_names, *added_atom_names))
+        return self.geometry.to_patch(added_atom_names)
 
     def _next_peptide_nitrogen_position(self) -> Vec3 | None:
         """Return the next peptide nitrogen position when available."""

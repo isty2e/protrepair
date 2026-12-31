@@ -16,6 +16,7 @@ from protrepair.geometry import Vec3
 from protrepair.state.chemistry_observation import StructureChemistryObservation
 from protrepair.state.structure_axes import HydrogenCoverageState
 from protrepair.structure import AtomRef, ProteinStructure, ResidueId
+from protrepair.structure.backbone_availability import current_positions
 from protrepair.transformer.completion.heavy.branch_motion import (
     BranchFrame,
     BranchMotion,
@@ -48,17 +49,26 @@ PreparedStage = tuple[
 
 
 def _seed(
-    source: ProteinStructure, ids: tuple[ResidueId, ...], lib: ComponentLibrary
+    source: ProteinStructure,
+    ids: tuple[ResidueId, ...],
+    lib: ComponentLibrary,
 ) -> tuple[TransformationResult, tuple[BranchFrame, ...]] | None:
-    targets = frozenset(
-        r
-        for r in ids
-        if any(
-            source.constitution.atom_site_at(i).is_hydrogen()
-            and source.geometry.atom_geometry(i).occupancy == 0
-            for i in source.constitution.atom_indices_for_residue(r)
-        )
-    )
+    placeholders = {}
+    for rid in ids:
+        positions = current_positions(source, rid)
+        names = set()
+        for i in source.constitution.atom_indices_for_residue(rid):
+            atom = source.constitution.atom_site_at(i)
+            if not atom.is_hydrogen():
+                continue
+            point = positions.read(atom.name)
+            if point.unresolved:
+                continue
+            if point.source_placeholder():
+                names.add(atom.name)
+        if names:
+            placeholders[rid] = frozenset(names)
+    targets = frozenset(placeholders)
     while targets:
         heavy = stage_heavy_atoms(
             source,
@@ -92,9 +102,16 @@ def _seed(
             ):
                 continue
             constraints = RetainedHydrogenConstraints.bind(
-                lib.require(after.component_id), before, after, chem, new
+                lib.require(after.component_id),
+                before,
+                after,
+                chem,
+                new,
+                source=source,
             )
-            branch = BranchFrame.bind(source, after, constraints)
+            branch = BranchFrame.bind(
+                source, after, constraints, placeholders=placeholders[rid]
+            )
             if branch is not None:
                 branches.append(branch)
         if len(branches) == len(targets):
@@ -162,7 +179,15 @@ def _alternatives(
                 b, r, lib.require(r.component_id), targets.for_residue(rid), riders
             )
         )
-    for poses in branch_poses(ctx, tuple(motions)):
+
+    def is_placeholder(ref: AtomRef) -> bool:
+        return (
+            current_positions(seed, ref.residue_id)
+            .read(ref.atom_name)
+            .source_placeholder()
+        )
+
+    for poses in branch_poses(ctx, tuple(motions), is_placeholder=is_placeholder):
         yield {
             ref: Vec3.from_iterable(point)
             for m in motions
@@ -182,7 +207,7 @@ def _preserved(
                 return False
             old = source.geometry.atom_geometry(source.constitution.atom_index(ref))
             g = actual.geometry.atom_geometry(i)
-            if (g.with_position(old.position) if ref in modeled else g) != old:
+            if not g.same_fields(old) or (ref not in modeled and g != old):
                 return False
     return True
 
@@ -205,12 +230,15 @@ def _valid_frames(
             r,
             chem,
             frozenset(b.heavy),
+            source=source,
         )
-        if (
-            frame.frames != (b.frame,)
-            or not b.frame.has_only_local_single_bonds(actual, r)
-            or frame.conflict(r, modeled=frozenset({b.isotope}))
+        if frame.frames != (b.frame,) or not b.frame.has_only_local_single_bonds(
+            actual, r
         ):
+            return False
+        modeled = frozenset({b.isotope})
+        conflict = frame.conflict(r, modeled=modeled)
+        if conflict:
             return False
     return True
 
@@ -259,9 +287,9 @@ def prepare_branches(
         for b in branches
     }
     provisional_pose = _pose(heavy, branches, initial)
-    provisional = finish(provisional_pose)
-
     modeled = frozenset(initial)
+
+    provisional = finish(provisional_pose)
 
     references = build_default_restraint_library()
     baseline = ProductEvidence.observe(source, lib, references, placeholders=modeled)

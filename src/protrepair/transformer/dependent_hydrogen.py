@@ -216,9 +216,9 @@ def _is_coordinate_only_hydrogen_rematerialization(
     ):
         current = current_structure.geometry.atom_geometry(atom_index)
         candidate = candidate_structure.geometry.atom_geometry(atom_index)
-        if candidate.with_position(current.position) != current:
+        if not candidate.same_fields(current):
             return False
-        if current.position == candidate.position:
+        if current == candidate:
             continue
 
         atom_site = current_structure.constitution.atom_site_at(atom_index)

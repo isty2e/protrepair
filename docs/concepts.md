@@ -93,6 +93,24 @@ an observed HB2, completion can rotate the new branch about CA-CB while
 keeping HB2 fixed. This constrains the direction of CG but leaves the
 torsions farther down the side chain undetermined.
 
+An H can rule out a pose without telling the fitter which way to turn.
+For example, an attached HB2 with a finite, fixed position still limits
+the HB2-CB-CG angle and can clash with CG when the file omits its
+occupancy. To use CB-HB2 as an observed direction, both atoms must have
+positive occupancy declarations and retain their input positions in
+the same frame. Moving both together by a known rigid transform preserves
+that direction. Fitting either point anew does not, even at identical
+XYZ. The same distinction applies to D and T. An unfitted input H with
+an explicit zero is a placeholder. A fitted H can participate in checks
+even when it still carries zero.
+
+Each placement determines which H atoms are stationary. An H that the
+next step will replace does not block its own replacement. A fixed,
+attached H on another chain can block a new placement even if it has
+no occupancy value or history of backbone repair. A retained heavy atom,
+such as a zinc ion, can obstruct backbone reconstruction even at zero
+occupancy. That does not make it a fit anchor.
+
 Local refinement can require a complete side chain on a neighboring
 residue that the force field must leave fixed. When a missing branch
 defines the position of one zero-occupancy H, D or T on a tetrahedral

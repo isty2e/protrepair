@@ -77,6 +77,13 @@ def _pack(
     return FasprPackingBackend(executable_path=executable).pack(plan).packed_structure
 
 
+def _with_repacked_cb(source: ProteinStructure) -> StructureGeometry:
+    """The stub returns the same XYZ for ALA's only mutable heavy atom."""
+    cb = source.constitution.atom_index(AtomRef(ResidueId("A", 1), "CB"))
+    atom = source.geometry.atom_geometry(cb)
+    return source.geometry.with_atom_geometry(cb, atom.with_position(atom.position))
+
+
 def _with_charge(source: ProteinStructure, charge: int | None) -> ProteinStructure:
     atoms = list(source.topology.atom_topologies)
     index = source.constitution.atom_index(AtomRef(ResidueId("A", 1), "N"))
@@ -186,7 +193,7 @@ def test_native_charge_omission_preserves_current_chemistry_and_hydrogens(
     result = _pack(tmp_path, source, build_heavy_only_packed_structure())
 
     assert result.constitution == source.constitution
-    assert result.geometry == source.geometry
+    assert result.geometry == _with_repacked_cb(source)
     assert result.topology == source.topology
     assert result.provenance is source.provenance
 
@@ -522,7 +529,7 @@ def test_native_atom_reordering_preserves_chemical_identity(tmp_path: Path) -> N
     )
     assert result.constitution == source.constitution
     assert result.topology == source.topology
-    assert result.geometry == source.geometry
+    assert result.geometry == _with_repacked_cb(source)
 
 
 def test_native_omission_preserves_current_oxt_and_bond(tmp_path: Path) -> None:
@@ -548,7 +555,7 @@ def test_native_omission_preserves_current_oxt_and_bond(tmp_path: Path) -> None:
     )
     result = _pack(tmp_path, source, build_heavy_only_packed_structure())
     assert result.constitution == source.constitution
-    assert result.geometry == source.geometry
+    assert result.geometry == _with_repacked_cb(source)
     assert result.topology == source.topology
 
 
@@ -568,7 +575,7 @@ def test_native_projection_preserves_isotope_hydrogen_custody(
     )
     result = _pack(tmp_path, source, build_heavy_only_packed_structure())
     assert result.constitution == source.constitution
-    assert result.geometry == source.geometry
+    assert result.geometry == _with_repacked_cb(source)
     assert result.topology == source.topology
 
 

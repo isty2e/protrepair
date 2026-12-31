@@ -36,6 +36,7 @@ from protrepair.errors import RdkitUnavailableError
 from protrepair.geometry import GeometryPlacementError, Vec3
 from protrepair.io import read_structure, read_structure_string, write_structure_string
 from protrepair.structure.aggregate import ProteinStructure
+from protrepair.structure.backbone_availability import current_positions
 from protrepair.structure.constitution import AtomSite
 from protrepair.structure.geometry import AtomGeometry
 from protrepair.structure.labels import AtomRef, ResidueId
@@ -414,15 +415,31 @@ def test_requested_reposition_cannot_promote_an_observed_zero(source, occupancy)
     entry = next(h for h in patch.hydrogens if h.atom.name == ref.atom_name)
     written = result.geometry.atom_geometry(result.constitution.atom_index(ref))
     assert written == src.geometry.atom_geometry(src.constitution.atom_index(ref))
-    assert entry.confirms_position(written) is (occupancy > 0)
-    assert entry.confirms_position(replace(written, occupancy=1.0)) is (occupancy > 0)
-    assert not entry.confirms_position(
+    assert not entry.generated_position
+    held = current_positions(result, rid).read(ref.atom_name)
+    assert held.source_placeholder() is (occupancy == 0)
+    assert held.can_check_position() is (occupancy > 0)
+    assert entry.matches_position(written)
+    assert entry.matches_position(replace(written, occupancy=None))
+    assert not entry.matches_position(
         written.with_position(written.position.with_offset(1, 0, 0))
     )
 
 
-@pytest.mark.parametrize("changed", ("NZ", "CE", "CB", None))
-def test_missing_isotope_uses_only_the_current_attachment_frame(source, changed):
+@pytest.mark.parametrize(
+    ("changed", "same_xyz"),
+    [
+        ("NZ", False),
+        ("CE", False),
+        ("NZ", True),
+        ("CE", True),
+        ("CB", False),
+        (None, False),
+    ],
+)
+def test_missing_isotope_uses_only_the_current_attachment_frame(
+    source, changed, same_xyz
+):
     original, rid = _with_original_h(source, "LYS", "DZ1", "D", "NZ")
     ref = AtomRef(rid, "DZ1")
     before = original.geometry.atom_geometry(original.constitution.atom_index(ref))
@@ -436,6 +453,8 @@ def test_missing_isotope_uses_only_the_current_attachment_frame(source, changed)
             if changed == "CE"
             else atom.position.with_offset(0, 2, 0)
         )
+        if same_xyz:
+            position = atom.position
         geometry = geometry.with_atom_geometry(changed, atom.with_position(position))
         missing = missing.with_updated_residue_facets(
             missing.constitution.residue_site_at(index),
@@ -450,11 +469,11 @@ def test_missing_isotope_uses_only_the_current_attachment_frame(source, changed)
     h = result.constitution.atom_index(ref)
     after = result.geometry.atom_geometry(h)
     assert result.constitution.atom_site_at(h).element == "D"
-    assert after == before.with_position(after.position)
     assert (
         result.provenance.ingress.observation is original.provenance.ingress.observation
     )
     if changed in ("NZ", "CE"):
+        assert after == before.with_position(after.position)
         assert 0.9 < after.position.distance_to(geometry.position("NZ")) < 1.2
         assert after.position.distance_to(geometry.position("CE")) > 1.5
         assert after.position != before.position

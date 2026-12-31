@@ -5,12 +5,6 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from tests.support.canonical_builders import (
-    atom_payload,
-    build_structure,
-    chain_payload,
-    residue_payload,
-)
 
 from protrepair.api import process_structure
 from protrepair.chemistry.component.semantics import HeavyAtomSemantics
@@ -24,6 +18,7 @@ from protrepair.geometry import InternalCoordinateFrame, Vec3
 from protrepair.io import read_structure, read_structure_string
 from protrepair.scope import ResidueSetScope, WholeStructureScope
 from protrepair.state import HydrogenCoverageState, SidechainHeavyAtomCompletenessState
+from protrepair.structure import ProteinStructure
 from protrepair.structure.labels import AtomRef, ResidueId
 from protrepair.structure.provenance import FileFormat
 from protrepair.structure.slots import ResidueIndex
@@ -459,6 +454,35 @@ def test_custom_coherent_replacement_program_remains_literal() -> None:
     assert context.torsion(("N", "CA", "CB", "CG")) == pytest.approx(-64.7)
 
 
+def _branch_input(
+    number: int,
+    keep: set[str],
+    *,
+    isotope: str = "H",
+    dummy: Vec3 | None = None,
+    obstacles: tuple[Vec3, ...] = (),
+) -> ProteinStructure:
+    records = []
+    for line in Path("tests/fixtures/pdb/1aho.pdb").read_text().splitlines():
+        if not line.startswith("ATOM  ") or int(line[22:26]) != number:
+            continue
+        name = line[12:16].strip()
+        if name not in keep:
+            continue
+        if line[76:78].strip() == "H":
+            line = line[:76] + f"{isotope:>2}" + line[78:]
+        if dummy is not None and name == "HB3":
+            xyz = "".join(f"{v:8.3f}" for v in dummy)
+            line = line[:30] + xyz + "  0.00" + line[60:]
+        records.append(line)
+    for i, point in enumerate(obstacles, 1):
+        xyz = "".join(f"{v:8.3f}" for v in point)
+        records.append(
+            f"HETATM{900 + i:5}  C1  LIG L{i:4}    {xyz}  1.00 10.00           C"
+        )
+    return read_structure_string("\n".join([*records, "END", ""]), FileFormat.PDB)
+
+
 @pytest.mark.parametrize(
     ("number", "parent", "hydrogens", "missing"),
     ((8, "CB", ("HB2", "HB3"), "CG"), (37, "CG", ("HG2", "HG3"), "CD")),
@@ -471,18 +495,9 @@ def test_observed_hydrogen_arms_constrain_a_missing_branch(
         Path("tests/fixtures/pdb/1aho.pdb"), ResidueId("A", number)
     )
     keep = {"N", "CA", "C", "O", "CB", parent, *hydrogens}
-    gap = original.without_atom_sites(set(original.atom_names()) - keep)
-    site = replace(
-        gap.residue_site,
-        atom_sites=tuple(
-            replace(atom, element=isotope) if atom.is_hydrogen() else atom
-            for atom in gap.atom_sites
-        ),
-    )
-    source = build_structure(
-        chains=(chain_payload("A", ((site, gap.residue_geometry, ()),)),),
-        source_format=FileFormat.PDB,
-    )
+    source = _branch_input(number, keep, isotope=isotope)
+    site = source.constitution.residue_site_at(ResidueIndex(0))
+    assert all(site.atom_site(h).element == isotope for h in hydrogens)
     result = repair_heavy_atoms_core(source, augment_c_terminal_oxt=False)
     final = result.structure.constitution.residue_site_at(ResidueIndex(0))
     geometry = result.structure.residue_geometry(ResidueIndex(0))
@@ -490,7 +505,7 @@ def test_observed_hydrogen_arms_constrain_a_missing_branch(
     assert geometry.position(missing).distance_to(original.position(missing)) < 0.3
     for atom in site.atom_sites:
         assert final.atom_site(atom.name) == atom
-        assert geometry.atom_geometry(atom.name) == gap.atom_geometry(atom.name)
+        assert geometry.atom_geometry(atom.name) == original.atom_geometry(atom.name)
     center = geometry.position(parent).to_array()
     for name in hydrogens:
         x = geometry.position(name).to_array() - center
@@ -504,10 +519,7 @@ def test_unreliable_fixed_hydrogen_cannot_drive_a_new_placement() -> None:
     keep = {"N", "CA", "C", "O", "CB", "HB2", "HB3"}
     gap = original.without_atom_sites(set(original.atom_names()) - keep)
     assert gap.position("CB").distance_to(gap.position("HB2")) < 0.84
-    source = build_structure(
-        chains=(chain_payload("A", ((gap.residue_site, gap.residue_geometry, ()),)),),
-        source_format=FileFormat.PDB,
-    )
+    source = _branch_input(19, keep)
     result = repair_heavy_atoms_core(source, augment_c_terminal_oxt=False)
     assert not result.repairs
     assert result.structure.geometry == source.geometry
@@ -550,15 +562,8 @@ def test_observed_hydrogen_fit_respects_out_of_chain_connections(endpoint: str) 
 
 @pytest.mark.parametrize("xyz", (Vec3(7, -1, 2), Vec3(500, 0, 0)))
 def test_unavailable_hydrogen_does_not_supply_a_direction(xyz: Vec3) -> None:
-    original = _source_payload(Path("tests/fixtures/pdb/1aho.pdb"), ResidueId("A", 8))
     keep = {"N", "CA", "C", "O", "CB", "HB2", "HB3"}
-    gap = original.without_atom_sites(set(original.atom_names()) - keep)
-    dummy = replace(gap.atom_geometry("HB3"), position=xyz, occupancy=0.0)
-    geometry = gap.residue_geometry.with_atom_geometries((("HB3", dummy),))
-    source = build_structure(
-        chains=(chain_payload("A", ((gap.residue_site, geometry, ()),)),),
-        source_format=FileFormat.PDB,
-    )
+    source = _branch_input(8, keep, dummy=xyz)
     result = repair_heavy_atoms_core(source, augment_c_terminal_oxt=False)
     assert not result.repairs
     assert result.structure.geometry == source.geometry
@@ -573,27 +578,9 @@ def test_one_observed_hydrogen_leaves_two_directions_for_the_pocket() -> None:
 
     def attempt(*blocked: Vec3) -> Vec3 | None:
         obstacles = tuple(
-            residue_payload(
-                residue_id=ResidueId("L", index),
-                component_id="LIG",
-                is_hetero=True,
-                atoms=(
-                    atom_payload(
-                        "C1",
-                        "C",
-                        Vec3.from_iterable(cb + 2.5 * (point.to_array() - cb)),
-                    ),
-                ),
-            )
-            for index, point in enumerate(blocked, start=1)
+            Vec3.from_iterable(cb + 2.5 * (point.to_array() - cb)) for point in blocked
         )
-        source = build_structure(
-            chains=(
-                chain_payload("A", ((gap.residue_site, gap.residue_geometry, ()),)),
-            ),
-            ligands=obstacles,
-            source_format=FileFormat.PDB,
-        )
+        source = _branch_input(33, keep, obstacles=obstacles)
         result = repair_heavy_atoms_core(source, augment_c_terminal_oxt=False)
         if not result.repairs:
             assert result.issues and result.structure.geometry == source.geometry

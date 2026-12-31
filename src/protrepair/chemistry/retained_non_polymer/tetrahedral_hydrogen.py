@@ -31,6 +31,8 @@ class TetrahedralHydrogen:
         residue: ResidueSite,
         geometry: ResidueGeometry,
         parents: Mapping[str, str],
+        *,
+        held: frozenset[str],
     ) -> "TetrahedralHydrogen":
         """Carry a unique compatible source H when no new direction can be chosen."""
         if self.position is not None:
@@ -45,8 +47,8 @@ class TetrahedralHydrogen:
         atom = geometry.atom_geometry(names[0])
         parent = geometry.atom_geometry(self.parent)
         if (
-            atom.occupancy <= 0
-            or parent.occupancy <= 0
+            names[0] not in held
+            or self.parent not in held
             or (atom.altloc and parent.altloc and atom.altloc != parent.altloc)
             or not source_hydrogen_bond_length_is_compatible(
                 atom.distance_to(parent), self.length
@@ -59,6 +61,8 @@ class TetrahedralHydrogen:
 def retained_tetrahedral_hydrogens(
     component: IdealizedComponent,
     geometry: ResidueGeometry,
+    *,
+    anchors: frozenset[str],
 ) -> tuple[TetrahedralHydrogen, ...]:
     """Locate methine H from complete, residue-local single-bond frames.
 
@@ -68,6 +72,8 @@ def retained_tetrahedral_hydrogens(
         Named atoms and bonds of the already selected product template.
     geometry : ResidueGeometry
         Observed coordinates of the selected occurrence.
+    anchors : frozenset of str
+        Current heavy sites admitted to define a direction on this occurrence.
 
     Returns
     -------
@@ -109,7 +115,7 @@ def retained_tetrahedral_hydrogens(
         position = None
         opposite = False
         if (
-            all(row.occupancy > 0 for row in rows)
+            anchors.issuperset((name, *heavy))
             and len({r.altloc for r in rows if r.altloc}) <= 1
         ):
             position, mirrored = _fourth_bond(

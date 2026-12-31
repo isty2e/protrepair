@@ -387,14 +387,23 @@ def test_a_stationary_water_can_veto_every_pose_without_moving():
 
 
 @pytest.mark.parametrize("element", ["H", "D", "T"])
-def test_an_unbonded_deposited_amide_h_is_used_without_moving_or_renaming_it(element):
+@pytest.mark.parametrize("occupancy", ("  1.00", "      "))
+def test_an_unbonded_deposited_amide_h_is_used_without_moving_or_renaming_it(
+    element, occupancy
+):
     rows = [
         r
         for r in DATA.read_text().splitlines()
         if r.startswith("ATOM ") and r[17:20] == "GLY"
     ]
     rows = [
-        r[:12] + f" {element}  " + r[16:76] + f"{element:>2}" + r[78:]
+        r[:12]
+        + f" {element}  "
+        + r[16:54]
+        + occupancy
+        + r[60:76]
+        + f"{element:>2}"
+        + r[78:]
         if r[12:16].strip() == "H"
         else r
         for r in rows

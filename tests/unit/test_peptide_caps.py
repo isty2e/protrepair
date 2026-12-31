@@ -603,9 +603,11 @@ def test_missing_omitted_h_allows_native_execution_without_source_h_repair(
         index = AtomIndex(i)
         before = source.geometry.atom_geometry(index)
         after = result.refined_structure.geometry.atom_geometry(index)
-        assert before == after.with_position(before.position)
+        assert after.same_fields(before)
         if index not in movable:
             assert after == before
+        elif after.position != before.position:
+            assert after == before.with_position(after.position)
 
 
 def test_supplied_omitted_h_geometry_takes_precedence(intact: ProteinStructure) -> None:

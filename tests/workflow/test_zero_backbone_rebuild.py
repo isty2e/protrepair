@@ -11,16 +11,20 @@ from tests.support.request_builders import c_terminal_oxt_requested_goals
 
 from protrepair import process_structure
 from protrepair.chemistry import build_default_component_library
+from protrepair.chemistry.polar_contacts import PolarContactChemistry
 from protrepair.diagnostics.kinds import RepairEventKind, ValidationIssueKind
 from protrepair.geometry import TetrahedralCenter, Vec3
 from protrepair.io import read_structure_string, write_structure_string
+from protrepair.io.gemmi_ingress import read_with_atom_declarations
 from protrepair.io.ingress_policy import OccupancyPolicy, StructureNormalizationPolicy
+from protrepair.io.zero_occupancy import declarations_after_omissions
 from protrepair.scope import WholeStructureScope
 from protrepair.state import BackboneHeavyAtomCompletenessState, HydrogenCoverageState
 from protrepair.structure import AtomRef, FileFormat, ResidueId
 from protrepair.structure.aggregate import ProteinStructure
 from protrepair.structure.backbone_availability import (
     backbone_repair_run,
+    current_positions,
     unresolved_atom_names,
 )
 from protrepair.structure.provenance import StructureIngress
@@ -32,6 +36,7 @@ from protrepair.transformer.completion.hydrogen.core import (
     materialize_hydrogens_core,
 )
 from protrepair.transformer.completion.hydrogen.scoring import RotatableHydrogenSearch
+from protrepair.transformer.completion.hydrogen.stationary import stationary_hydrogens
 from protrepair.transformer.packing import PackingScope, PackingSpec
 from protrepair.workflow.contracts import (
     LigandPolicy,
@@ -423,9 +428,7 @@ def test_packing_can_invalidate_an_alpha_h_without_invalidating_the_backbone(occ
         assert _geometry(packed.structure, ref) == _geometry(initial.structure, ref)
 
 
-def test_only_a_current_stationary_alpha_h_model_is_an_orientation_obstacle(
-    monkeypatch,
-):
+def _with_alpha_h():
     rows = _input(6, mask={9: frozenset({"CA", "C"})}).splitlines()
     i = next(
         i
@@ -436,7 +439,13 @@ def test_only_a_current_stationary_alpha_h_model_is_an_orientation_obstacle(
         i + 1,
         "ATOM   9000  HA  THR A   9      80.000 -80.000  60.000  0.00 10.00           H",
     )
-    source = read_structure_string("\n".join(rows) + "\n", FileFormat.PDB)
+    return "\n".join(rows) + "\n"
+
+
+def test_only_a_current_stationary_alpha_h_model_is_an_orientation_obstacle(
+    monkeypatch,
+):
+    source = read_structure_string(_with_alpha_h(), FileFormat.PDB)
     lib = build_default_component_library()
     result, binding = rebuild_selected_backbones(source, lib)
     rid = ResidueId("A", 9)
@@ -461,7 +470,15 @@ def test_only_a_current_stationary_alpha_h_model_is_an_orientation_obstacle(
         )
         return tuple(scored)
 
-    assert ha.position not in obstacles(result.structure)
+    assert ha.position in obstacles(result.structure)
+    filled = materialize_hydrogens_core(
+        result.structure, lib, target_residue_ids=targets
+    ).structure
+    hb = _geometry(filled, _ref(9, "HB"))
+    assert hb.occupancy is None
+    partial = filled.without_atom_refs((_ref(9, "HG1"),))
+    assert hb.position in obstacles(partial)
+    assert hb.position not in obstacles(partial, rebuild=True)
     with backbone_repair_run(binding):
         assert ha.position in obstacles(result.structure)
         assert ha.position not in obstacles(result.structure, rebuild=True)
@@ -476,6 +493,76 @@ def test_only_a_current_stationary_alpha_h_model_is_an_orientation_obstacle(
         )
         stale = result.structure.with_updated_residue_geometries(((rid, changed),))
         assert ha.position not in obstacles(stale)
+
+
+def test_backbone_fit_with_no_reportable_displacement_uses_the_fitted_point():
+    text = _input(6, mask={7: frozenset({"N"})})
+    n = _ref(7, "N")
+    lib = build_default_component_library()
+    first, _ = rebuild_selected_backbones(
+        read_structure_string(text, FileFormat.PDB), lib
+    )
+    position = _geometry(first.structure, n).position
+    row = next(
+        line
+        for line in text.splitlines()
+        if line[22:26].strip() == "7" and line[12:16].strip() == "N"
+    )
+    rounded = row[:30] + "".join(f"{v:8.3f}" for v in position) + row[54:]
+    source = read_structure_string(text.replace(row, rounded), FileFormat.PDB)
+    fitted, _ = rebuild_selected_backbones(source, lib)
+    assert not fitted.repairs and not fitted.issues
+    assert tuple(source.geometry.iter_positions()) == tuple(
+        fitted.structure.geometry.iter_positions()
+    )
+    assert not current_positions(source, n.residue_id).read("N").can_check_position()
+    assert (
+        current_positions(fitted.structure, n.residue_id).read("N").can_check_position()
+    )
+
+
+@pytest.mark.parametrize(
+    ("tokens", "stationary", "direction"),
+    [
+        (("0.43",), True, True),
+        (("0.00",), False, False),
+        (("0.00", "0.00"), False, False),
+        (("1e-60",), True, True),
+        (("",), True, False),
+        (("0.bad",), True, False),
+        (("0.43", "0.00"), True, True),
+        (("0.00", "0.43"), True, True),
+        (("1e-60", "2e-60"), True, True),
+        (("1e-60", "0.00"), True, False),
+    ],
+)
+def test_stationary_h_is_not_an_observed_direction_by_default(
+    tokens, stationary, direction
+):
+    rows = _input(6, mask={7: frozenset({"N"})}).splitlines()
+    index = next(i for i, row in enumerate(rows) if row[22:26].strip() == "7")
+    rows[index + 1 : index + 1] = [
+        f"ATOM  {serial:5d}  DB  THR A   7      32.438  38.741  17.128{token:>6} 10.00           D"
+        for serial, token in enumerate(tokens, start=9000)
+    ]
+    db = _ref(7, "DB")
+    source = read_structure_string("\n".join(rows) + "\n", FileFormat.PDB)
+    lib = build_default_component_library()
+    fitted, binding = rebuild_selected_backbones(source, lib)
+    s = fitted.structure
+    with backbone_repair_run(binding):
+        points = current_positions(s, db.residue_id)
+        held = stationary_hydrogens(
+            s,
+            PolarContactChemistry(s.constitution, s.topology, lib),
+            frozenset((db.residue_id,)),
+            frozenset(),
+            {},
+        )
+        assert (_geometry(s, db).position in held) is stationary
+        assert (
+            points.read("DB").shares_observed_direction(points.read("CB")) is direction
+        )
 
 
 def test_recheck_validates_new_amide_h_on_a_modeled_n_without_removing_it():
@@ -493,7 +580,7 @@ def test_recheck_validates_new_amide_h_on_a_modeled_n_without_removing_it():
     ref = _ref(7, "H")
     h = _geometry(ready, ref)
     assert (
-        h.occupancy == 0
+        h.occupancy is None
         and ready.topology.formal_charge(ready.constitution.atom_index(ref)) == 0
     )
     assert not binding.unresolved(ready, ref.residue_id)
@@ -512,6 +599,24 @@ def test_recheck_validates_new_amide_h_on_a_modeled_n_without_removing_it():
     )
     assert binding.unresolved(wrong, ref.residue_id)
     assert _geometry(ready, ref) == h
+
+    # Clash with H at one N-H length, clear of N at twice that distance.
+    peer = _ref(11, "HA")
+    other = ready.residue_geometry(ready.constitution.residue_index(peer.residue_id))
+    clash = other.atom_geometry("HA").with_position(h.position.with_offset(x, y, z))
+    for occupancy in (None, 0.0, 1.0):
+        trial = ready.with_updated_residue_geometries(
+            [
+                (peer.residue_id, other.with_atom_geometry("HA", clash)),
+                (
+                    ref.residue_id,
+                    g.with_atom_geometry("H", replace(h, occupancy=occupancy)),
+                ),
+            ]
+        )
+        with backbone_repair_run(binding):
+            assert {"N", "H"} <= unresolved_atom_names(trial, ref.residue_id)
+        assert not binding.unresolved(ready, ref.residue_id)
 
 
 def test_labeled_peptide_link_does_not_depend_on_the_distance_to_a_zero_carbon():
@@ -584,7 +689,11 @@ def test_uncertain_conect_without_seqres_and_retained_ligand_each_veto_a_single_
         if row.startswith("ATOM") and int(row[22:26]) == 5 and row[12:16].strip() == "C"
     )
     ligand = "HETATM 9000 ZN    ZN Z 501    " + line[30:54] + "  1.00 20.00          ZN"
-    for record in (f"CONECT{int(line[6:11]):5d} 9999", ligand):
+    for record in (
+        f"CONECT{int(line[6:11]):5d} 9999",
+        ligand,
+        ligand.replace("  1.00 20.00", "  0.00 20.00"),
+    ):
         source = read_structure_string(
             text.replace("END\n", record + "\nEND\n"), FileFormat.PDB
         )
@@ -1039,6 +1148,42 @@ def test_glycine_pair_keeps_its_names_isotopes_and_handedness(names):
         )
         atom = result.structure.constitution.resolve_atom_site(ref)
         assert atom is not None and atom.element == element
+
+
+def test_deferred_omission_reindexes_declarations_without_replacing_the_source_pose():
+    text = _input(6, mask={5: frozenset(("C", "CG2"))})
+    policy = StructureNormalizationPolicy(
+        omit_zero_occupancy_sidechain_heavy_atoms=True
+    )
+    source, declarations = read_with_atom_declarations(
+        text, FileFormat.PDB, policy=policy
+    )
+    result = process_structure(
+        source,
+        ingress=StructureIngressOptions(omit_zero_occupancy_sidechain_heavy_atoms=True),
+        transform_requests=_REQUEST,
+    )
+    retained = result.structure.provenance.ingress.observation
+    assert retained is not None
+    assert retained.constitution.resolve_atom_index(_ref(5, "CG2")) is None
+    projected = declarations_after_omissions(declarations, retained)
+    neighbor = _ref(6, "N")
+    before = declarations.observation.constitution.atom_index(neighbor)
+    after = retained.constitution.atom_index(neighbor)
+    assert before.value == after.value + 1
+    assert projected[neighbor] == declarations[neighbor]
+    assert projected.before_omissions[_ref(5, "CG2")].occupancy == 0
+    assert projected.population == declarations.population
+    rebuilt = _ref(5, "C")
+    assert projected[rebuilt].occupancy == 0
+    assert (
+        retained.geometry.position(retained.constitution.atom_index(rebuilt))
+        != _geometry(result.structure, rebuilt).position
+    )
+
+    _, independent = read_with_atom_declarations(text, FileFormat.PDB, policy=policy)
+    with pytest.raises(ValueError, match="same source"):
+        declarations_after_omissions(independent, retained)
 
 
 @pytest.mark.parametrize("use_sidechains", [False, True])

@@ -168,20 +168,8 @@ def _place_component_atoms_from_local_frames(
                     np.asarray(template_atom.ideal_position, dtype=np.float64)
                 )
             )
-            working_residue = working_residue.with_atom_payload(
-                build_atom_site_from_template_atom(
-                    residue=working_residue,
-                    template_atom=template_atom,
-                ),
-                atom_geometry=build_atom_geometry_from_template_atom(
-                    residue=working_residue,
-                    position=placed_position,
-                ),
-                formal_charge=(
-                    None
-                    if template_atom.formal_charge == 0
-                    else template_atom.formal_charge
-                ),
+            working_residue = _with_placed_atom(
+                working_residue, template_atom, placed_position
             )
 
     return OrderedAtomPatch.from_residue_payload(
@@ -232,20 +220,8 @@ def _place_component_atoms_from_residue_frame(
                     np.asarray(template_atom.ideal_position, dtype=np.float64)
                 )
             )
-            working_residue = working_residue.with_atom_payload(
-                build_atom_site_from_template_atom(
-                    residue=working_residue,
-                    template_atom=template_atom,
-                ),
-                atom_geometry=build_atom_geometry_from_template_atom(
-                    residue=working_residue,
-                    position=placed_position,
-                ),
-                formal_charge=(
-                    None
-                    if template_atom.formal_charge == 0
-                    else template_atom.formal_charge
-                ),
+            working_residue = _with_placed_atom(
+                working_residue, template_atom, placed_position
             )
 
     return OrderedAtomPatch.from_residue_payload(
@@ -309,19 +285,7 @@ def _place_mse_bridge_atoms(
     placed_position = Vec3.from_iterable(
         transform.apply(np.asarray(template_atom.ideal_position, dtype=np.float64))
     )
-    updated_residue = working_residue.with_atom_payload(
-        build_atom_site_from_template_atom(
-            residue=working_residue,
-            template_atom=template_atom,
-        ),
-        atom_geometry=build_atom_geometry_from_template_atom(
-            residue=working_residue,
-            position=placed_position,
-        ),
-        formal_charge=(
-            None if template_atom.formal_charge == 0 else template_atom.formal_charge
-        ),
-    )
+    updated_residue = _with_placed_atom(working_residue, template_atom, placed_position)
     return OrderedAtomPatch.from_residue_payload(
         updated_residue.residue_site,
         residue_geometry=updated_residue.residue_geometry,
@@ -422,33 +386,17 @@ def observed_coordinate_matrix(
     )
 
 
-def build_atom_site_from_template_atom(
-    *,
+def _with_placed_atom(
     residue: CompletionResiduePayload,
     template_atom: IdealizedComponentAtom,
-) -> AtomSite:
-    """Return one placed atom site projected back into residue payload."""
-
-    return AtomSite(
-        name=template_atom.atom_name,
-        element=template_atom.element,
-    )
-
-
-def build_atom_geometry_from_template_atom(
-    *,
-    residue: CompletionResiduePayload,
     position: Vec3,
-) -> AtomGeometry:
-    """Return one placed atom geometry projected back into residue payload."""
+) -> CompletionResiduePayload:
+    """Extend the working frame. Only sites and positions enter the patch."""
 
-    prototype_atom_site = residue.atom_sites[0]
-    prototype_atom_geometry = residue.atom_geometry(prototype_atom_site.name)
-    return AtomGeometry(
-        position=position,
-        occupancy=prototype_atom_geometry.occupancy,
-        b_factor=prototype_atom_geometry.b_factor,
-        altloc=prototype_atom_geometry.altloc,
+    return residue.with_atom_payload(
+        AtomSite(name=template_atom.atom_name, element=template_atom.element),
+        atom_geometry=AtomGeometry.unmeasured(position),
+        formal_charge=template_atom.formal_charge or None,
     )
 
 

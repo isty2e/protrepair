@@ -642,6 +642,16 @@ def project_zero_occupancy_omissions(
             constitution=constitution,
             geometry=geometry,
             topology=topology,
+            occupancy_signs=(
+                tuple(observation.occupancy_signs[i.value] for i in retained_indices)
+                if observation.occupancy_signs
+                else ()
+            ),
+            ambiguous_formal_charges=frozenset(
+                ref
+                for ref in observation.ambiguous_formal_charges
+                if constitution.resolve_atom_index(ref) is not None
+            ),
             excluded_coordination_connections=observation.excluded_coordination_connections,
             source_connections=observation.unresolved_non_polymer_links,
             unresolved_polymer_endpoints=observation.unresolved_polymer_endpoints,

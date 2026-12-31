@@ -75,7 +75,7 @@ WORKFLOW_RDKIT_COORDINATE_DIGESTS_2DP: dict[str, dict[str, frozenset[str]]] = {
     "1afc-hydrogen-his-protonated": {
         "2026.03.2": frozenset(
             {
-                "964d749594a8ea75262af4f9512768bc1f4b899b871b9fe89ad7a397d2b98f23",
+                "642c0d0a955ba4d2bdb10d915a678512c5e1e1632da7298e639b05722d6b8ff7",
             }
         ),
     },
@@ -443,7 +443,7 @@ def test_preparation_motion_is_reported_separately_from_uff(
             if ref in modeled:
                 assert atom.is_hydrogen() and before.occupancy == 0
                 assert after.position != before.position
-                assert after.with_position(before.position) == before
+                assert after == before.with_position(after.position)
             elif ref not in mobile:
                 assert after == before
 
@@ -509,7 +509,7 @@ def test_preparation_ignores_dummy_coordinates_but_keeps_the_isotope(
         refined_helix.structure.constitution.residue_index(rid)
     )
     assert actual.position(name) == expected.position("HB3")
-    assert actual.atom_geometry(name).with_position(before.position) == before
+    assert actual.atom_geometry(name) == before.with_position(actual.position(name))
     assert actual.position("NZ") == expected.position("NZ")
 
 

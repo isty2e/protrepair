@@ -82,7 +82,7 @@ def atom_payload(
     element: str,
     position: Vec3,
     *,
-    occupancy: float = 1.0,
+    occupancy: float | None = 1.0,
     b_factor: float | None = None,
     formal_charge: int | None = None,
     altloc: str | None = None,

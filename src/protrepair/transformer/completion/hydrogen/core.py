@@ -1,7 +1,6 @@
 """Hydrogen materialization with one authority for coupled polymer chemistry."""
 
 from collections import Counter
-from math import isfinite
 
 from protrepair.chemistry import (
     ComponentLibrary,
@@ -41,7 +40,6 @@ from protrepair.geometry.placement_vector import normalized_vector_or_none
 from protrepair.state.structure_topology import StructureDisulfideHydrogenFacts
 from protrepair.structure.aggregate import ProteinStructure
 from protrepair.structure.backbone_availability import (
-    active_backbone_availability,
     eligible_geometry_targets,
     unresolved_atom_names,
 )
@@ -82,6 +80,7 @@ from protrepair.transformer.completion.hydrogen.protonation import (
 from protrepair.transformer.completion.hydrogen.static_patch import (
     generate_hydrogen_patch,
 )
+from protrepair.transformer.completion.hydrogen.stationary import stationary_hydrogens
 from protrepair.transformer.completion.hydrogen.topology import (
     resolve_fixed_hydrogen_topology,
 )
@@ -226,10 +225,6 @@ def materialize_hydrogens_core(
     # Carbonyl orders are prerequisites for neighboring amide-H geometry.
     # These immutable staging snapshots never escape to FF or the workflow.
     prepared = preparation
-    track_hydrogen_positions = (
-        bool(structure.provenance.original_backbone_coordinates)
-        or active_backbone_availability() is not None
-    )
     settled_hydrogens: dict[AtomRef, MicrostateHydrogenPlacement] = {}
     generated: set[AtomRef] = set()
     for carbonyls in (True, False):
@@ -318,12 +313,11 @@ def materialize_hydrogens_core(
             repairs=tuple(repairs),
             issues=tuple(issues),
         )
-        if track_hydrogen_positions:
-            settled_hydrogens.update(
-                (AtomRef(patch.residue_id, entry.atom.name), entry)
-                for patch in patches
-                for entry in patch.hydrogens
-            )
+        settled_hydrogens.update(
+            (AtomRef(patch.residue_id, entry.atom.name), entry)
+            for patch in patches
+            for entry in patch.hydrogens
+        )
 
     # Orient fixed H against applied chemistry, not choices that may fail or
     # belong to residues outside the requested mutation scope.
@@ -374,79 +368,6 @@ def materialize_hydrogens_core(
     )
 
 
-def _stationary_hydrogen_positions(
-    structure: ProteinStructure,
-    prepared: AminoAcidPreparation,
-    targets: frozenset[ResidueId],
-    rebuilding: frozenset[ResidueId],
-    settled: dict[AtomRef, MicrostateHydrogenPlacement],
-) -> tuple[Vec3, ...]:
-    binding = active_backbone_availability()
-    # History scopes the search on a subsequent workflow call. It never supplies an H coordinate.
-    residues = {
-        record.source_identity.atom_ref.residue_id
-        for record in structure.provenance.original_backbone_coordinates
-        if not record.element.is_hydrogen()
-        and structure.provenance.replacement_for(
-            record.source_identity.atom_ref.residue_id
-        )
-        is None
-        and record.source_identity.resolve_index(
-            structure.constitution, structure.geometry
-        )
-        is not None
-    }
-    if binding is not None:
-        for rid in binding.placements:
-            placements = binding.placements_for(structure, rid)
-            if placements:
-                if any(
-                    not binding.placement_unresolved(structure, p) for p in placements
-                ):
-                    residues.add(rid)
-                else:
-                    residues.discard(rid)
-
-    positions = []
-    for rid in sorted(residues):
-        idx = structure.constitution.residue_index(rid)
-        site = structure.constitution.residue_site_at(idx)
-        geometry = structure.residue_geometry(idx)
-        pending: set[str] = set()
-        unusable = unresolved_atom_names(structure, rid)
-        accepted = binding.accepted_position_names(structure, rid) if binding else ()
-        for atom in site.atom_sites:
-            if not atom.is_hydrogen() or atom.name in unusable:
-                continue
-            g = geometry.atom_geometry(atom.name)
-            entry = settled.get(AtomRef(rid, atom.name))
-            if (
-                not isfinite(g.occupancy)
-                or g.occupancy < 0
-                or not all(isfinite(x) for x in g.position)
-            ):
-                continue
-            confirmed = g.occupancy > 0 if entry is None else entry.confirms_position(g)
-            if not confirmed and atom.name not in accepted:
-                continue
-            if entry is not None or rid not in targets:
-                positions.append(g.position)
-            elif rid not in rebuilding:
-                pending.add(atom.name)
-        if pending:
-            # Only selected existing identities survive the fixed-template stage.
-            try:
-                identities = prepared.fixed_hydrogen_atom_sites(rid)
-            except ValueError:
-                continue
-            positions.extend(
-                geometry.position(atom.name)
-                for atom, _ in identities
-                if atom.name in pending
-            )
-    return tuple(positions)
-
-
 def _fixed_hydrogens(
     structure: ProteinStructure,
     library: ComponentLibrary,
@@ -464,8 +385,8 @@ def _fixed_hydrogens(
     polar_chemistry = PolarContactChemistry(
         structure.constitution, structure.topology, library
     )
-    stationary_hydrogens = _stationary_hydrogen_positions(
-        structure, prepared, targets, rebuilding, settled_hydrogens
+    positions = stationary_hydrogens(
+        structure, polar_chemistry, targets, rebuilding, settled_hydrogens
     )
     for chain in structure.constitution.chains:
         if not any(residue.residue_id in targets for residue in chain.residues):
@@ -485,7 +406,7 @@ def _fixed_hydrogens(
             heavy,
             templates=templates,
             polar_chemistry=polar_chemistry,
-            fixed_hydrogens=stationary_hydrogens,
+            fixed_hydrogens=positions,
             disulfide_bonded_residue_ids=disulfides.intersection(
                 payload.residue_id for payload in payloads
             ),
@@ -593,7 +514,7 @@ def _fixed_hydrogens(
                 )
                 continue
 
-            candidate = heavy[offset].apply_patch(generated)
+            candidate = heavy[offset].apply_hydrogen_patch(generated)
             anchors = template.template_hydrogen_anchor_by_name(candidate.atom_names())
             unknown = tuple(
                 atom.name
@@ -635,14 +556,12 @@ def _fixed_hydrogens(
                 for name in fixed_context.removable_alcohol_hydrogen_names
                 if payload.has_atom_site(name)
             )
-            updated = payload.without_atom_sites(
-                {
-                    name
-                    for name, parent in named.items()
-                    if parent in fixed_parents and name not in selected_names
-                }
-                | set(removable_alcohol_names)
-            )
+            removed = {
+                name
+                for name, parent in named.items()
+                if parent in fixed_parents and name not in selected_names
+            } | set(removable_alcohol_names)
+            updated = payload.without_atom_sites(removed)
             added = []
             for atom, parent in fixed_identities:
                 generated_names = generated_by_parent.get(parent, [])
@@ -812,16 +731,22 @@ def incompatible_hydrogen_rebuilds(
             )
         )
         constraints = RetainedHydrogenConstraints.bind(
-            library.require(placed.component_id), original, placed, chemistry, changed
+            library.require(placed.component_id),
+            original,
+            placed,
+            chemistry,
+            changed,
+            source=before,
         )
-        regenerated = frozenset(
+        # A moved H requires all of its current terms to be checked, whatever
+        # scalar values it retained. This comparison grants no write authority.
+        moved_h = frozenset(
             name
             for frame in constraints.frames
             for name in frame.hydrogens
-            if placed.atom_geometry(name).occupancy <= 0
-            and original.position(name) != placed.position(name)
+            if original.position(name) != placed.position(name)
         )
-        conflict = constraints.conflict(placed, modeled=regenerated)
+        conflict = constraints.conflict(placed, modeled=moved_h)
         if conflict is not None:
             failed[rid] = skipped_geometry_placement_issue(
                 original, atom_names=event.atom_names, reason=conflict
@@ -905,4 +830,4 @@ def _site_failure(target: AminoAcidSitePreparation, reason: str) -> ValidationIs
     )
 
 
-__all__ = ["materialize_hydrogens_core"]
+__all__ = ["incompatible_hydrogen_rebuilds", "materialize_hydrogens_core"]

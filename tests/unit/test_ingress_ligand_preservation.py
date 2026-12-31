@@ -1,5 +1,6 @@
 """Canonical ingress must not confuse polymer chains with source chain selection."""
 
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -17,6 +18,7 @@ from protrepair.io import read_structure_string, write_structure_string
 from protrepair.io.ingress_policy import LigandHandling, StructureNormalizationPolicy
 from protrepair.io.structure_ingress import apply_structure_normalization_policy
 from protrepair.structure import ProteinStructure
+from protrepair.structure.geometry import ORIGINAL_FRAME
 from protrepair.structure.labels import ResidueId
 from protrepair.structure.provenance import FileFormat
 from protrepair.structure.slots import AtomIndex
@@ -101,7 +103,12 @@ def test_public_processing_keeps_ligand_only_chain(
         result.structure.constitution.ligands
         == ligand_chain_structure.constitution.ligands
     )
-    assert result.structure.geometry == ligand_chain_structure.geometry
+    original = ligand_chain_structure.geometry.atom_geometries
+    assert result.structure.geometry.atom_geometries == (
+        original
+        if canonical_input
+        else tuple(replace(g, position_basis=ORIGINAL_FRAME) for g in original)
+    )
     assert {bond.endpoint_pair() for bond in result.structure.topology.bonds} == {
         (AtomIndex(0), AtomIndex(1)),
         (AtomIndex(1), AtomIndex(2)),
@@ -136,9 +143,9 @@ def test_public_source_selection_keeps_a_ligand_only_chain(
     assert result.structure.constitution.ligands == (
         ligand_chain_structure.constitution.ligands[0],
     )
-    assert (
-        result.structure.geometry.atom_geometries
-        == (ligand_chain_structure.geometry.atom_geometries[1:])
+    assert result.structure.geometry.atom_geometries == tuple(
+        replace(g, position_basis=ORIGINAL_FRAME)
+        for g in ligand_chain_structure.geometry.atom_geometries[1:]
     )
     assert tuple(bond.endpoint_pair() for bond in result.structure.topology.bonds) == (
         (AtomIndex(0), AtomIndex(1)),

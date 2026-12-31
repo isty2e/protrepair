@@ -3,6 +3,7 @@
 from collections.abc import Mapping
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field, replace
+from enum import Enum
 from types import MappingProxyType
 
 from protrepair.errors import ModelInvariantError
@@ -24,6 +25,24 @@ from protrepair.structure.topology import (
     StructureTopology,
     TopologyBond,
 )
+
+
+class FieldGap(Enum):
+    """Reason the input records cannot establish a field or a claim about it."""
+
+    MISSING = "missing"
+    UNKNOWN = "unknown"
+    INAPPLICABLE = "inapplicable"
+    INVALID = "invalid"
+    AMBIGUOUS = "ambiguous"
+    UNBOUND = "unbound"
+
+
+class OccupancySign(Enum):
+    """What all possible source records establish, before numeric conversion."""
+
+    ZERO = "zero"
+    POSITIVE = "positive"
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,6 +79,12 @@ class StructureObservation:
     unresolved_conect_ports : frozenset[AtomRef]
         Sequence boundaries touched by a PDB CONECT row with an unbound serial.
         Such a row does not establish a topology bond.
+    occupancy_signs : tuple of OccupancySign or FieldGap
+        Declaration evidence in source slot order. Empty if the caller
+        supplied facets without the input records.
+    ambiguous_formal_charges : frozenset[AtomRef]
+        Selected atoms whose possible input rows disagree on whether
+        a charge was declared. Their topology has no assigned charge.
 
     Raises
     ------
@@ -71,6 +96,12 @@ class StructureObservation:
     constitution: StructureConstitution
     geometry: StructureGeometry
     topology: StructureTopology
+    occupancy_signs: tuple[OccupancySign | FieldGap, ...] = field(
+        default=(), kw_only=True, repr=False
+    )
+    ambiguous_formal_charges: frozenset[AtomRef] = field(
+        default=frozenset(), kw_only=True
+    )
     excluded_coordination_connections: tuple[SourceConnection, ...] = ()
     unresolved_non_polymer_links: tuple[SourceConnection, ...] = field(
         default=(), kw_only=True
@@ -95,6 +126,15 @@ class StructureObservation:
     )
 
     def __post_init__(self) -> None:
+        signs = tuple(self.occupancy_signs)
+        if signs and (
+            len(signs) != len(self.constitution.atom_slots)
+            or not all(isinstance(s, (OccupancySign, FieldGap)) for s in signs)
+        ):
+            raise ModelInvariantError(
+                "occupancy declarations must cover every source atom"
+            )
+        object.__setattr__(self, "occupancy_signs", signs)
         boundaries = tuple(self.deposited_peptide_boundaries)
         unresolved_ports = frozenset(self.unresolved_conect_ports)
         ports: set[AtomRef] = set()
@@ -118,6 +158,14 @@ class StructureObservation:
             raise ModelInvariantError(
                 "observation topology must match its constitution"
             )
+        ambiguous = frozenset(self.ambiguous_formal_charges)
+        for ref in ambiguous:
+            index = self.constitution.resolve_atom_index(ref)
+            if index is None or self.topology.formal_charge(index) is not None:
+                raise ModelInvariantError(
+                    "ambiguous charge requires a selected atom without an assigned charge"
+                )
+        object.__setattr__(self, "ambiguous_formal_charges", ambiguous)
         for bond in self.topology.bonds:
             reported_order = (
                 None
@@ -211,6 +259,8 @@ class StructureObservation:
         unresolved_polymer_links: tuple[SourceConnection, ...] = (),
         deposited_peptide_boundaries: tuple[DepositedPeptideBoundary, ...] = (),
         unresolved_conect_ports: frozenset[AtomRef] = frozenset(),
+        occupancy_signs: tuple[OccupancySign | FieldGap, ...] = (),
+        ambiguous_formal_charges: frozenset[AtomRef] = frozenset(),
     ) -> "StructureObservation":
         """Capture source facts before any chemistry-changing transformation.
 
@@ -238,6 +288,10 @@ class StructureObservation:
             Original sequence facts; only surviving polymer identities are kept.
         unresolved_conect_ports : frozenset[AtomRef]
             Possible endpoints of unbound PDB declarations before selection.
+        occupancy_signs : tuple of OccupancySign or FieldGap
+            Signs or gaps for the selected records, independent of reader defaults.
+        ambiguous_formal_charges : frozenset[AtomRef]
+            Selected atoms with conflicting charge declarations.
 
         Returns
         -------
@@ -300,6 +354,8 @@ class StructureObservation:
             constitution=constitution,
             geometry=geometry,
             topology=source_topology,
+            occupancy_signs=occupancy_signs,
+            ambiguous_formal_charges=ambiguous_formal_charges,
             excluded_coordination_connections=excluded_coordination_connections,
             unverified_polymer_ports=unverified_polymer_ports,
             deposited_peptide_boundaries=boundaries,
@@ -467,8 +523,9 @@ class StructureObservation:
         Returns
         -------
         int or None
-            Reported charge, or None for an unobserved atom or unspecified charge.
-            The constitution distinguishes those two absence cases.
+            Reported charge, or None if none can be established. The constitution
+            identifies absent atoms. For a present atom, `ambiguous_formal_charges`
+            distinguishes conflicting declarations from an unspecified charge.
         """
         atom_index = self.constitution.resolve_atom_index(atom_ref)
         return None if atom_index is None else self.topology.formal_charge(atom_index)

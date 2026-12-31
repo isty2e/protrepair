@@ -29,8 +29,10 @@ the same atom, it raises `StructureNormalizationError`.
 PDB output leaves alternate-location labels blank on the selected atoms and
 their `LINK` endpoints. It does not combine discarded alternatives with the
 selected coordinates. This keeps downstream readers from dropping a selected
-atom because it still carries a `B` or lowercase label. Coordinates, occupancy
-and B factors are unchanged apart from normal output rounding. The structure
+atom because it still carries a `B` or lowercase label. Coordinates and
+supplied occupancies and B factors are unchanged apart from normal output
+rounding. [PDB output](public-api.md#structure-io) fills an unset occupancy
+with `1.00`. The structure
 object and mmCIF output retain the selected labels; use mmCIF if they matter,
 because the PDB alone cannot recover them.
 
@@ -129,7 +131,7 @@ chemistry is invalid.
 
 ## Numeric Atom Values
 
-Atom coordinates, occupancy, and B factors must be finite.
+Atom coordinates and supplied occupancy and B factors must be finite.
 
 - Occupancy must be in the closed interval `[0.0, 1.0]`.
 - B factors must be non-negative. There is no additional upper bound.
@@ -140,6 +142,11 @@ For residues entering atom selection, ingress checks both the declared
 numbers and the parsed values, including alternate locations that lose
 the selection. It rejects occupancy `1.00000001` and B factor `-1e-60`
 even when the parser rounds them to `1` and `0`. It does not clamp them.
+
+The reader uses the parser's numeric occupancy to rank alternate locations
+and residue variants. If every possible source row leaves the field blank
+or marks it `?` or `.` in mmCIF, the selected atom carries `None`.
+The selection score establishes neither a positive declaration nor a zero.
 
 ### Zero-Occupancy Side Chains
 
@@ -253,10 +260,20 @@ atom without erasing that observation. Original labels stay original even if
 the current structure renames an atom.
 
 An explicitly reported charge of zero differs from an unspecified charge.
-ProtRepair preserves that distinction when reading and writing both formats;
-PDB output uses `0+` for an explicit zero. Missing source hydrogens do not show
-that a residue is neutral or deprotonated. Connections and their reported
-semantics are evidence, not a guarantee that the source chemistry is valid.
+PDB output uses `0+` for an explicit zero. For example, if two rows for
+the same atom report occupancy 0.40 with a blank charge and 0.60 with
+charge zero, selecting the higher occupancy preserves zero. Selecting
+the lower occupancy leaves the charge unspecified.
+
+If both rows in this example have the same altloc, element and parsed
+occupancy, the reader cannot tell which charge field belongs to the
+selected atom. The topology leaves its charge unset and the source
+observation lists it in `ambiguous_formal_charges`. Two blank charges
+leave it off that list; two explicit zeros establish neutrality.
+
+Missing source hydrogens do not show that a residue is neutral or
+deprotonated. Connections and their reported semantics are evidence,
+not a guarantee that the source chemistry is valid.
 See [Topology Bond Policy](topology-bond-policy.md#source-bond-orders).
 
 Passing a repaired `ProteinStructure` back into the workflow keeps its original

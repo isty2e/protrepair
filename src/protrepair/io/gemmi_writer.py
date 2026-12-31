@@ -589,14 +589,18 @@ def _restore_mmcif_atom_attributes(
     document: gemmi.cif.Document,
     structure: ProteinStructure,
 ) -> None:
-    """Restore canonical isotope symbols and explicit neutral charge values."""
+    """Restore missing occupancies, isotope symbols and explicit neutral charges."""
 
-    if not any(
-        atom_site.element_identity.is_isotope_alias()
-        for atom_site in structure.constitution.atom_slots
-    ) and not any(
-        atom is not None and atom.formal_charge == 0
-        for atom in structure.topology.atom_topologies
+    if (
+        not any(
+            atom_site.element_identity.is_isotope_alias()
+            for atom_site in structure.constitution.atom_slots
+        )
+        and not any(
+            atom is not None and atom.formal_charge == 0
+            for atom in structure.topology.atom_topologies
+        )
+        and not any(g.occupancy is None for g in structure.geometry.atom_geometries)
     ):
         return
 
@@ -606,6 +610,11 @@ def _restore_mmcif_atom_attributes(
 
     block = document.sole_block()
     atom_site_type_symbols = block.find_loop("_atom_site.type_symbol")
+    occupancies = block.find_loop("_atom_site.occupancy")
+    if len(occupancies) != len(atom_index_values):
+        raise ModelInvariantError(
+            "mmCIF occupancy projection requires one row per atom slot"
+        )
     atom_charges = block.find_loop("_atom_site.pdbx_formal_charge")
     if len(atom_charges) != len(atom_index_values):
         raise ModelInvariantError(
@@ -617,6 +626,11 @@ def _restore_mmcif_atom_attributes(
         )
 
     for row_index, atom_index_value in enumerate(atom_index_values):
+        if (
+            structure.geometry.atom_geometry(AtomIndex(atom_index_value)).occupancy
+            is None
+        ):
+            occupancies[row_index] = "?"
         atom_site = structure.constitution.atom_site_at(AtomIndex(atom_index_value))
         if atom_site.element_identity.is_isotope_alias():
             atom_site_type_symbols[row_index] = atom_site.element_identity.source_symbol
@@ -1163,7 +1177,7 @@ def build_gemmi_atom(
         atom_geometry.position.y,
         atom_geometry.position.z,
     )
-    raw_atom.occ = atom_geometry.occupancy
+    raw_atom.occ = atom_geometry.occupancy_for_numeric_output()
     raw_atom.b_iso = 0.0 if atom_geometry.b_factor is None else atom_geometry.b_factor
     return raw_atom
 

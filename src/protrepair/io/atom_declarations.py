@@ -14,10 +14,9 @@ __all__ = [
 
 import re
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
-from enum import Enum
 from types import MappingProxyType
 from typing import TypeVar
 
@@ -36,23 +35,12 @@ from protrepair.io.source_identity import (
 )
 from protrepair.io.source_peptide import SourcePolymerLabels
 from protrepair.structure.labels import AtomRef, ResidueId
-from protrepair.structure.observation import StructureObservation
+from protrepair.structure.observation import FieldGap, StructureObservation
 from protrepair.structure.source_connection import SourceAtomIdentity
 
 _NUMBER = r"[+-]?(?P<coefficient>[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"
 PDB_NUMBER = re.compile(_NUMBER)
 CIF_NUMBER = re.compile(rf"{_NUMBER}(?:\([0-9]+\))?")
-
-
-class FieldGap(Enum):
-    """Reason no single declared value is available for this field."""
-
-    MISSING = "missing"
-    UNKNOWN = "unknown"
-    INAPPLICABLE = "inapplicable"
-    INVALID = "invalid"
-    AMBIGUOUS = "ambiguous"
-    UNBOUND = "unbound"
 
 
 def _number(token: str, pattern: re.Pattern[str]) -> Decimal | FieldGap:
@@ -225,6 +213,13 @@ class AtomDeclarations:
             return self.candidates[0].occupancy
         return _consensus(r.occupancy for r in self.candidates)
 
+    def omits_occupancy(self) -> bool:
+        """Whether every possible supplier leaves the occupancy unspecified."""
+        return bool(self.candidates) and all(
+            r.occupancy in (FieldGap.MISSING, FieldGap.UNKNOWN, FieldGap.INAPPLICABLE)
+            for r in self.candidates
+        )
+
     @property
     def formal_charge(self) -> int | None | FieldGap:
         """Keep an explicit zero distinct from a missing charge."""
@@ -242,11 +237,19 @@ class AtomDeclarations:
     @property
     def occupancy_is_positive(self) -> bool | FieldGap:
         """Return the agreed answer to occupancy > 0, even if the values differ."""
+        return self._occupancy_test(lambda value: value > 0)
+
+    @property
+    def occupancy_is_zero(self) -> bool | FieldGap:
+        """Resolve explicit zero over supplying records before numeric rounding."""
+        return self._occupancy_test(Decimal.is_zero)
+
+    def _occupancy_test(self, test: Callable[[Decimal], bool]) -> bool | FieldGap:
         if len(self.candidates) == 1:
             value = self.candidates[0].occupancy
-            return value if isinstance(value, FieldGap) else value > 0
+            return value if isinstance(value, FieldGap) else test(value)
         return _consensus(
-            r.occupancy if isinstance(r.occupancy, FieldGap) else r.occupancy > 0
+            r.occupancy if isinstance(r.occupancy, FieldGap) else test(r.occupancy)
             for r in self.candidates
         )
 
@@ -619,36 +622,72 @@ def _native_groups(
         yield name, tuple(group)
 
 
+def _native_occupancies(
+    atoms: list[gemmi.Atom], records: tuple[CoordinateRecord, ...]
+) -> list[float] | None:
+    """Split duplicates only when the forward conversion accounts for every slot."""
+    remaining = Counter(atom.occ for atom in atoms)
+    if len(remaining) == 1:
+        return None
+
+    # Project through the reader's storage precision. Missing declarations
+    # can fill the remaining slots, but do not assert a format default.
+    native = gemmi.Atom()
+    scores = []
+    for record in records:
+        value = record.occupancy
+        if isinstance(value, FieldGap):
+            scores.append(None)
+            continue
+        if not 0 <= value <= 1:
+            return None
+        native.occ = float(value)
+        if not remaining[native.occ]:
+            return None
+        remaining[native.occ] -= 1
+        scores.append(native.occ)
+
+    residual = [score for score, count in remaining.items() if count]
+    if len(residual) > 1:
+        return None
+    return [score if score is not None else residual[0] for score in scores]
+
+
+_Bucket = tuple[int, float | None]
+
+
 def _compatible_records(
     structure: gemmi.Structure,
     slots: list[tuple[int, int, int]],
     records: tuple[CoordinateRecord, ...],
 ) -> list[tuple[CoordinateRecord, ...]]:
-    """Return suppliers extendible to a complete charge/element matching."""
-    declared: dict[tuple[int, str], list[CoordinateRecord]] = defaultdict(list)
-    inferred: dict[int, list[CoordinateRecord]] = defaultdict(list)
-    charges: Counter[int] = Counter()
-    for record in records:
+    """Return suppliers extendible to a complete native matching."""
+    atoms = [structure[0][ci][ri][ai] for ci, ri, ai in slots]
+    scores = _native_occupancies(atoms, records)
+    declared: dict[tuple[_Bucket, str], list[CoordinateRecord]] = defaultdict(list)
+    inferred: dict[_Bucket, list[CoordinateRecord]] = defaultdict(list)
+    buckets: Counter[_Bucket] = Counter()
+    for i, record in enumerate(records):
         if isinstance(record.formal_charge, FieldGap):
             return []
-        charge = record.formal_charge or 0
-        charges[charge] += 1
+        bucket = (record.formal_charge or 0, scores[i] if scores is not None else None)
+        buckets[bucket] += 1
         if record.declared_element:
-            declared[charge, gemmi.Element(record.declared_element).name].append(record)
+            declared[bucket, gemmi.Element(record.declared_element).name].append(record)
         else:
-            inferred[charge].append(record)
-    keys = []
-    for ci, ri, ai in slots:
-        atom = structure[0][ci][ri][ai]
-        keys.append((atom.charge, atom.element.name))
+            inferred[bucket].append(record)
+    keys = [
+        ((atom.charge, atom.occ if scores is not None else None), atom.element.name)
+        for atom in atoms
+    ]
     counts = Counter(keys)
-    if charges != Counter(charge for charge, _ in keys) or any(
+    if buckets != Counter(bucket for bucket, _ in keys) or any(
         len(rows) > counts[key] for key, rows in declared.items()
     ):
         return []
 
     # A row without an element can fill only the remaining slots of
-    # its charge. Slots with the same native key are interchangeable.
+    # its bucket. Slots with the same native key are interchangeable.
     groups = {}
     for key, count in counts.items():
         rows = declared[key]

@@ -179,7 +179,7 @@ def place_linked_cap_hydrogens(
     ):
         payload = payload.with_atom_payload(
             AtomSite(name, "H"),
-            atom_geometry=AtomGeometry(position),
+            atom_geometry=AtomGeometry.unmeasured(position),
             formal_charge=None,
         )
     updated = structure.with_updated_residue_facets_batch(
@@ -297,7 +297,7 @@ def _ace_positions(
     )
     if patch is None:
         raise GeometryPlacementError("the acetyl cap has no usable heavy frame")
-    placed = heavy.apply_patch(patch)
+    placed = heavy.apply_hydrogen_patch(patch)
     return tuple(placed.position(name) for name, _ in cap.missing_hydrogen_parents)
 
 

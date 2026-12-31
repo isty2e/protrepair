@@ -290,7 +290,7 @@ def test_preparation_recognizes_equal_defensively_copied_geometry(
     copied_geometry = StructureGeometry(
         constitution=source.constitution,
         atom_geometries=(
-            atom.with_position(Vec3(atom.position.x, atom.position.y, atom.position.z))
+            replace(atom, position=replace(atom.position))
             for atom in source.geometry.atom_geometries
         ),
     )

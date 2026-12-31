@@ -6,7 +6,7 @@ import numpy as np
 import numpy.typing as npt
 
 from protrepair.chemistry.microstate.polymer import PolymerMicrostateSite
-from protrepair.geometry import RigidTransform, Vec3
+from protrepair.geometry import RigidTransform
 from protrepair.structure import AtomRef, ProteinStructure
 from protrepair.structure.geometry import AtomGeometry
 from protrepair.transformer.completion.fragment_matching import ResidueFragmentMatch
@@ -139,7 +139,7 @@ def align_orphan_fragment(
     original_residue: CompletionResiduePayload,
     repaired_residue: CompletionResiduePayload,
     fragment: tuple[str, ...],
-) -> tuple[tuple[str, AtomGeometry], ...]:
+) -> tuple[tuple[str, AtomGeometry], ...] | None:
     """Fit one source fragment independently of the other reattachments.
 
     Parameters
@@ -153,15 +153,15 @@ def align_orphan_fragment(
 
     Returns
     -------
-    tuple of (str, AtomGeometry)
-        Aligned geometry by atom name, or an empty tuple if alignment failed.
+    tuple or None
+        Ordered outputs, or None if alignment failed.
         The join still needs validation in the assembled residue.
     """
     if not all(
         original_residue.has_atom(name) and repaired_residue.has_atom(name)
         for name in fragment
     ):
-        return ()
+        return None
 
     source_points = _coordinate_matrix(original_residue, fragment)
     target_points = _coordinate_matrix(repaired_residue, fragment)
@@ -172,23 +172,19 @@ def align_orphan_fragment(
         minimum_rank=1,
     )
     if transform is None:
-        return ()
+        return None
 
-    transformed_points = transform.apply_many(source_points)
+    aligned = tuple(
+        (name, original_residue.atom_geometry(name).transported(transform))
+        for name in fragment
+    )
+    transformed_points = np.stack([g.position.to_array() for _, g in aligned])
     deltas = transformed_points - target_points
     rmsd = float(np.sqrt(np.mean(np.sum(deltas * deltas, axis=1))))
     if rmsd > MAX_SALVAGE_ALIGNMENT_RMSD:
-        return ()
+        return None
 
-    return tuple(
-        (
-            name,
-            original_residue.atom_geometry(name).with_position(
-                Vec3.from_iterable(point)
-            ),
-        )
-        for name, point in zip(fragment, transformed_points, strict=True)
-    )
+    return aligned
 
 
 def _coordinate_matrix(

@@ -129,43 +129,29 @@ class OrderedAtomPatch:
         residue_geometry: ResidueGeometry,
         formal_charge_by_atom_name: tuple[tuple[str, int | None], ...] = (),
     ) -> tuple[ResidueSite, ResidueGeometry, tuple[tuple[str, int | None], ...]]:
-        """Project this ordered patch back into residue facet payload."""
+        """Carry a continuing site's own fields and assign none to additions."""
 
-        original_atom_sites = {
-            atom_site.name: atom_site for atom_site in residue_site.atom_sites
-        }
+        original_names = {atom.name for atom in residue_site.atom_sites}
         updated_residue_site = residue_site
         updated_residue_geometry = residue_geometry
         updated_formal_charge_by_name = dict(formal_charge_by_atom_name)
-        default_atom_site = next(iter(original_atom_sites.values()))
-        default_atom_geometry = residue_geometry.atom_geometry(default_atom_site.name)
 
         for placement in self.placements:
-            existing_atom_site = original_atom_sites.get(placement.atom_name)
-            if existing_atom_site is None:
+            name = placement.atom_name
+            if name in original_names:
+                geometry = residue_geometry.atom_geometry(name).with_position(
+                    placement.position
+                )
+            else:
                 updated_residue_site = updated_residue_site.with_atom_site(
                     AtomSite(
-                        name=placement.atom_name,
-                        element=placement.element
-                        or self._infer_element(placement.atom_name),
+                        name=name, element=placement.element or _infer_element(name)
                     )
                 )
-                updated_residue_geometry = updated_residue_geometry.with_atom_geometry(
-                    placement.atom_name,
-                    AtomGeometry(
-                        position=placement.position,
-                        occupancy=default_atom_geometry.occupancy,
-                        b_factor=default_atom_geometry.b_factor,
-                        altloc=default_atom_geometry.altloc,
-                    ),
-                )
-                continue
+                geometry = AtomGeometry.unmeasured(placement.position)
 
             updated_residue_geometry = updated_residue_geometry.with_atom_geometry(
-                placement.atom_name,
-                residue_geometry.atom_geometry(placement.atom_name).with_position(
-                    placement.position
-                ),
+                name, geometry
             )
 
         return (
@@ -204,16 +190,6 @@ class OrderedAtomPatch:
             residue_geometry=updated_residue_geometry,
             formal_charge_by_atom_name=updated_formal_charge_by_name,
         )
-
-    @staticmethod
-    def _infer_element(atom_name: str) -> str:
-        """Infer the element symbol for a repaired atom."""
-
-        letters = "".join(character for character in atom_name if character.isalpha())
-        if not letters:
-            raise ValueError(f"cannot infer element for atom name {atom_name!r}")
-
-        return letters[0]
 
 
 def _infer_element(atom_name: str) -> str:

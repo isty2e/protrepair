@@ -80,14 +80,8 @@ class TerminalAtomPlacementTransformer(
             )
 
         patch = OrderedAtomPatch.from_atom_coordinates(
-            atom_names=(*payload.atom_names(), "OXT"),
-            atom_coordinates=(
-                *tuple(
-                    residue_geometry.position(atom_site.name)
-                    for atom_site in payload.atom_sites
-                ),
-                oxt_position,
-            ),
+            atom_names=("OXT",),
+            atom_coordinates=(oxt_position,),
         )
         placed = self.site.apply_patch(context.source_snapshot, patch)
         if any(a.is_hydrogen() for a in payload.atom_sites):
@@ -99,7 +93,12 @@ class TerminalAtomPlacementTransformer(
                 self.component_library,
             )
             constraints = RetainedHydrogenConstraints.bind(
-                self.site.template, payload, residue, chemistry, frozenset({"OXT"})
+                self.site.template,
+                payload,
+                residue,
+                chemistry,
+                frozenset({"OXT"}),
+                source=context.source_snapshot.structure,
             )
             conflict = constraints.conflict(residue)
             if conflict is not None:

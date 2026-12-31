@@ -203,7 +203,41 @@ def test_full_h_count_does_not_hide_an_unusable_attachment():
     )
 
 
-def test_reobserved_anchor_unlocks_only_the_previously_withheld_hydrogens():
+@pytest.mark.parametrize("occupancy", (1.0, None))
+def test_carried_fields_cannot_replace_missing_input_evidence(occupancy):
+    source = _source()
+    bare = source.with_provenance(
+        replace(
+            source.provenance,
+            ingress=replace(source.provenance.ingress, observation=None),
+        )
+    )
+    geometry = _geometry(bare, MATCHING)
+    c2 = replace(geometry.atom_geometry("C2"), occupancy=occupancy)
+    geometry = geometry.with_atom_geometry("C2", c2)
+    result = _run(bare.with_updated_residue_geometries([(MATCHING, geometry)]))
+    assert not _satisfied(result)
+    assert {"H1", "H2", "H3"}.isdisjoint(
+        _geometry(result.structure, MATCHING).atom_names()
+    )
+    assert any(
+        i.kind is ValidationIssueKind.UNRESOLVED_RETAINED_HYDROGEN
+        and i.residue_id == MATCHING
+        for i in result.issues
+    )
+
+    supplied = geometry.with_atom_geometries(
+        (name, replace(geometry.atom_geometry(name), position_basis="supplied"))
+        for name in geometry.atom_names()
+    )
+    direct = _run(bare.with_updated_residue_geometries([(MATCHING, supplied)]))
+    placed = set(_geometry(direct.structure, MATCHING).atom_names())
+    expected = {"H1", "H2", "H3"} if occupancy == 1.0 else set()
+    assert placed & {"H1", "H2", "H3"} == expected
+
+
+@pytest.mark.parametrize("withdrawn", (0.0, None))
+def test_reobserved_anchor_unlocks_only_the_previously_withheld_hydrogens(withdrawn):
     source = _source()
     geometry = _geometry(source, MATCHING)
     c2 = geometry.atom_geometry("C2")
@@ -211,7 +245,9 @@ def test_reobserved_anchor_unlocks_only_the_previously_withheld_hydrogens():
     assert residue is not None
     unobserved = source.with_updated_residue_facets(
         residue,
-        residue_geometry=geometry.with_atom_geometry("C2", replace(c2, occupancy=0.0)),
+        residue_geometry=geometry.with_atom_geometry(
+            "C2", replace(c2, occupancy=withdrawn)
+        ),
     )
     partial = _run(unobserved)
     assert not _satisfied(partial)
@@ -235,6 +271,22 @@ def test_reobserved_anchor_unlocks_only_the_previously_withheld_hydrogens():
         after.atom_geometry(n) == updated.atom_geometry(n) for n in updated.atom_names()
     )
     assert not any(i.residue_id == MATCHING for i in complete.issues)
+
+
+def test_held_isotope_without_occupancy_can_still_be_checked_on_a_flat_site():
+    source = _flatten(_source(isotope="D"))
+    geometry = _geometry(source, OPPOSITE)
+    d = replace(geometry.atom_geometry("XH"), occupancy=None)
+    for point, expected in (
+        (d, True),
+        (d.with_position(geometry.position("C1")), False),
+    ):
+        candidate = source.with_updated_residue_geometries(
+            [(OPPOSITE, geometry.with_atom_geometry("XH", point))]
+        )
+        result = _run(candidate)
+        assert _satisfied(result) is expected
+        assert _geometry(result.structure, OPPOSITE).atom_geometry("XH") == point
 
 
 @pytest.mark.parametrize(

@@ -123,12 +123,9 @@ def test_pdb_declarations_distinguish_native_zeros_without_tightening_ingress():
         text = _pdb(_lys_atoms({"NZ": token}))
         selected, rows = read_with_atom_declarations(text, FileFormat.PDB)
         assert selected == read_structure_string(text, FileFormat.PDB)
-        assert (
-            selected.geometry.atom_geometry(
-                selected.constitution.atom_index(NZ)
-            ).occupancy
-            == 0
-        )
+        assert selected.geometry.atom_geometry(
+            selected.constitution.atom_index(NZ)
+        ).occupancy == (0 if token else None)
         assert rows[NZ].occupancy == expected
         assert rows[NZ].altloc is None
         assert rows[NZ].b_factor == 24
@@ -138,6 +135,7 @@ def test_mmcif_declarations_distinguish_nulls_and_reader_defaults():
     for occ, b, alt, fields in (
         ("1", "20.0", ".", (Decimal(1), Decimal(20), None)),
         ("?", ".", "?", (FieldGap.UNKNOWN, FieldGap.INAPPLICABLE, FieldGap.UNKNOWN)),
+        (".", "20", ".", (FieldGap.INAPPLICABLE, Decimal(20), None)),
         (None, None, ".", (FieldGap.MISSING, FieldGap.MISSING, None)),
         ("0.00(3)", "?", ".", (Decimal(0), FieldGap.UNKNOWN, None)),
         ("1e-60", "20", ".", (Decimal("1e-60"), Decimal(20), None)),
@@ -155,6 +153,8 @@ def test_mmcif_declarations_distinguish_nulls_and_reader_defaults():
         assert selected == read_structure_string(text, FileFormat.MMCIF)
         row = rows[NZ]
         assert (row.occupancy, row.b_factor, row.altloc) == fields
+        carried = selected.geometry.atom_geometry(selected.constitution.atom_index(NZ))
+        assert (carried.occupancy is None) == (occ in ("?", ".", None))
 
 
 def test_equal_length_cif_loops_do_not_establish_atom_correspondence():
@@ -495,6 +495,27 @@ def test_only_distinguishable_native_charges_separate_other_declarations(charge)
                 1 if at_charged_site else None
             )
             assert table[NZ].occupancy == (0 if at_charged_site else Decimal("1e-60"))
+
+
+def test_charge_agreement_uses_only_the_selected_occupancy_group():
+    lines = _lys_atoms({"NZ": "0.60"})
+    neutral = _pdb_atom("NZ", (7, 8, 9), serial=9, occupancy="0.60", charge="0+")
+    lower = _pdb_atom("NZ", (9, 8, 7), serial=9, occupancy="0.40", charge="0+")
+    for tied in ([lines[-1], neutral], [neutral, lines[-1]]):
+        text = _pdb([*lines[:-1], tied[0], lower, tied[1]])
+        structure, high = read_with_atom_declarations(text, FileFormat.PDB)
+        assert high[NZ].record_count == 3
+        assert len(high[NZ].candidates) == 2
+        assert high[NZ].occupancy == Decimal("0.60")
+        assert high[NZ].formal_charge is FieldGap.AMBIGUOUS
+        observation = structure.provenance.ingress.observation
+        assert observation is not None and NZ in observation.ambiguous_formal_charges
+
+        policy = StructureNormalizationPolicy(occupancy_policy=OccupancyPolicy.LOWEST)
+        _, low = read_with_atom_declarations(text, FileFormat.PDB, policy=policy)
+        assert low[NZ].record_count == 3
+        assert len(low[NZ].candidates) == 1
+        assert low[NZ].formal_charge == 0
 
 
 def test_equal_counts_still_require_distinct_compatible_suppliers():
@@ -925,6 +946,47 @@ def _coordinate_text(lines: list[str], file_format: FileFormat) -> str:
     raw = gemmi.read_pdb_string(text)
     raw.setup_entities()
     return raw.make_mmcif_document().as_string()
+
+
+@pytest.mark.parametrize(
+    ("file_format", "unassigned_wins"),
+    [
+        (FileFormat.PDB, OccupancyPolicy.LOWEST),
+        (FileFormat.MMCIF, OccupancyPolicy.HIGHEST),
+    ],
+)
+def test_altloc_rank_is_separate_from_the_carried_occupancy(
+    file_format, unassigned_wins
+):
+    base = _lys_atoms({})[:-1]
+    for labels in ("AB", "BA"):
+        variants = [
+            _pdb_atom(
+                "NZ",
+                LYS_POSITIONS["NZ"],
+                serial=10 + i,
+                altloc=label,
+                occupancy="" if label == "A" else "0.50",
+            )
+            for i, label in enumerate(labels)
+        ]
+        text = _coordinate_text(base + variants, file_format)
+        if file_format is FileFormat.MMCIF:
+            doc = gemmi.cif.read_string(text)
+            column = doc.sole_block().find_values("_atom_site.occupancy")
+            column[len(base) + labels.index("A")] = "?"
+            text = doc.as_string()
+        for mode in (OccupancyPolicy.HIGHEST, OccupancyPolicy.LOWEST):
+            structure = read_structure_string(
+                text,
+                file_format,
+                policy=StructureNormalizationPolicy(occupancy_policy=mode),
+            )
+            atom = structure.geometry.atom_geometry(
+                structure.constitution.atom_index(NZ)
+            )
+            expected = ("A", None) if mode is unassigned_wins else ("B", 0.5)
+            assert (atom.altloc, atom.occupancy) == expected
 
 
 def test_residue_variant_is_selected_before_omission():
