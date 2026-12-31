@@ -135,13 +135,15 @@ def test_pdb_ingress_resolves_gemmi_hybrid_serial_conect(serial: int) -> None:
     options = gemmi.PdbWriteOptions()
     options.preserve_serial = True
     options.conect_records = False
+    options.end_record = False
     rows = raw.make_pdb_string(options).splitlines()
     atoms = [line for line in rows if line.startswith("ATOM")]
-    rows = [line for line in rows if line != "END" and not line.startswith("CONECT")]
     text = "\n".join((*rows, "CONECT" + atoms[0][6:11] + atoms[1][6:11], "END")) + "\n"
 
     reread = read_structure_string(text, FileFormat.PDB)
-    assert reread.topology.bond_between(AtomIndex(0), AtomIndex(1)) is not None
+    bond = reread.topology.bond_between(AtomIndex(0), AtomIndex(1))
+    assert bond is not None and bond.source_metadata is not None
+    assert bond.source_metadata.record_type is SourceBondRecordType.PDB_CONECT
 
 
 @pytest.mark.parametrize("token", ["*****", "a0002"])

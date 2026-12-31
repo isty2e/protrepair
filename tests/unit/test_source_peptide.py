@@ -375,7 +375,7 @@ def test_source_n_attachments_constrain_inferred_peptide(
             f"CONECT{serials['N']:5d}{serials[name]:5d}\n" for name in names
         )
         structure = read_structure_string(
-            text.replace("END\n", "") + records + "END\n", file_format
+            text.rstrip().removesuffix("END") + records + "END\n", file_format
         )
     else:
         structure = _read(source, file_format)

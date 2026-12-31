@@ -20,6 +20,7 @@ from protrepair.io import (
     to_rdkit_molecule,
     write_structure_string,
 )
+from protrepair.io.atom_declarations import DeclarationCapture
 from protrepair.io.ingress_policy import (
     MutationPolicy,
     OccupancyPolicy,
@@ -125,20 +126,27 @@ def _normalize(
     policy: StructureNormalizationPolicy | None = None,
     isotope: str | None = None,
 ) -> ProteinStructure:
+    capture = None
+    if isotope is not None:
+        last = raw[0][0][0][-1].name
+        text = (
+            "\n".join(
+                line[:76] + f"{isotope:>2}" + line[78:]
+                if line.startswith("ATOM  ") and line[12:16].strip() == last
+                else line
+                for line in raw.make_pdb_string().splitlines()
+            )
+            + "\n"
+        )
+        raw = gemmi.read_pdb_string(text)
+        capture = DeclarationCapture()
+        capture.read_pdb(text, raw)
     return normalize_raw_structure(
         raw,
         file_format=FileFormat.PDB,
         policy=StructureNormalizationPolicy() if policy is None else policy,
         source_connections=connections,
-        source_element_by_atom_identity=(
-            {
-                SourceAtomIdentity(
-                    AtomRef(RESIDUE, raw[0][0][0][-1].name), "ALA"
-                ): isotope
-            }
-            if isotope is not None
-            else None
-        ),
+        declaration_capture=capture,
     )
 
 

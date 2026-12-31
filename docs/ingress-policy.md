@@ -12,10 +12,19 @@ ProtRepair currently reads the first model from a multi-model PDB or mmCIF
 file. Select a different model before calling ProtRepair when another
 realization is required.
 
+In PDB, `ENDMDL` ends a model. A `CONECT` record can still describe
+that model after `ENDMDL`, but records after `END` belong to no part of
+the input entry. In mmCIF, the reader takes atom names and declarations
+from the coordinate table of the first parsed model. A separate loop
+with the same number of rows cannot supply those fields.
+
 Alternate locations and microheterogeneous residue variants are resolved
 during ingress. A selected atom cohort is kept consistently for the residue;
 discarded source variants and connectivity that points only to them do not
-enter canonical topology.
+enter canonical topology. When names collide, the selected atom does
+not inherit an isotope from a discarded variant. If the reader cannot
+distinguish a tritium declaration from another possible element for
+the same atom, it raises `StructureNormalizationError`.
 
 PDB output leaves alternate-location labels blank on the selected atoms and
 their `LINK` endpoints. It does not combine discarded alternatives with the
@@ -127,10 +136,10 @@ Atom coordinates, occupancy, and B factors must be finite.
 - Coordinates outside the canonical geometry model's finite domain are
   rejected.
 
-Ingress rejects values outside these domains, including boundary-adjacent
-values such as occupancy `1.0000001` and B factor `-0.0000001`. It does not
-clamp them. Clamping would replace source evidence and hide a data-quality
-problem before repair starts.
+For residues entering atom selection, ingress checks both the declared
+numbers and the parsed values, including alternate locations that lose
+the selection. It rejects occupancy `1.00000001` and B factor `-1e-60`
+even when the parser rounds them to `1` and `0`. It does not clamp them.
 
 ### Zero-Occupancy Side Chains
 

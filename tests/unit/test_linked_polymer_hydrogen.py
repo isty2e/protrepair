@@ -22,6 +22,7 @@ from protrepair.diagnostics.kinds import IssueSeverity, ValidationIssueKind
 from protrepair.diagnostics.polymer_hydrogen import unresolved_fixed_hydrogen_issue
 from protrepair.geometry import Vec3
 from protrepair.io import read_structure_string, write_structure_string
+from protrepair.io.pdb_records import pdb_entry_lines
 from protrepair.scope import AtomSetScope, ResidueSetScope
 from protrepair.state import HydrogenApplicabilityState, HydrogenCoverageState
 from protrepair.state.chemistry_observation import StructureChemistryObservation
@@ -254,7 +255,7 @@ def test_pdb_conect_metal_is_not_promoted_to_typed_coordination(typed: bool) -> 
     )
     pdb = write_structure_string(source, FileFormat.PDB)
     if not typed:
-        records = [line for line in pdb.splitlines() if not line.startswith("LINK")]
+        records = [line for line in pdb_entry_lines(pdb) if not line.startswith("LINK")]
         parent_serial = next(
             int(line[6:11])
             for line in records
@@ -263,10 +264,8 @@ def test_pdb_conect_metal_is_not_promoted_to_typed_coordination(typed: bool) -> 
         partner_serial = next(
             int(line[6:11]) for line in records if line.startswith("HETATM")
         )
-        pdb = (
-            "\n".join(line for line in records if line != "END")
-            + f"\nCONECT{parent_serial:5d}{partner_serial:5d}\nEND\n"
-        )
+        records.append(f"CONECT{parent_serial:5d}{partner_serial:5d}")
+        pdb = "\n".join(records) + "\nEND\n"
     reread = read_structure_string(pdb, FileFormat.PDB)
     bond = reread.topology.bond_between(
         reread.constitution.atom_index(AtomRef(SERINE, "OG")),

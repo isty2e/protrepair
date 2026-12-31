@@ -22,6 +22,7 @@ from protrepair.io import read_structure_string, write_structure_string
 from protrepair.io.nonstandard_component_ingress import (
     read_nonstandard_component_registry,
 )
+from protrepair.io.pdb_records import pdb_entry_lines
 from protrepair.sources.chemistry import RetainedNonPolymerChemistryOverride
 from protrepair.state import HydrogenCoverageState
 from protrepair.state.chemistry_observation import StructureChemistryObservation
@@ -644,12 +645,12 @@ def test_standalone_source_connection_conflict_is_not_erased(
     else:
         text = _source_text("SAN")
         endpoint_names = ("N1", "N2")
+    lines = list(pdb_entry_lines(text))
     serials = {
         line[12:16].strip(): int(line[6:11])
-        for line in text.splitlines()
+        for line in lines
         if line.startswith("HETATM")
     }
-    lines = [line for line in text.splitlines() if line != "END"]
     lines.append("CONECT" + "".join(f"{serials[name]:5d}" for name in endpoint_names))
     source = read_structure_string("\n".join(lines) + "\nEND\n", FileFormat.PDB)
     execute = (
